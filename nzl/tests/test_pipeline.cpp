@@ -1,5 +1,6 @@
 #include "nzl/esp_pipeline.h"
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 static int fails=0;
 #define C(x) do{ if(!(x)){ std::printf("FAIL %s\n",#x); fails++; } else std::printf("ok: %s\n",#x); }while(0)
@@ -95,8 +96,44 @@ int main(){
     C(!nzl::camera_fov_deg_from_cot(std::nanf(""),deg));
   }
 
+  // Loot/vehicle positions come out of a blob scan that must never invent a
+  // marker: only a triple of floats that is a real place near the owner passes.
+  {
+    const nzl::Vec3f local{-24.98f, 31.30f, 15.04f};
+    C(nzl::world_position_plausible({-30.0f, 31.4f, 18.0f}, local));
+    C(!nzl::world_position_plausible({0.0f, 0.0f, 0.0f}, local));
+    C(!nzl::world_position_plausible({1.0f, 1.0f, 1.0f}, local));
+    C(!nzl::world_position_plausible({0.0f, 1.0f, 0.0f}, local));
+    C(!nzl::world_position_plausible({5000.0f, 31.0f, 15.0f}, local));
+    C(!nzl::world_position_plausible({-24.0f, 900.0f, 15.0f}, local));
+    C(!nzl::world_position_plausible({std::nanf(""), 31.0f, 15.0f}, local));
+    std::vector<uint8_t> blob(0x60, 0);
+    const float row[3] = {-31.5f, 31.42f, 17.25f};
+    std::memcpy(blob.data() + 0x28, row, sizeof(row));
+    nzl::Vec3f hit{};
+    C(nzl::scan_world_position(blob.data(), blob.size(), local, hit));
+    C(std::fabs(hit.x + 31.5f) < 0.001f && std::fabs(hit.z - 17.25f) < 0.001f);
+    std::vector<uint8_t> empty(0x60, 0);
+    C(!nzl::scan_world_position(empty.data(), empty.size(), local, hit));
+  }
+
   nzl::CameraView c; c.width=1920; c.height=1080; c.fov_deg=90;
   auto cmds=nzl::build_draw_list(c,snaps,400.f); C(cmds.size()==2); C(cmds[0].kind==nzl::DrawCmd::Rect); C(cmds[1].kind==nzl::DrawCmd::Text);
+  // A close player has their head off the top of the frame; the box must still
+  // exist, which is what the loose projection is for.
+  {
+    nzl::CameraView near_view; near_view.width=1920; near_view.height=1080;
+    near_view.fov_deg=54.0f; near_view.pos={0,0,0}; near_view.fwd={0,0,1};
+    near_view.right={1,0,0}; near_view.up={0,1,0};
+    float sx=0, sy=0, depth=0;
+    C(nzl::world_to_screen(near_view, {0.1f, 0.3f, 3.0f}, sx, sy, depth));
+    // Feet on screen, head far above it: the strict call refuses the head, the
+    // loose one still returns the pixel the box needs.
+    C(!nzl::world_to_screen(near_view, {0.1f, 1.7f, 1.2f}, sx, sy, depth));
+    float lx=0, ly=0, ld=0;
+    C(nzl::world_to_screen_loose(near_view, {0.1f, 1.7f, 1.2f}, lx, ly, ld));
+    C(ly < 0.0f);
+  }
   nzl::PlayerSnap behind=snaps[0]; behind.pos={0,0,-5};
   auto none=nzl::build_draw_list(c,{behind},400.f); C(none.empty());
   if(fails){ std::printf("%d FAILED\n",fails); return 1; } std::printf("ALL PIPELINE TESTS PASSED\n"); return 0;

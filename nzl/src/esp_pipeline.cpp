@@ -1,6 +1,7 @@
 #include "nzl/esp_pipeline.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 namespace nzl {
 static float dot(Vec3f a, Vec3f b){ return a.x*b.x+a.y*b.y+a.z*b.z; }
 static Vec3f sub(Vec3f a, Vec3f b){ return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -173,10 +174,46 @@ bool camera_fov_deg_from_cot(float cot_half, float& out_deg){
   out_deg = deg;
   return true;
 }
-bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth){
-  // Prefer the game's own projection terms. A guessed FOV of 90 degrees plus
-  // the overlay's aspect ratio is only correct for one lens on one monitor;
-  // everything else drifts off the player towards the screen edges.
+bool world_position_plausible(const Vec3f& v, const Vec3f& local){
+  if(!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+  if(std::fabs(v.x) > 20000.0f || std::fabs(v.z) > 20000.0f) return false;
+  if(v.y < -100.0f || v.y > 800.0f) return false;
+  const float dx = v.x - local.x, dy = v.y - local.y, dz = v.z - local.z;
+  // Loot lies on the ground the owner is standing on, so the height band is
+  // tight. It is also what stops a scan from matching a window that starts one
+  // float into a vector: the shifted triple puts a building height into Y.
+  if(std::fabs(dx) > 2000.0f || std::fabs(dz) > 2000.0f || std::fabs(dy) > 40.0f)
+    return false;
+  // Scene coordinates are tens of metres. A triple of 0/1/-1 values is a scale,
+  // a unit vector or a rotation row, never a place on the map.
+  int far_components = 0;
+  for(const float value : {v.x, v.y, v.z})
+    if(std::fabs(value) > 2.0f) ++far_components;
+  return far_components >= 2;
+}
+bool scan_world_position(const uint8_t* bytes, size_t size, const Vec3f& local,
+                         Vec3f& out){
+  if(!bytes || size < 12) return false;
+  auto plausible_at = [&](size_t offset, Vec3f& hit) {
+    if(offset + 12 > size) return false;
+    std::memcpy(&hit, bytes + offset, 12);
+    return world_position_plausible(hit, local);
+  };
+  for(size_t offset = 0; offset + 12 <= size; offset += 4){
+    Vec3f candidate{};
+    if(!plausible_at(offset, candidate)) continue;
+    // A window that starts one float into a vector still looks like a position
+    // (the last float of one vector plus the first two of the next). Only accept
+    // the window that has no plausible predecessor, i.e. the real vector start.
+    Vec3f previous{};
+    if(offset >= 4 && plausible_at(offset - 4, previous)) continue;
+    out = candidate;
+    return true;
+  }
+  return false;
+}
+static bool project_point(const CameraView& c, const Vec3f& w, float& sx,
+                          float& sy, float& depth, bool on_screen_only){
   const bool exact = c.proj_x > 0.01f && c.proj_y > 0.01f &&
                      std::isfinite(c.proj_x) && std::isfinite(c.proj_y);
   if(c.width<=0||c.height<=0) return false;
@@ -195,7 +232,15 @@ bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, 
   }
   if(!std::isfinite(nx)||!std::isfinite(ny)) return false;
   sx = (nx*0.5f+0.5f)*(float)c.width; sy = (1.0f-(ny*0.5f+0.5f))*(float)c.height;
+  if(!on_screen_only) return true;
   return nx>-1.2f && nx<1.2f && ny>-1.2f && ny<1.2f;
+}
+bool world_to_screen_loose(const CameraView& c, const Vec3f& w, float& sx,
+                           float& sy, float& depth){
+  return project_point(c, w, sx, sy, depth, false);
+}
+bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth){
+  return project_point(c, w, sx, sy, depth, true);
 }
 std::vector<DrawCmd> build_draw_list(const CameraView& c, const std::vector<PlayerSnap>& players, float max_dist){
   std::vector<DrawCmd> out;

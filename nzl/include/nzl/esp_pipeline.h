@@ -56,7 +56,22 @@ std::vector<PlayerSnap> snapshot_players(const IMemory& m, const ChainResult& ch
 // garbage read can never blank the ESP.
 bool camera_fov_deg_from_cot(float cot_half, float& out_deg);
 
+// Loot and vehicle models in this build publish their transform through a
+// description sub-object whose field layout is still unknown, so the position is
+// located by scanning a bounded blob for a triple of floats that is a real place
+// in the live scene. Every hit is validated against the owner's own coordinates,
+// which is what keeps a scan from inventing markers.
+bool world_position_plausible(const Vec3f& v, const Vec3f& local);
+bool scan_world_position(const uint8_t* bytes, size_t size, const Vec3f& local,
+                         Vec3f& out);
+
 bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth);
+// Same projection without the on-screen gate. A box is drawn from feet to head,
+// and for somebody standing right in front of the owner one of those two points
+// is often outside the frame - rejecting it deleted the whole box, which is the
+// other half of "the box is not on the person".
+bool world_to_screen_loose(const CameraView& c, const Vec3f& w, float& sx,
+                           float& sy, float& depth);
 // Box (feet->head 1.8m) + name/dist text commands for on-screen players.
 std::vector<DrawCmd> build_draw_list(const CameraView& c, const std::vector<PlayerSnap>& players, float max_dist);
 }

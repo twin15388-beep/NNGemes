@@ -93,6 +93,7 @@ struct Offsets {
   uint32_t role_description = 0;
   uint32_t role_index = 0;
   uint32_t loot_dictionary = 0;
+  uint32_t loot_node_dictionary = 0;
   uint32_t loot_transform = 0;
   uint32_t loot_position_x = 0;
   uint32_t loot_position_y = 0;
@@ -104,6 +105,14 @@ struct Offsets {
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
+  // The nested HP/armor/role chains carry SDK offsets that were never confirmed
+  // in a live match, which used to keep them switched off entirely. They are now
+  // read whenever the whole path is configured, and every value is range-checked
+  // on arrival: HP 1..100000, max HP 1..100000 and >= HP, armor 0/1, role 0..4.
+  // A wrong offset therefore yields nothing instead of a purple bar.
+  bool hp_chain = false;
+  bool armor_chain = false;
+  bool role_chain = false;
   bool loot_live_verified = false;
   bool cars_profile_supported = false;
   float head_height_m = 1.80f;
@@ -195,6 +204,7 @@ struct Offsets {
         role_description(profile_offset32(p.optional_features.role_description)),
         role_index(profile_offset32(p.optional_features.role_index)),
         loot_dictionary(profile_offset32(p.optional_features.loot_dictionary)),
+        loot_node_dictionary(profile_offset32(p.optional_features.loot_node_dictionary)),
         loot_transform(profile_offset32(p.optional_features.loot_transform)),
         loot_position_x(profile_offset32(p.optional_features.loot_position_x)),
         loot_position_y(profile_offset32(p.optional_features.loot_position_y)),
@@ -208,6 +218,15 @@ struct Offsets {
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),
+        hp_chain(profile_offset32(p.optional_features.health_model) != 0 &&
+                 profile_offset32(p.optional_features.health_value) != 0 &&
+                 profile_offset32(p.optional_features.primitive_data) != 0),
+        armor_chain(profile_offset32(p.optional_features.armor_primitive) != 0 &&
+                    profile_offset32(p.optional_features.primitive_data) != 0 &&
+                    profile_offset32(p.optional_features.primitive_value) != 0),
+        role_chain(profile_offset32(p.optional_features.role_primitive) != 0 &&
+                   profile_offset32(p.optional_features.primitive_data) != 0 &&
+                   profile_offset32(p.optional_features.role_index) != 0),
         loot_live_verified(p.optional_features.loot_live_verified),
         cars_profile_supported(p.optional_features.cars_profile_supported),
         head_height_m(p.head_height_m),

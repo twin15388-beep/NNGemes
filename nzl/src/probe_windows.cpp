@@ -856,6 +856,99 @@ int main(int argc, char** argv) {
             }
           }
         }
+        // Weapons, armour and the local-player flag are the last unknowns, and
+        // the two candidate sources are the character object itself and its slot
+        // data. Name the class behind every pointer field instead of guessing,
+        // and read strings where a StringData/NicknameData leaf shows up.
+        auto peek_string = [&](uint64_t object) {
+          if (!offsets.primitive_value || object > UINT64_MAX - offsets.primitive_value)
+            return;
+          const auto value = mem.ptr(object + offsets.primitive_value);
+          if (!value || !nzl::plausible_ptr(*value)) return;
+          const auto length = mem.i32(*value + 0x10);
+          if (!length || *length <= 0 || *length > 40) return;
+          uint16_t chars[41]{};
+          if (!mem.read(*value + 0x14, chars,
+                        static_cast<size_t>(*length) * sizeof(uint16_t)))
+            return;
+          char ascii[41]{};
+          for (int i = 0; i < *length && i < 40; ++i)
+            ascii[i] = (chars[i] >= 0x20 && chars[i] < 0x7f)
+                           ? static_cast<char>(chars[i])
+                           : '?';
+          logf("            string=\"%s\"\n", ascii);
+        };
+        if (live_chain.dict) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          if (roster) {
+            for (int index = 0;
+                 static_cast<uint32_t>(index) < roster->array_length; ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (!entry) continue;
+              char entry_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*entry, entry_name, sizeof(entry_name));
+              if (!std::strstr(entry_name, "BattleCharacterModel")) continue;
+              dump_fields("BattleCharacterModel", *entry, 0x140);
+              for (uint32_t field = 0x10; field < 0x140; field += 8) {
+                if (*entry > UINT64_MAX - field) break;
+                const auto child = mem.ptr(*entry + field);
+                if (!child || !nzl::plausible_ptr(*child)) continue;
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                peek_string(*child);
+                if (!std::strstr(child_name, "Weapon") &&
+                    !std::strstr(child_name, "Inventor") &&
+                    !std::strstr(child_name, "Health") &&
+                    !std::strstr(child_name, "Private") &&
+                    !std::strstr(child_name, "SlotData"))
+                  continue;
+                dump_fields(child_name[0] ? child_name : "child", *child, 0x80);
+              }
+              break;
+            }
+          }
+        }
+        // Loot: the models hold no transform, so print each child object with
+        // its class name and its first 20 floats - the position shows up there.
+        const uint32_t loot_dictionaries[] = {offsets.loot_dictionary,
+                                              offsets.loot_node_dictionary};
+        for (uint32_t dict_offset : loot_dictionaries) {
+          if (!dict_offset || !live_chain.world_entities ||
+              live_chain.world_entities > UINT64_MAX - dict_offset)
+            continue;
+          const auto dict_pointer = mem.ptr(live_chain.world_entities + dict_offset);
+          if (!dict_pointer || !nzl::plausible_ptr(*dict_pointer)) continue;
+          const auto loot_roster = nzl::read_dict(mem, *dict_pointer, offsets);
+          if (!loot_roster || loot_roster->count <= 0) continue;
+          logf("[loot] WorldEntitiesModel+0x%X count=%d\n", dict_offset,
+               loot_roster->count);
+          for (int index = 0;
+               static_cast<uint32_t>(index) < loot_roster->array_length; ++index) {
+            const auto entry =
+                nzl::dict_value_at(mem, *loot_roster, index, offsets);
+            if (!entry) continue;
+            char loot_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*entry, loot_name, sizeof(loot_name));
+            logf("[loot] first=0x%llX %s\n",
+                 static_cast<unsigned long long>(*entry),
+                 loot_name[0] ? loot_name : "<no-class>");
+            dump_fields("loot model", *entry, 0x100);
+            for (uint32_t field = 0x10; field < 0x100; field += 8) {
+              if (*entry > UINT64_MAX - field) break;
+              const auto child = mem.ptr(*entry + field);
+              if (!child || !nzl::plausible_ptr(*child)) continue;
+              char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*child, child_name, sizeof(child_name));
+              float floats[20]{};
+              if (!mem.read(*child, floats, sizeof(floats))) continue;
+              logf("          child+0x%02X %s floats:", field,
+                   child_name[0] ? child_name : "<no-class>");
+              for (float value : floats) logf(" %.2f", value);
+              logf("\n");
+            }
+            break;
+          }
+        }
         logf("[slots] done\n");
       }
 
