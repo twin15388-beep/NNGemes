@@ -148,7 +148,6 @@ static std::optional<std::wstring> read_string_data(
     return std::nullopt;
 
   std::wstring nickname;
-  std::wstring weapon;
   nickname.reserve(static_cast<size_t>(*length));
   if (*length == 0) return nickname;
   const size_t chars_bytes = static_cast<size_t>(*length) * sizeof(uint16_t);
@@ -183,6 +182,10 @@ struct RenderEnt {
   nzl::Vec3f pos{}; int id = 0; float dist = 0; bool dead = false;
   std::wstring nickname;
   int hp = -1, maxhp = 0; bool armor = false;
+  // ItemInHandsModel's best alphabetic string, e.g. the weapon name. Usually
+  // empty: this build stores numeric ids there for everything but the local
+  // player, so the label only shows it when a real word was found.
+  std::wstring weapon;
   int role = -2; // PlayerRole via description Index: 0 Settler 1 Robber 2 Cop 3 Citizen 4 Prisoner (unverified mapping)
   // True when the player stands inside a vehicle, i.e. behind its glass. The
   // aim assist skips those and the label says so.
