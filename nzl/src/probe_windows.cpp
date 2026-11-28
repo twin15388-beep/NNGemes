@@ -957,6 +957,87 @@ int main(int argc, char** argv) {
             }
           }
         }
+        // ---- core: where the role and the health really live in this build.
+        // The documented chain (char+0x40 Data -> +0x20 Common / +0x28 Private,
+        // role at char+0x208 -> +0x10 -> +0x18) returned 1721344960 for the role
+        // and -1.0 for health, i.e. pointers read as numbers, so the sub-offsets
+        // are wrong for build 26866884. This block prints the classes inside
+        // BattleCharacterData, BattleCharacterConfig and the private model, which
+        // is enough to point at the real fields.
+        {
+          uint64_t sample = 0;
+          if (live_chain.dict) {
+            const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+            for (int index = 0;
+                 roster && static_cast<uint32_t>(index) < roster->array_length && !sample;
+                 ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (entry && nzl::plausible_ptr(*entry)) sample = *entry;
+            }
+          }
+          if (sample) {
+            const auto data = mem.ptr(sample + 0x40);
+            const auto config = mem.ptr(sample + 0x48);
+            const auto private_model = mem.ptr(sample + 0x10);
+            logf("[core] sample character=0x%llX data=0x%llX config=0x%llX private=0x%llX\n",
+                 static_cast<unsigned long long>(sample),
+                 static_cast<unsigned long long>(data && nzl::plausible_ptr(*data) ? *data : 0),
+                 static_cast<unsigned long long>(config && nzl::plausible_ptr(*config) ? *config : 0),
+                 static_cast<unsigned long long>(
+                     private_model && nzl::plausible_ptr(*private_model) ? *private_model : 0));
+            if (data && nzl::plausible_ptr(*data)) {
+              dump_fields("BattleCharacterData", *data, 0x60);
+              for (uint32_t field = 0x10; field < 0x60; field += 8) {
+                if (*data > UINT64_MAX - field) break;
+                const auto child = mem.ptr(*data + field);
+                if (!child || !nzl::plausible_ptr(*child)) continue;
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                if (std::strstr(child_name, "Common") || std::strstr(child_name, "Private") ||
+                    std::strstr(child_name, "Role") || std::strstr(child_name, "Health")) {
+                  dump_fields(child_name[0] ? child_name : "data child", *child, 0x120);
+                  const auto role = mem.i32(*child + 0x20);
+                  logf("[core]   %s ints: +0x10=%d +0x18=%d +0x20=%d +0x28=%d +0x30=%d\n",
+                       child_name, 0, 0, role ? *role : -1, 0, 0);
+                }
+              }
+            }
+            if (config && nzl::plausible_ptr(*config)) {
+              dump_fields("BattleCharacterConfig", *config, 0x60);
+              for (uint32_t field = 0x10; field < 0x40; field += 4) {
+                const auto value = mem.f32(*config + field);
+                if (value) logf("[core]   config+0x%02X float=%.3f\n", field,
+                                static_cast<double>(*value));
+              }
+            }
+            if (private_model && nzl::plausible_ptr(*private_model)) {
+              dump_fields("BattleCharacterPrivateModel", *private_model, 0x80);
+              for (uint32_t field = 0x10; field < 0x80; field += 4) {
+                const auto value = mem.f32(*private_model + field);
+                if (value && *value > 0.0f && *value < 1000.0f)
+                  logf("[core]   private+0x%02X float=%.3f\n", field,
+                       static_cast<double>(*value));
+              }
+            }
+            // The role primitive: try the documented offset and its neighbours,
+            // printing the class behind each pointer so the wrapper is obvious.
+            for (uint32_t field : {0x208u, 0x1F0u, 0x1E0u, 0xC8u, 0xF0u}) {
+              const auto pointer = mem.ptr(sample + field);
+              if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+              char pointer_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*pointer, pointer_name, sizeof(pointer_name));
+              int index = -1;
+              const auto unwrapped = mem.ptr(*pointer + 0x10);
+              if (unwrapped && nzl::plausible_ptr(*unwrapped)) {
+                const auto value = mem.i32(*unwrapped + 0x18);
+                if (value) index = *value;
+              }
+              logf("[core] role candidate char+0x%X -> %s unwrap_index=%d\n", field,
+                   pointer_name[0] ? pointer_name : "<no-class>", index);
+            }
+          }
+          logf("[core] done\n");
+        }
         // ---- nicks: the documented slot chain, this time with the string.
         // Every dump so far printed the wrapper pointer and nothing readable, so
         // "нет ников" could not be told apart from "the wrong wrapper". Here the

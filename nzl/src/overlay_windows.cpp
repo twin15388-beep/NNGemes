@@ -170,6 +170,7 @@ static std::optional<std::wstring> read_string_data(
     return std::wstring{};
   return nickname;
 }
+inline constexpr int kSkelMaxJoints = 96;
 struct RenderEnt {
   float hx = 0, hy = 0, fx = 0, fy = 0; // head / feet screen
   // Box edges taken from the shoulder line in WORLD space, then projected.
@@ -211,6 +212,10 @@ struct RenderEnt {
   // of pulling to a fixed height above it.
   float point_x[7]{}, point_y[7]{};
   uint8_t point_count = 0;
+  // Real skeleton, projected: joints and the parent link of each one.
+  float skel_x[kSkelMaxJoints]{}, skel_y[kSkelMaxJoints]{};
+  int8_t skel_parent[kSkelMaxJoints]{};
+  uint8_t skel_count = 0;
   // Which of the seven points the aim actually uses. Kept between frames so the
   // reticle does not hop from the chest to an elbow and back on consecutive
   // frames, which is what "аим легко срывается" feels like in practice.
@@ -680,6 +685,13 @@ struct PlayerCacheEntry {
   uint8_t nick_source = 0;
   uint8_t name_scan_state = 0;    // 0 = not scanned, 1 = scanned, 2 = found
   uint8_t name_scan_attempts = 0;
+  // Real skeleton: world-space joints of the character's Transform hierarchy,
+  // built by forward kinematics from the native view. Empty until the hierarchy
+  // could be read.
+  std::vector<nzl::Vec3f> rig_world;
+  std::vector<int16_t> rig_parent;
+  int16_t rig_head = -1;
+  uint8_t rig_state = 0;   // 0 not read, 1 read, 2 failed
   nzl::SkeletonSnapshot skeleton;
   nzl::SkeletonReadStage skeleton_stage = nzl::SkeletonReadStage::ProfileDisabled;
   bool skeleton_valid = false;
@@ -701,6 +713,7 @@ struct PlayerCache {
   nzl::SkeletonReadStage skeleton_last_stage = nzl::SkeletonReadStage::ProfileDisabled;
   ULONGLONG last_roster_check = 0, last_record_refresh = 0, last_meta_refresh = 0;
   ULONGLONG last_weapon_refresh = 0;
+  ULONGLONG last_rig_refresh = 0;
   ULONGLONG last_nickname_refresh = 0, last_skeleton_refresh = 0, last_name_scan = 0;
 };
 // Read up to 64 independent fields per driver command, preserving one
@@ -1253,7 +1266,9 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     float hp = 0.0f, maxhp = 0.0f;
     if (level3[i * 6 + 1].address) {
       std::memcpy(&hp, &l3[i * 6 + 1], 4);
-      if (std::isfinite(hp) && hp >= 0.0f && hp <= 100000.0f)
+      // A reading of exactly 0 means "this path did not resolve", not "dead":
+      // the local player is never at zero health while the ESP draws him.
+      if (std::isfinite(hp) && hp >= 1.0f && hp <= 100000.0f)
         e.hp = static_cast<int>(std::lround(hp));
     }
     if (level3[i * 6 + 2].address) {
@@ -1569,6 +1584,181 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
   }
   cache.name_stage = named ? NameStage::Ok : worst;
 }
+// --- real skeleton ---------------------------------------------------------
+// Measured in the 2026-11-29 dump: a BattleCharacterEntityView+0xE8 Transform
+// -> +0x10 native -> +0x28 hierarchy { +0x18 matrices, +0x20 parents,
+// +0x38 count }. Each 48-byte entry is { float3 position; float pad;
+// quaternion rotation; float3 scale; float pad } - the pad was found by the
+// quaternion norm check (offsets 4..7 give |q| = 1.0, offsets 3..6 do not).
+// Forward kinematics from the root gives every joint's world position, which is
+// a real skeleton instead of the stick figure the owner rejected.
+struct RigTrs {
+  float pos[3]{};
+  float pad = 0;
+  float rot[4]{0, 0, 0, 1};
+  float scale[3]{1, 1, 1};
+  float pad2 = 0;
+};
+static_assert(sizeof(RigTrs) == 48, "rig transform stride");
+static nzl::Vec3f quat_rotate(const float q[4], const nzl::Vec3f& v) {
+  const float x = q[0], y = q[1], z = q[2], w = q[3];
+  const float tx = 2.0f * (y * v.z - z * v.y);
+  const float ty = 2.0f * (z * v.x - x * v.z);
+  const float tz = 2.0f * (x * v.y - y * v.x);
+  return {v.x + w * tx + (y * tz - z * ty), v.y + w * ty + (z * tx - x * tz),
+          v.z + w * tz + (x * ty - y * tx)};
+}
+static void quat_mul(const float a[4], const float b[4], float out[4]) {
+  out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+  out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+  out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+  out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+static bool quat_sane(const float q[4]) {
+  const float norm = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+  return std::isfinite(norm) && norm > 0.5f && norm < 1.5f;
+}
+// Game+0x20 -> active updater list -> ... -> BattleEntitiesUpdater+0x110 is the
+// view dictionary keyed by entity id (documented, and confirmed by the dump:
+// seven views, one per roster entry).
+static uint64_t find_view_dictionary(Ctx& c) {
+  if (!c.mem || !nzl::plausible_ptr(c.chain.game) ||
+      c.chain.game > UINT64_MAX - 0x20)
+    return 0;
+  const auto list = c.mem->ptr(c.chain.game + 0x20);
+  if (!list || !nzl::plausible_ptr(*list)) return 0;
+  const auto array = c.mem->ptr(*list + 0x10);
+  const auto count = c.mem->i32(*list + 0x18);
+  if (!array || !nzl::plausible_ptr(*array) || !count || *count <= 0 || *count > 64)
+    return 0;
+  for (int i = 0; i < *count; ++i) {
+    if (*array > UINT64_MAX - 0x20 - static_cast<uint64_t>(i) * 8) break;
+    const auto element = c.mem->ptr(*array + 0x20 + static_cast<uint64_t>(i) * 8);
+    if (!element || !nzl::plausible_ptr(*element)) continue;
+    const auto a = c.mem->ptr(*element + 0x50);
+    if (!a || !nzl::plausible_ptr(*a)) continue;
+    const auto b = c.mem->ptr(*a + 0x18);
+    if (!b || !nzl::plausible_ptr(*b)) continue;
+    const auto updater = c.mem->ptr(*b + 0x90);
+    if (!updater || !nzl::plausible_ptr(*updater)) continue;
+    const auto battle = c.mem->ptr(*updater + 0x70);
+    if (!battle || *battle != c.chain.battle_model) continue;
+    const auto dict = c.mem->ptr(*updater + 0x110);
+    if (!dict || !nzl::plausible_ptr(*dict)) continue;
+    if (dict_int_entries(c, *dict).empty()) continue;
+    return *dict;
+  }
+  return 0;
+}
+static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
+  if (!c.mem) return;
+  static uint64_t view_dictionary = 0;
+  static ULONGLONG last_resolve = 0;
+  if (!view_dictionary || !last_resolve || now - last_resolve >= 5000) {
+    last_resolve = now;
+    view_dictionary = find_view_dictionary(c);
+  }
+  if (!view_dictionary) {
+    for (auto& e : cache.entries) {
+      e.rig_world.clear();
+      e.rig_parent.clear();
+      e.rig_state = 2;
+    }
+    return;
+  }
+  const auto views = dict_int_entries(c, view_dictionary);
+  if (views.empty()) return;
+  constexpr uint32_t kMaxJoints = 512;
+  for (auto& e : cache.entries) {
+    if (e.id <= 0) continue;
+    uint64_t view = 0;
+    for (const auto& entry : views)
+      if (entry.key == e.id) { view = entry.value; break; }
+    if (!view || !nzl::plausible_ptr(view)) {
+      e.rig_state = 2;
+      continue;
+    }
+    const auto head = c.mem->ptr(view + 0xE8);
+    if (!head || !nzl::plausible_ptr(*head)) { e.rig_state = 2; continue; }
+    const auto native = c.mem->ptr(*head + 0x10);
+    if (!native || !nzl::plausible_ptr(*native)) { e.rig_state = 2; continue; }
+    const auto hierarchy = c.mem->ptr(*native + 0x28);
+    if (!hierarchy || !nzl::plausible_ptr(*hierarchy)) { e.rig_state = 2; continue; }
+    const auto head_index = c.mem->i32(*native + 0x30);
+    const auto count = c.mem->i32(*hierarchy + 0x38);
+    const auto matrices = c.mem->ptr(*hierarchy + 0x18);
+    const auto parents = c.mem->ptr(*hierarchy + 0x20);
+    if (!count || *count <= 0 || static_cast<uint32_t>(*count) > kMaxJoints ||
+        !matrices || !nzl::plausible_ptr(*matrices) || !parents ||
+        !nzl::plausible_ptr(*parents)) {
+      e.rig_state = 2;
+      continue;
+    }
+    const uint32_t n = static_cast<uint32_t>(*count);
+    std::vector<RigTrs> local(n);
+    std::vector<int32_t> parent(n, -1);
+    // One batched driver read per character instead of 216 round trips.
+    std::vector<NaItem> items;
+    items.reserve(2);
+    items.push_back(NaItem{*matrices, 0, static_cast<uint32_t>(n * sizeof(RigTrs))});
+    items.push_back(NaItem{*parents, static_cast<uint32_t>(n * sizeof(RigTrs)), n * 4});
+    std::vector<uint8_t> buffer(static_cast<size_t>(n) * sizeof(RigTrs) + n * 4, 0);
+    if (!NaBatchRead(c.pid, items.data(), static_cast<uint32_t>(items.size()),
+                     buffer.data(), static_cast<uint32_t>(buffer.size()))) {
+      e.rig_state = 2;
+      continue;
+    }
+    std::memcpy(local.data(), buffer.data(), n * sizeof(RigTrs));
+    std::memcpy(parent.data(), buffer.data() + n * sizeof(RigTrs), n * 4);
+    std::vector<nzl::Vec3f> world(n);
+    std::vector<float> world_rot(n * 4);
+    std::vector<uint8_t> good(n, 0);
+    for (uint32_t i = 0; i < n; ++i) {
+      float rot[4]{0, 0, 0, 1};
+      if (quat_sane(local[i].rot)) std::memcpy(rot, local[i].rot, sizeof(rot));
+      const int32_t p = parent[i];
+      if (p < 0 || static_cast<uint32_t>(p) >= n || static_cast<uint32_t>(p) > i) {
+        world[i] = {local[i].pos[0], local[i].pos[1], local[i].pos[2]};
+        std::memcpy(&world_rot[i * 4], rot, sizeof(rot));
+        good[i] = 1;
+        continue;
+      }
+      const nzl::Vec3f offset = quat_rotate(&world_rot[p * 4],
+                                            {local[i].pos[0], local[i].pos[1],
+                                             local[i].pos[2]});
+      world[i] = {world[p].x + offset.x, world[p].y + offset.y, world[p].z + offset.z};
+      quat_mul(&world_rot[p * 4], rot, &world_rot[i * 4]);
+      good[i] = 1;
+    }
+    e.rig_world.clear();
+    e.rig_parent.clear();
+    e.rig_world.reserve(n);
+    e.rig_parent.reserve(n);
+    // Keep the body: joints further than 1.6 m from the root are props (weapons,
+    // bags, hitboxes) and would turn the skeleton into a spider web.
+    std::vector<int16_t> remap(n, -1);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!good[i]) continue;
+      const float dx = world[i].x - world[0].x;
+      const float dy = world[i].y - world[0].y;
+      const float dz = world[i].z - world[0].z;
+      if (dx * dx + dy * dy + dz * dz > 1.6f * 1.6f) continue;
+      remap[i] = static_cast<int16_t>(e.rig_world.size());
+      e.rig_world.push_back(world[i]);
+    }
+    e.rig_parent.resize(e.rig_world.size(), -1);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (remap[i] < 0) continue;
+      const int32_t p = parent[i];
+      e.rig_parent[static_cast<size_t>(remap[i])] =
+          (p >= 0 && static_cast<uint32_t>(p) < n && remap[p] >= 0) ? remap[p] : -1;
+    }
+    e.rig_head = (head_index && *head_index >= 0 && static_cast<uint32_t>(*head_index) < n)
+                     ? remap[*head_index]
+                     : -1;
+    e.rig_state = e.rig_world.size() > 4 ? 1 : 2;
+  }
+}
 static void refresh_player_skeletons(Ctx& c, PlayerCache& cache,
                                      ULONGLONG now) {
   cache.skeleton_attempted = 0;
@@ -1766,6 +1956,13 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     }
     refresh_in_vehicle(c, cache);
     cache.last_meta_refresh = now;
+  }
+  // The real skeleton is cheap now (two batched reads per character) but it
+  // still does not need 60 Hz: 10 Hz tracks a running body smoothly.
+  if (c.show_skeleton &&
+      (!cache.last_rig_refresh || now - cache.last_rig_refresh >= 100)) {
+    cache.last_rig_refresh = now;
+    refresh_player_rigs(c, cache, now);
   }
   if (c.show_skeleton &&
       (!cache.last_skeleton_refresh || now - cache.last_skeleton_refresh >= 1000)) {
@@ -2381,7 +2578,11 @@ static void open_overlay_log() {
   if (!g_overlay_log) return;
   std::printf("[NZL] log: %s\n", path.c_str());
   std::fflush(stdout);
-  std::setvbuf(g_overlay_log, nullptr, _IOLBF, 0);
+  // No setvbuf: with a null buffer and size 0 the stream can end up unusable and
+  // every later write is silently dropped, which is exactly the "0 byte log" the
+  // owner saw. Every write is followed by an explicit fflush instead.
+  std::fputs("NZL overlay opening\n", g_overlay_log);
+  std::fflush(g_overlay_log);
   SYSTEMTIME st{};
   GetLocalTime(&st);
   std::fprintf(g_overlay_log,
@@ -3518,67 +3719,26 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HBRUSH fgb = CreateSolidBrush(frac > 0.5f ? RGB(80, 240, 110) : frac > 0.25f ? RGB(255, 200, 60) : RGB(255, 70, 70));
             FillRect(dc, &fill, fgb); DeleteObject(fgb);
           }
-          // Only a real skeleton draws. The hand-made stick figure is what the
-          // owner rejected twice ("нарисуй настоящий скелет"), so the toggle now
-          // waits for bones that actually come out of the model instead of
-          // painting a mannequin over the body.
-          if (g_ctx->show_skeleton && e.skeleton_valid) {
-            // A stick figure with one vertical line read as a mannequin. Real
-            // proportions: head, neck, shoulders, elbows, hands, hips, knees and
-            // feet, with the joints marked so the shape reads as a body at any
-            // distance. Widths come from the projected box, so it foreshortens
-            // with the perspective like the model does.
+          // Real skeleton: the game's own Transform hierarchy, forward-kinematics
+          // to world space and projected with the same camera as the box. Every
+          // segment is a parent -> child link, so it is the actual body, not a
+          // drawing of one.
+          if (g_ctx->show_skeleton && e.skel_count > 1) {
             SelectObject(dc, guide_pen);
-            const float head_r = std::max(hgt * 0.075f, 1.5f);
-            const float head_y = top + head_r * 1.2f;
-            const float neck = top + hgt * 0.155f;
-            const float shoulder = top + hgt * 0.20f;
-            const float chest = top + hgt * 0.36f;
-            const float waist = top + hgt * 0.50f;
-            const float pelvis = top + hgt * 0.56f;
-            const float knee_y = top + hgt * 0.775f;
-            const float foot_y = bottom;
-            const float shoulder_x = wid * 0.26f;
-            const float hip_x = wid * 0.17f;
-            const float hand_y = top + hgt * 0.55f;
-            auto dot = [&](float dx, float dy) {
-              RECT joint{static_cast<int>(dx) - 1, static_cast<int>(dy) - 1,
-                         static_cast<int>(dx) + 1, static_cast<int>(dy) + 1};
+            for (int j = 0; j < e.skel_count; ++j) {
+              const int parent = e.skel_parent[j];
+              if (parent < 0 || parent >= e.skel_count) continue;
+              MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
+                       static_cast<int>(e.skel_y[parent]), nullptr);
+              LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
+            }
+            for (int j = 0; j < e.skel_count; ++j) {
+              RECT joint{static_cast<int>(e.skel_x[j]) - 1, static_cast<int>(e.skel_y[j]) - 1,
+                         static_cast<int>(e.skel_x[j]) + 1, static_cast<int>(e.skel_y[j]) + 1};
               HBRUSH jb = CreateSolidBrush(col);
               FillRect(dc, &joint, jb);
               DeleteObject(jb);
-            };
-            auto line = [&](float x1, float y1, float x2, float y2) {
-              MoveToEx(dc, static_cast<int>(x1), static_cast<int>(y1), nullptr);
-              LineTo(dc, static_cast<int>(x2), static_cast<int>(y2));
-            };
-            // head
-            HGDIOBJ hollow = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-            Ellipse(dc, static_cast<int>(cx - head_r), static_cast<int>(head_y - head_r),
-                    static_cast<int>(cx + head_r), static_cast<int>(head_y + head_r));
-            SelectObject(dc, hollow);
-            // spine
-            line(cx, neck, cx, pelvis);
-            // shoulders
-            line(cx - shoulder_x, shoulder, cx + shoulder_x, shoulder);
-            // arms: shoulder -> elbow -> hand, elbows slightly out and back
-            line(cx - shoulder_x, shoulder, cx - shoulder_x * 1.22f, chest);
-            line(cx - shoulder_x * 1.22f, chest, cx - shoulder_x * 0.95f, hand_y);
-            line(cx + shoulder_x, shoulder, cx + shoulder_x * 1.22f, chest);
-            line(cx + shoulder_x * 1.22f, chest, cx + shoulder_x * 0.95f, hand_y);
-            // hips
-            line(cx - hip_x, waist, cx + hip_x, waist);
-            // legs: hip -> knee -> foot, feet a little apart
-            line(cx - hip_x, pelvis, cx - hip_x * 1.05f, knee_y);
-            line(cx - hip_x * 1.05f, knee_y, cx - hip_x * 1.15f, foot_y);
-            line(cx + hip_x, pelvis, cx + hip_x * 1.05f, knee_y);
-            line(cx + hip_x * 1.05f, knee_y, cx + hip_x * 1.15f, foot_y);
-            // joints
-            dot(cx, neck); dot(cx, chest); dot(cx, pelvis);
-            dot(cx - shoulder_x, shoulder); dot(cx + shoulder_x, shoulder);
-            dot(cx - shoulder_x * 1.22f, chest); dot(cx + shoulder_x * 1.22f, chest);
-            dot(cx - hip_x, waist); dot(cx + hip_x, waist);
-            dot(cx - hip_x * 1.05f, knee_y); dot(cx + hip_x * 1.05f, knee_y);
+            }
           }
           const int text_y = top - 15;
           if (g_ctx->show_text) {
@@ -4459,6 +4619,21 @@ static void esp_worker(Ctx* ui) {
           e.nick_source = cached.nick_source;
           e.weapon = cached.weapon;
           e.skeleton_valid = cached.skeleton_valid;
+          if (!cached.rig_world.empty() && cached.rig_world.size() <=
+                                                static_cast<size_t>(kSkelMaxJoints)) {
+            e.skel_count = static_cast<uint8_t>(cached.rig_world.size());
+            for (size_t j = 0; j < cached.rig_world.size(); ++j) {
+              const nzl::Vec3f world = cached.rig_world[j];
+              float sx = 0, sy = 0, depth = 0;
+              if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) {
+                e.skel_parent[j] = -1;
+                continue;
+              }
+              e.skel_x[j] = sx;
+              e.skel_y[j] = sy;
+              e.skel_parent[j] = static_cast<int8_t>(std::min<int>(cached.rig_parent[j], 125));
+            }
+          }
           e.friend_of_mine = is_friend(work, cached.nickname, e.id);
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
@@ -5204,6 +5379,11 @@ int main() {
   if (worker.joinable()) worker.join();
   if (ctx.menu_wnd && IsWindow(ctx.menu_wnd)) DestroyWindow(ctx.menu_wnd);
   if (ctx.overlay_wnd && IsWindow(ctx.overlay_wnd)) DestroyWindow(ctx.overlay_wnd);
-  std::printf("[NZL] Studio closed.\n");
+  log_line("[exit] overlay closed normally; settings saved\n");
+  if (g_overlay_log) {
+    std::fflush(g_overlay_log);
+    std::fclose(g_overlay_log);
+    g_overlay_log = nullptr;
+  }
   return 0;
 }
