@@ -116,6 +116,8 @@ struct Offsets {
   uint32_t plot_container_dictionary = 0;
   uint32_t plot_dictionary = 0;
   uint32_t vigilant_npc_dictionary = 0;
+  uint32_t container_dictionary = 0;
+  uint32_t vehicle_loot_dictionary = 0;
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
@@ -238,6 +240,8 @@ struct Offsets {
         plot_container_dictionary(profile_offset32(p.optional_features.plot_container_dictionary)),
         plot_dictionary(profile_offset32(p.optional_features.plot_dictionary)),
         vigilant_npc_dictionary(profile_offset32(p.optional_features.vigilant_npc_dictionary)),
+        container_dictionary(profile_offset32(p.optional_features.container_dictionary)),
+        vehicle_loot_dictionary(profile_offset32(p.optional_features.vehicle_loot_dictionary)),
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),

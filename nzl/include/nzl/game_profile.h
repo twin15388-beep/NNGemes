@@ -175,6 +175,11 @@ struct OptionalFeatureOffsets {
   // 2026-11-28 dump. They are not BattleCharacterModel, so the player roster
   // never contained them.
   OffsetValue vigilant_npc_dictionary{};
+  // Death bags and the loot crates a despawned car leaves behind. Both are in the
+  // world-entities table, not in the loot dictionaries: ContainerModel 28 objects
+  // and VehicleLootModel 1 object in the owner's 2026-11-28 dump.
+  OffsetValue container_dictionary{};
+  OffsetValue vehicle_loot_dictionary{};
   // Nested features stay disabled until checked in a live match. Vehicle
   // fields have an exact-build SDK source and use runtime model-class gates;
   // this support flag does not claim that their live coordinates were tested.
@@ -332,6 +337,8 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x140, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x140 -> PlotContainerModel, 8 objects; PlotContainerModel+0x38 is a PositionModel whose +0x10 vec3 is the plot location"),
       offset(0x150, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x150 -> PlotModel, 2 objects"),
       offset(0x120, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x120 -> VigilantNpcModel (town NPCs), 9 objects"),
+      offset(0x020, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x020 -> ContainerModel (death bags), 28 objects"),
+      offset(0x040, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x040 -> VehicleLootModel (car loot crate), 1 object"),
       false, false, false, false, true};
 
   p.head_height_m = 1.80f;

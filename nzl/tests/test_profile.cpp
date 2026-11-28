@@ -67,6 +67,30 @@ int main() {
   // it has to stay out of the loot / house families so nobody draws an NPC as a box.
   check(offsets.vigilant_npc_dictionary == 0x120,
         "town NPCs come from WorldEntitiesModel+0x120 VigilantNpcModel (owner deep-2 dump)");
+  // Death bags and car loot crates: ContainerModel / VehicleLootModel, and they
+  // must not alias any house, module or loot dictionary.
+  check(offsets.container_dictionary == 0x20 && offsets.vehicle_loot_dictionary == 0x40,
+        "bags and car crates come from WorldEntitiesModel+0x20/+0x40 (owner deep-2 dump)");
+  check(offsets.container_dictionary != offsets.building_dictionary &&
+            offsets.container_dictionary != offsets.plot_container_dictionary &&
+            offsets.container_dictionary != offsets.plot_dictionary &&
+            offsets.container_dictionary != offsets.security_panel_dictionary &&
+            offsets.container_dictionary != offsets.security_alarm_dictionary &&
+            offsets.container_dictionary != offsets.metal_detector_dictionary &&
+            offsets.container_dictionary != offsets.vigilant_npc_dictionary &&
+            offsets.container_dictionary != offsets.loot_dictionary &&
+            offsets.container_dictionary != offsets.loot_node_dictionary &&
+            offsets.container_dictionary != offsets.static_loot_dictionary &&
+            offsets.container_dictionary != offsets.hide_object_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.container_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.building_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.plot_container_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.plot_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.security_alarm_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.vigilant_npc_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.loot_node_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.static_loot_dictionary,
+        "the bag and car-crate dictionaries are distinct from every other world dictionary");
   check(offsets.vigilant_npc_dictionary != offsets.loot_dictionary &&
             offsets.vigilant_npc_dictionary != offsets.loot_node_dictionary &&
             offsets.vigilant_npc_dictionary != offsets.static_loot_dictionary &&
