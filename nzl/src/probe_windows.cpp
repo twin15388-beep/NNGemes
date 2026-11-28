@@ -1036,6 +1036,69 @@ int main(int argc, char** argv) {
                    pointer_name[0] ? pointer_name : "<no-class>", index);
             }
           }
+          // ---- role, one level at a time.
+          // The dumps so far stopped at "unwrap_index = 1721344960", which is a
+          // field of the wrapper itself, not the enum: nobody ever opened the
+          // wrapper (PrimitiveModel`1, confirmed by class name). Print both
+          // objects - class names, role-shaped ints and any text - so the
+          // Index/Name pair shows itself instead of being guessed.
+          {
+            const auto wrapper = mem.ptr(sample + 0x208);
+            if (!wrapper || !nzl::plausible_ptr(*wrapper)) {
+              logf("[role] char+0x208 is not a pointer (0x%llX)\n",
+                   static_cast<unsigned long long>(wrapper ? *wrapper : 0));
+            } else {
+              auto text_at = [&](uint64_t pointer) {
+                const auto length = mem.i32(pointer + 0x10);
+                if (!length || *length <= 0 || *length > 40) return;
+                uint16_t chars[41]{};
+                if (!mem.read(pointer + 0x14, chars,
+                              static_cast<size_t>(*length) * sizeof(uint16_t)))
+                  return;
+                char ascii[41]{};
+                for (int i = 0; i < *length && i < 40; ++i)
+                  ascii[i] = (chars[i] >= 0x20 && chars[i] < 0x7f)
+                                 ? static_cast<char>(chars[i])
+                                 : '?';
+                logf("[role]   text=\"%s\"\n", ascii);
+              };
+              char wrapper_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*wrapper, wrapper_name, sizeof(wrapper_name));
+              logf("[role] wrapper=0x%llX class=%s\n",
+                   static_cast<unsigned long long>(*wrapper),
+                   wrapper_name[0] ? wrapper_name : "<no-class>");
+              dump_fields("role wrapper", *wrapper, 0x40);
+              for (uint32_t field = 0x10; field <= 0x38; field += 8) {
+                if (*wrapper > UINT64_MAX - field) break;
+                const auto child = mem.ptr(*wrapper + field);
+                if (!child) continue;
+                if (!nzl::plausible_ptr(*child)) {
+                  for (uint32_t inner = 0; inner < 8; inner += 4) {
+                    const auto raw = mem.i32(*wrapper + field + inner);
+                    if (raw) logf("[role] wrapper+0x%02X int=%d\n", field + inner, *raw);
+                  }
+                  continue;
+                }
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                logf("[role] wrapper+0x%02X -> 0x%llX class=%s\n", field,
+                     static_cast<unsigned long long>(*child),
+                     child_name[0] ? child_name : "<no-class>");
+                dump_fields("role child", *child, 0x40);
+                for (uint32_t inner = 0x10; inner <= 0x30; inner += 4) {
+                  const auto raw = mem.i32(*child + inner);
+                  if (raw && *raw >= -1 && *raw <= 8)
+                    logf("[role]   %s+0x%02X role-shaped int=%d\n",
+                         child_name[0] ? child_name : "child", inner, *raw);
+                  const auto text = mem.ptr(*child + inner);
+                  if (text && nzl::plausible_ptr(*text)) {
+                    logf("[role]   %s+0x%02X string:", child_name, inner);
+                    text_at(*text);
+                  }
+                }
+              }
+            }
+          }
           logf("[core] done\n");
         }
         // ---- nicks: the documented slot chain, this time with the string.

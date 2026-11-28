@@ -31,6 +31,7 @@
 #include <optional>
 #include <unordered_map>
 #include <windowsx.h>
+
 #include "nzl/chain.h"
 #include "nzl/na_klass.h"
 #include "nzl/driver_memory.h"
@@ -38,6 +39,10 @@
 #include "nzl/skeleton.h"
 #include "nzl/windows_profile.h"
 #include "../client/sc_client.h"
+
+// Defined far below; the metadata timing line next to the roster
+// synchronisation needs it long before that point in the file.
+static void log_line(const char* fmt, ...);
 
 static DWORD find_pid(const wchar_t* name) {
   HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -195,6 +200,11 @@ struct RenderEnt {
   // player, so the label only shows it when a real word was found.
   std::wstring weapon;
   int role = -2; // PlayerRole via description Index: 0 Settler 1 Robber 2 Cop 3 Citizen 4 Prisoner (unverified mapping)
+  // Role evidence, carried to the [geom] line only: every player of the same
+  // role shares ONE description object, and role_raw is whatever integer sits at
+  // description+0x18. Nothing is drawn from either of them yet.
+  uint64_t role_desc = 0;
+  int role_raw = -1;
   // True when the player stands inside a vehicle, i.e. behind its glass. The
   // aim assist skips those and the label says so.
   bool in_vehicle = false;
@@ -1079,15 +1089,28 @@ static void scan_nickname_from_models(Ctx& c, PlayerCacheEntry& e) {
 static constexpr uint32_t kItemInHandsOffset = 0x170;
 static constexpr uint32_t kWeaponModelOffset = 0x150;
 static bool weapon_text_ok(const std::wstring& text) {
-  if (text.size() < 2 || text.size() > 20) return false;
+  if (text.size() < 3 || text.size() > 20) return false;
   bool alphabetic = false;
   for (wchar_t ch : text) {
     const bool letter = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
     if (letter) alphabetic = true;
     const bool digit = ch >= L'0' && ch <= L'9';
-    if (!letter && !digit && ch != L'_' && ch != L'-' && ch != L' ') return false;
+    if (!letter && !digit && ch != L'_') return false;
+    // Item ids in this build are lower case snake_case ("lockpick_1",
+    // "metal_detector_1"). The 2026-11-29 log shows what else lives next to
+    // them in the model: "ProgressReload", "whiteys", "isUnlocking" - engine
+    // property and event names picked up because the scan walks every child.
+    // A capital letter is the cheap, safe separator: no real item id has one.
+    if (ch >= L'A' && ch <= L'Z') return false;
   }
-  return alphabetic;
+  if (!alphabetic) return false;
+  static const wchar_t* const kEngineWords[] = {L"ready",   L"reload", L"unlock",
+                                                L"locked",  L"cancel", L"interact",
+                                                L"progress", L"state", L"visible"};
+  for (const wchar_t* word : kEngineWords) {
+    if (text.find(word) != std::wstring::npos) return false;
+  }
+  return true;
 }
 static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
   if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
@@ -1158,6 +1181,15 @@ static void refresh_in_vehicle(Ctx& c, PlayerCache& cache) {
     if (!object_klass_name_is(*c.mem, *model, c.off.il2cpp_class_name, "InVehicleModel",
                               &c.class_name_cache))
       continue;
+    // The class name proves nothing here: InVehicleModel is attached to every
+    // character in this build, so the pointer test marked all 25 players in the
+    // 2026-11-29 log as seated (veh=1), including the men walking down the
+    // middle of the road. What is only written while riding is the model's
+    // entity id at +0x10 (the vehicle entity; +0x20 is the vehicle type). Zero
+    // or negative means on foot.
+    if (*model > UINT64_MAX - 0x10) continue;
+    const auto vehicle = c.mem->i32(*model + 0x10);
+    if (!vehicle || *vehicle <= 0) continue;
     e.in_vehicle = true;
   }
 }
@@ -1230,12 +1262,11 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
 
   // Round 3: the leaf values.
   std::vector<BatchField> level3;
-  level3.reserve(count * 6);
+  level3.reserve(count * 4);
   for (size_t i = 0; i < count; ++i) {
     const uint64_t common = nzl::plausible_ptr(l2[i * 3]) ? l2[i * 3] : 0;
     const uint64_t priv = nzl::plausible_ptr(l2[i * 3 + 1]) ? l2[i * 3 + 1] : 0;
     const uint64_t config = nzl::plausible_ptr(l1[i * 3 + 1]) ? l1[i * 3 + 1] : 0;
-    const uint64_t primitive = nzl::plausible_ptr(l1[i * 3 + 2]) ? l1[i * 3 + 2] : 0;
     const uint64_t description = nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
     level3.push_back({common && common <= UINT64_MAX - kCommonDeadOffset
                           ? common + kCommonDeadOffset
@@ -1246,44 +1277,44 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     level3.push_back({config && config <= UINT64_MAX - kConfigMaxHealthOffset
                           ? config + kConfigMaxHealthOffset
                           : 0, 4});
+    // Kept for the log only: the raw int behind the description, next to the
+    // description pointer itself. Two players of the same role share one
+    // description object, so the pointers cluster, and one known role (the
+    // owner's own) is enough to name every cluster without guessing an offset.
     level3.push_back({description && description <= UINT64_MAX - kRoleIndexOffset
                           ? description + kRoleIndexOffset
                           : 0, 4});
-    // The no-replication primitive keeps the description inline.
-    level3.push_back({primitive && primitive <= UINT64_MAX - kRoleIndexOffset
-                          ? primitive + kRoleIndexOffset
-                          : 0, 4});
-    level3.push_back({0, 0});
   }
   const std::vector<uint64_t> l3 = batch_read_fields(c.pid, level3);
 
   for (size_t i = 0; i < count; ++i) {
     auto& e = cache.entries[i];
-    if (level3[i * 6].address) {
-      const uint8_t dead = static_cast<uint8_t>(l3[i * 6] & 0xFF);
+    if (level3[i * 4].address) {
+      const uint8_t dead = static_cast<uint8_t>(l3[i * 4] & 0xFF);
       if (dead <= 1) e.dead_flags = dead;
     }
     float hp = 0.0f, maxhp = 0.0f;
-    if (level3[i * 6 + 1].address) {
-      std::memcpy(&hp, &l3[i * 6 + 1], 4);
+    if (level3[i * 4 + 1].address) {
+      std::memcpy(&hp, &l3[i * 4 + 1], 4);
       // A reading of exactly 0 means "this path did not resolve", not "dead":
       // the local player is never at zero health while the ESP draws him.
       if (std::isfinite(hp) && hp >= 1.0f && hp <= 100000.0f)
         e.hp = static_cast<int>(std::lround(hp));
     }
-    if (level3[i * 6 + 2].address) {
-      std::memcpy(&maxhp, &l3[i * 6 + 2], 4);
+    if (level3[i * 4 + 2].address) {
+      std::memcpy(&maxhp, &l3[i * 4 + 2], 4);
       if (std::isfinite(maxhp) && maxhp >= 1.0f && maxhp <= 100000.0f)
         e.maxhp = static_cast<int>(std::lround(maxhp));
     }
-    for (size_t slot : {size_t{3}, size_t{4}}) {
-      if (!level3[i * 6 + slot].address) continue;
-      const int32_t index = static_cast<int32_t>(l3[i * 6 + slot] & 0xFFFFFFFFu);
-      if (index < -1 || index > 4) continue;
-      if (index < 0) break;  // resolved as None: keep whatever was known
-      e.role = index;
-      break;
-    }
+    if (level3[i * 4 + 3].address)
+      e.role_raw = static_cast<int32_t>(l3[i * 4 + 3] & 0xFFFFFFFFu);
+    // The role is deliberately NOT taken from this chain any more. Description
+    // Index reads everywhere the value 0, and 0 is a legal role (Settler), so
+    // "in range" is not a validation and every player in the owner's screenshot
+    // was labelled SETTLER - including himself, a robber. Until a source that
+    // can be told apart from a zeroed int is found (the probe now dumps both
+    // wrappers field by field), the role stays unknown and nothing is drawn.
+    e.role = -2;
   }
 }
 // The local player, straight from the battle model: BattleEntitiesModel+0xD0 is
@@ -1406,9 +1437,16 @@ static void refresh_player_metadata(Ctx& c, PlayerCache& cache) {
     else e.hp = -1;
     if (x.maxhp >= 0) { int32_t v = (int32_t)(uint32_t)values[x.maxhp]; e.maxhp = (v > 0 && v <= 100000) ? v : 0; }
     else e.maxhp = 0;
-    e.armor = x.armor >= 0 && values[x.armor] != 0;
+    // Armour came back 1 for every player in the 2026-11-29 log, which is the
+    // same signature the role chain had before it was dropped: a chain that
+    // resolves to a constant. It is kept only where health itself is real
+    // (health is server-sided for everyone but the local player, so this is the
+    // local player), never for the rest of the lobby.
+    e.armor = x.armor >= 0 && values[x.armor] != 0 && e.hp > 0;
     e.role_raw = (x.role >= 0) ? static_cast<int32_t>(values[x.role]) : -1;
-    e.role = (e.role_raw >= 0 && e.role_raw <= 4) ? e.role_raw : -2;
+    // Same rule as refresh_core_stats: 0 is a valid role, so an in-range read
+    // proves nothing. Report the raw int in the log, draw no role.
+    e.role = -2;
     if (x.dead >= 0 && static_cast<size_t>(x.dead) < values.size())
       e.dead_flags = static_cast<uint8_t>(values[static_cast<size_t>(x.dead)] & 0xFF);
   }
@@ -1930,6 +1968,15 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
   refresh_transform_pointers(c, cache);
   refresh_player_positions(c, cache);
   if (!cache.last_meta_refresh || now - cache.last_meta_refresh >= 250) {
+    // How long a full metadata pass takes, in the log. The probe measured the
+    // driver at 10 ms per single read on 2026-11-28 (it was 0 ms the day
+    // before), and at that price a few hundred reads per pass is 2-3 seconds of
+    // stall inside the overlay - "лагает" without a single bug in the ESP. This
+    // number separates the two causes: reads that got slow, or work that is
+    // too big.
+    static ULONGLONG perf_sum_ms = 0;
+    static uint32_t perf_runs = 0;
+    const ULONGLONG perf_begin = GetTickCount64();
     refresh_player_metadata(c, cache);
     // The documented model read comes next and overwrites the chain guesses:
     // role from BattleCharacterModel+0x208, health/max health/dead from the
@@ -1955,6 +2002,13 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
       cache.last_weapon_refresh = now;
     }
     refresh_in_vehicle(c, cache);
+    perf_sum_ms += GetTickCount64() - perf_begin;
+    if (++perf_runs >= 40) {
+      log_line("[perf] metadata pass: %u runs, avg %llu ms, players=%zu\n", perf_runs,
+               static_cast<unsigned long long>(perf_sum_ms / perf_runs), cache.entries.size());
+      perf_runs = 0;
+      perf_sum_ms = 0;
+    }
     cache.last_meta_refresh = now;
   }
   // The real skeleton is cheap now (two batched reads per character) but it
@@ -4243,10 +4297,32 @@ static bool chain_classes_match(const nzl::IMemory& mem,
   }
   return true;
 }
-static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid,
+// Is the driver still serving reads, and how fast? "Waiting for validated battle
+// object" reads like a wrong offset, but on 2026-11-28 the probe measured 10 ms
+// per single read with 1 in 200 failing, and in that same session the overlay
+// never validated anything while a healthy session attaches in well under a
+// second. Eight reads of the module header answer in one line which of the two
+// it is, and the answer decides whether the profile or the driver needs work.
+static void log_transport_selftest(nzl::DriverMemory& mem, uint64_t ga, uint32_t attempt) {
+  if (!ga) return;
+  const ULONGLONG begin = GetTickCount64();
+  uint32_t ok = 0;
+  for (int i = 0; i < 8; ++i) {
+    uint64_t value = 0;
+    if (mem.read(ga + static_cast<uint64_t>(i) * 8, &value, sizeof(value))) ++ok;
+  }
+  const ULONGLONG ms = GetTickCount64() - begin;
+  const char* verdict = (ok < 8)     ? "driver is not serving every read"
+                        : (ms > 40)  ? "reads are slow (10 ms/read class)"
+                                     : "reads healthy";
+  log_line("[transport] attempt %u: %u/8 reads ok in %llu ms - %s\n", attempt, ok,
+           static_cast<unsigned long long>(ms), verdict);
+}
+static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
                                const uint64_t klass[7], const nzl::Offsets& off,
                                Ctx* ui) {
   uint64_t start = 0x10000, candidates[256];
+  uint32_t attempt = 0;
   while (start && !g_stop.load()) {
     uint64_t next = 0;
     const uint32_t found = NaScan(pid, klass[0], start, candidates, 256, &next);
@@ -4257,10 +4333,17 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid,
       if (!roster || roster->count <= 0) continue;
       return candidates[i];
     }
-    char status[128];
-    std::snprintf(status, sizeof(status), "Waiting for validated battle object... scan 0x%llX",
-                  (unsigned long long)next);
-    set_runtime(ui, pid, false, status, false);
+    // The status text no longer carries the scan address: it changed on every
+    // pass, so the old line logged the same sentence 2400 times in one session
+    // and buried everything else. The address now goes to its own line, every
+    // eighth attempt, next to the transport self-test.
+    ++attempt;
+    if (attempt == 1 || attempt % 8 == 0) {
+      log_line("[scan] attempt %u at 0x%llX (found %u candidates)\n", attempt,
+               static_cast<unsigned long long>(next), found);
+      log_transport_selftest(mem, ga, attempt);
+    }
+    set_runtime(ui, pid, false, "Waiting for validated battle object", false);
     if (!next) break;
     if (next <= start) {
       set_runtime(ui, pid, false, "Profile-gated heap scan stopped: cursor did not advance", false);
@@ -4396,7 +4479,7 @@ static void esp_worker(Ctx* ui) {
     }
     if (!game_obj) {
       set_runtime(ui, pid, false, "Profile classes OK - waiting for an active match", true);
-      game_obj = find_live_game(*mem, pid, klass, off, ui);
+      game_obj = find_live_game(*mem, pid, ga, klass, off, ui);
       if (!game_obj) {
         if (find_pid(L"ROB RUN.exe") != active_pid) continue;
         set_runtime(ui, pid, false, "Waiting for a class-validated match chain", true);
@@ -4634,6 +4717,8 @@ static void esp_worker(Ctx* ui) {
               e.skel_parent[j] = static_cast<int8_t>(std::min<int>(cached.rig_parent[j], 125));
             }
           }
+          e.role_desc = cached.role_desc;
+          e.role_raw = cached.role_raw;
           e.friend_of_mine = is_friend(work, cached.nickname, e.id);
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
@@ -4804,7 +4889,7 @@ static void esp_worker(Ctx* ui) {
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
                  "head_h=%.2f foot_off=%.2f entities=%zu\n",
                     view.width, view.height, view.fov_deg,
-                    projection ? "matrix" : "assumed", cpos.x, cpos.y, cpos.z,
+                    fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
                     cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
                     work.render.size());
         for (const auto& e : work.render) {
@@ -4820,6 +4905,8 @@ static void esp_worker(Ctx* ui) {
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
                       e.nickname.c_str(), static_cast<int>(e.nick_source),
                       e.weapon.c_str());
+          log_line("        rdesc=0x%llX raw=%d\n",
+                   static_cast<unsigned long long>(e.role_desc), e.role_raw);
         }
         if (want_shot) save_screen_bmp();
       }
@@ -4828,6 +4915,25 @@ static void esp_worker(Ctx* ui) {
       // which is what "бокс поднят" was.
       const float feet_offset = std::clamp(work.foot_offset_m, -1.2f, 0.6f);
       const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
+      // The box width is laid out along the camera's horizontal right vector, and
+      // the 2026-11-29 log says that vector is not horizontal in this build:
+      // every single player came out with width=0.0, which is exactly what
+      // happens when right has (almost) no x/z component and the shoulder
+      // segment collapses to a point. When the field is unusable the axis is
+      // rebuilt from the view direction, which is exact for a camera without
+      // roll - this game has none, so the two agree whenever the field is sane.
+      float axis_x = 0.0f, axis_z = 0.0f;
+      if (right_len > 0.2f) {
+        axis_x = cright.x / right_len;
+        axis_z = cright.z / right_len;
+      } else {
+        const float fwd_len = std::sqrt(cfwd.x * cfwd.x + cfwd.z * cfwd.z);
+        if (fwd_len > 0.05f) {
+          axis_x = cfwd.z / fwd_len;
+          axis_z = -cfwd.x / fwd_len;
+        }
+      }
+      const bool have_axis = (axis_x * axis_x + axis_z * axis_z) > 0.5f;
       const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
       for (auto& e : work.render) {
         // InVehicleModel is authoritative. The old "within 1.8 m of a car" guess
@@ -4847,8 +4953,8 @@ static void esp_worker(Ctx* ui) {
         // right vector: the box is the projection of that segment, so it hugs the
         // body at any distance instead of drifting towards the middle of the
         // screen the way a height-scaled rectangle centred on the head did.
-        if (right_len > 0.2f) {
-          const float ux = cright.x / right_len, uz = cright.z / right_len;
+        if (have_axis) {
+          const float ux = axis_x, uz = axis_z;
           const float half_shoulders = 0.36f;
           const float chest_y = feet_m + height * 0.62f;
           float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
@@ -4860,8 +4966,7 @@ static void esp_worker(Ctx* ui) {
           }
         }
         const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
-        const float ux = right_len > 0.2f ? cright.x / right_len : 0.0f;
-        const float uz = right_len > 0.2f ? cright.z / right_len : 0.0f;
+        const float ux = axis_x, uz = axis_z;
         e.point_count = 0;
         for (const AimBodyPoint& body_point : kAimBodyPoints) {
           // The lead is applied in world space, then projected, so the point stays
