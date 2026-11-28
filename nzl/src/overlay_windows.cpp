@@ -1368,16 +1368,76 @@ static void load_settings(Ctx& c) {
 }
 static HWND g_game_wnd = nullptr;
 static Ctx* g_ctx = nullptr;
-static constexpr int kMenuWidth = 1010;
-static constexpr int kMenuHeight = 700;
-static constexpr int kSidebarWidth = 152;
-static constexpr int kContentX = 166;
-static constexpr int kCardWidth = 300;
-static constexpr int kCardHeight = 58;
-static constexpr int kCardGapY = 66;
-static constexpr int kRowsPerColumn = 8;
-static const char* kTabNames[] = {"Aim", "Visuals", "Loot", "Radar", "Misc"};
-static constexpr int kTabCount = 5;
+static constexpr int kMenuWidth = 1280;
+static constexpr int kMenuHeight = 860;
+static constexpr int kSidebarWidth = 232;
+// Dashboard geometry: options are packed into two columns of section cards, the
+// way the reference overlay does it, instead of a grid of equal cards.
+static constexpr int kRowsTop = 170;
+static constexpr int kSectionHeadH = 30;
+static constexpr int kRowH = 58;
+static constexpr int kSectionGap = 14;
+static constexpr int kNavStartY = 150;
+static constexpr int kNavItemH = 36;
+static constexpr int kNavItemGap = 4;
+static constexpr int kNavGroupH = 26;
+static constexpr int kStatusH = 74;
+
+// Palette: near-black dashboard, cyan accent, red section markers, grey text
+// hierarchy. Every colour is a constant so the whole UI reads the same.
+static constexpr COLORREF kUiBg = RGB(10, 13, 17);
+static constexpr COLORREF kUiSidebar = RGB(9, 12, 15);
+static constexpr COLORREF kUiCard = RGB(14, 19, 24);
+static constexpr COLORREF kUiCardEdge = RGB(25, 32, 39);
+static constexpr COLORREF kUiRowHover = RGB(17, 23, 29);
+static constexpr COLORREF kUiText = RGB(234, 241, 246);
+static constexpr COLORREF kUiTextDim = RGB(112, 124, 136);
+static constexpr COLORREF kUiTextFaint = RGB(84, 96, 108);
+static constexpr COLORREF kUiAccent = RGB(45, 212, 238);
+static constexpr COLORREF kUiAccentDim = RGB(30, 120, 136);
+static constexpr COLORREF kUiRed = RGB(239, 92, 92);
+static constexpr COLORREF kUiGreen = RGB(108, 222, 151);
+
+struct MenuPage {
+  int tab;              // index into page_options()
+  const char* group;    // sidebar group heading
+  const char* nav;      // sidebar label
+  const char* kicker;   // small cyan line above the title
+  const char* title;    // big title
+  const char* number;   // dashboard number at the right
+  const char* subtitle; // one line under the title
+};
+static const MenuPage kPages[] = {
+    {1, "OVERVIEW", "ESP", "VISUAL SYSTEMS", "Player overlays", "01",
+     "Boxes, skeleton, names and on-screen markers."},
+    {0, "OVERVIEW", "Aimbot", "AIM SYSTEM", "Memory aimbot", "02",
+     "Crosshair control with reaction delay and drift."},
+    {2, "WORLD", "Loot", "WORLD ENTITIES", "Loot and vehicles", "03",
+     "Ground items and cars around the player."},
+    {3, "WORLD", "Radar", "NAVIGATION", "Radar", "04",
+     "Round radar, north label, camera arrow."},
+    {4, "PREFERENCES", "Config", "PREFERENCES", "Settings", "05",
+     "Basis cross-check, hotkeys and persistence."},
+};
+static constexpr int kNavCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
+
+// Sidebar hit boxes, derived from the group headings so drawing and clicking
+// can never disagree.
+static RECT nav_rect(int index) {
+  int y = kNavStartY;
+  for (int i = 0; i <= index; ++i) {
+    if (i == 0 || std::strcmp(kPages[i].group, kPages[i - 1].group) != 0)
+      y += kNavGroupH;
+    if (i == index) break;
+    y += kNavItemH + kNavItemGap;
+  }
+  return RECT{16, y, kSidebarWidth - 16, y + kNavItemH};
+}
+static int nav_index_of(int tab) {
+  for (int i = 0; i < kNavCount; ++i)
+    if (kPages[i].tab == tab) return i;
+  return 0;
+}
 
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle,
@@ -1385,46 +1445,84 @@ enum class OptionId {
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
 };
 enum class OptionKind { Toggle, Slider, Cycle };
-struct MenuOption { OptionId id; const char* label; OptionKind kind; float minv = 0, maxv = 0, step = 1; };
+struct MenuOption {
+  OptionId id;
+  const char* label;
+  OptionKind kind;
+  float minv = 0, maxv = 0, step = 1;
+  const char* unit = "";     // shown after the value of a slider
+  const char* hint = "";     // grey line under the label
+  const char* section = "";  // card the row belongs to
+};
 static const MenuOption kAimOptions[] = {
-  {OptionId::AimEnabled, "Aim assist", OptionKind::Toggle},
-  {OptionId::AimKey, "Hold key", OptionKind::Cycle},
-  {OptionId::AimBone, "Target point", OptionKind::Cycle},
-  {OptionId::AimFov, "Aim radius", OptionKind::Slider, 30, 600, 10},
-  {OptionId::AimSmooth, "Smoothing", OptionKind::Slider, 1, 20, 1},
-  {OptionId::AimRandom, "Humanize (random drift)", OptionKind::Toggle},
-  {OptionId::AimReact, "Reaction delay ms", OptionKind::Slider, 0, 500, 10},
-  {OptionId::AimJitter, "Jitter px", OptionKind::Slider, 0, 12, 1},
-  {OptionId::AimSkipVehicle, "Skip targets in cars", OptionKind::Toggle},
+  {OptionId::AimEnabled, "Aim assist", OptionKind::Toggle, 0, 0, 0, "",
+   "hold the key and the crosshair follows the target", "AIM"},
+  {OptionId::AimKey, "Hold key", OptionKind::Cycle, 0, 0, 0, "",
+   "mouse button that arms the assist", "AIM"},
+  {OptionId::AimBone, "Target point", OptionKind::Cycle, 0, 0, 0, "",
+   "where the crosshair is pulled to", "AIM"},
+  {OptionId::AimRandom, "Humanize", OptionKind::Toggle, 0, 0, 0, "",
+   "random drift so tracking looks human", "AIM"},
+  {OptionId::AimReact, "Reaction delay", OptionKind::Slider, 0, 500, 10, " ms",
+   "wait before moving on a freshly acquired target", "AIM"},
+  {OptionId::AimJitter, "Jitter", OptionKind::Slider, 0, 12, 1, " px",
+   "drift size, re-rolled every 90 ms", "AIM"},
+  {OptionId::AimSkipVehicle, "Skip targets in cars", OptionKind::Toggle, 0, 0, 0, "",
+   "leave alone anyone behind vehicle glass", "AIM"},
+  {OptionId::AimFov, "Capture radius", OptionKind::Slider, 30, 600, 10, " px",
+   "circle around the crosshair, drawn on screen", "ZONE"},
+  {OptionId::AimSmooth, "Smoothing", OptionKind::Slider, 1, 20, 1, "",
+   "higher is slower and less obvious", "ZONE"},
 };
 static const MenuOption kVisualOptions[] = {
-  {OptionId::AutoFov, "Auto FOV (from camera)", OptionKind::Toggle},
-  {OptionId::Fov, "Manual FOV", OptionKind::Slider, 30, 140, 1},
-  {OptionId::MaxDistance, "Max distance", OptionKind::Slider, 25, 1500, 25},
-  {OptionId::Boxes, "Player boxes", OptionKind::Toggle},
-  {OptionId::Skeleton, "Skeleton (approx.)", OptionKind::Toggle},
-  {OptionId::Labels, "Names / distance", OptionKind::Toggle},
-  {OptionId::ShowDead, "Show dead", OptionKind::Toggle},
-  {OptionId::Hp, "HP bars", OptionKind::Toggle},
-  {OptionId::Armor, "Armor marks", OptionKind::Toggle},
-  {OptionId::Roles, "Role labels", OptionKind::Toggle},
-  {OptionId::Tracers, "Snaplines", OptionKind::Toggle},
-  {OptionId::VisibleOnly, "On-screen only", OptionKind::Toggle},
-  {OptionId::CornerBox, "Corner boxes", OptionKind::Toggle},
-  {OptionId::RoleColors, "Role colours (criminals red)", OptionKind::Toggle},
-  {OptionId::HeadHeight, "Box height (m)", OptionKind::Slider, 1.2f, 2.4f, 0.05f},
+  {OptionId::Boxes, "Boxes", OptionKind::Toggle, 0, 0, 0, "",
+   "outlined box from feet to head", "PLAYERS"},
+  {OptionId::CornerBox, "Corner boxes", OptionKind::Toggle, 0, 0, 0, "",
+   "draw only the four corners", "PLAYERS"},
+  {OptionId::Skeleton, "Skeleton", OptionKind::Toggle, 0, 0, 0, "",
+   "stick figure inside the box", "PLAYERS"},
+  {OptionId::Labels, "Names", OptionKind::Toggle, 0, 0, 0, "",
+   "nickname and distance above the box", "PLAYERS"},
+  {OptionId::Hp, "Health bar", OptionKind::Toggle, 0, 0, 0, "",
+   "vertical bar on the left of the box", "PLAYERS"},
+  {OptionId::Armor, "Armor mark", OptionKind::Toggle, 0, 0, 0, "",
+   "ARM tag when the plate is on", "PLAYERS"},
+  {OptionId::RoleColors, "Role colours", OptionKind::Toggle, 0, 0, 0, "",
+   "robber and prisoner red, police blue, citizen green", "PLAYERS"},
+  {OptionId::MaxDistance, "Max distance", OptionKind::Slider, 25, 1500, 25, " m",
+   "nothing further away is drawn", "RANGE"},
+  {OptionId::HeadHeight, "Box height", OptionKind::Slider, 1.2f, 2.4f, 0.05f, " m",
+   "fit the box to the body", "RANGE"},
+  {OptionId::AutoFov, "Auto FOV (from camera)", OptionKind::Toggle, 0, 0, 0, "",
+   "read cot(vFov/2) at camera+0x60", "RANGE"},
+  {OptionId::Fov, "Manual FOV", OptionKind::Slider, 30, 140, 1, "\xB0",
+   "only used when Auto FOV is off", "RANGE"},
+  {OptionId::ShowDead, "Show dead", OptionKind::Toggle, 0, 0, 0, "",
+   "include corpses", "INFO"},
+  {OptionId::Roles, "Role label", OptionKind::Toggle, 0, 0, 0, "",
+   "SETTLER / ROBBER / COP next to the name", "INFO"},
+  {OptionId::Tracers, "Snaplines", OptionKind::Toggle, 0, 0, 0, "",
+   "line from the bottom of the screen to each box", "INFO"},
+  {OptionId::VisibleOnly, "On-screen only", OptionKind::Toggle, 0, 0, 0, "",
+   "skip anyone whose head leaves the frame", "INFO"},
 };
 static const MenuOption kLootOptions[] = {
-  {OptionId::Loot, "Loot ESP", OptionKind::Toggle},
-  {OptionId::Cars, "Vehicle ESP", OptionKind::Toggle},
+  {OptionId::Loot, "Loot ESP", OptionKind::Toggle, 0, 0, 0, "",
+   "ground items from the two world dictionaries", "WORLD"},
+  {OptionId::Cars, "Vehicle ESP", OptionKind::Toggle, 0, 0, 0, "",
+   "cars around the player", "WORLD"},
 };
 static const MenuOption kRadarOptions[] = {
-  {OptionId::Radar, "Radar", OptionKind::Toggle},
-  {OptionId::RadarRange, "Radar range", OptionKind::Slider, 30, 500, 10},
+  {OptionId::Radar, "Radar", OptionKind::Toggle, 0, 0, 0, "",
+   "round radar in the top right corner", "RADAR"},
+  {OptionId::RadarRange, "Radar range", OptionKind::Slider, 30, 500, 10, " m",
+   "distance from the centre to the rim", "RADAR"},
 };
 static const MenuOption kMiscOptions[] = {
-  {OptionId::BasisQuat, "Prefer quaternion (cross-check)", OptionKind::Toggle},
-  {OptionId::MenuKey, "Menu hotkey", OptionKind::Cycle},
+  {OptionId::BasisQuat, "Prefer quaternion", OptionKind::Toggle, 0, 0, 0, "",
+   "cross-check the camera basis against the quaternion", "ENGINE"},
+  {OptionId::MenuKey, "Menu hotkey", OptionKind::Cycle, 0, 0, 0, "",
+   "INSERT / DELETE / HOME / F9", "ENGINE"},
 };
 static const MenuOption* page_options(int tab, size_t& count) {
   switch (tab) {
@@ -1498,9 +1596,11 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     default: break;
   }
 }
-static void set_slider_from_x(Ctx& c, const MenuOption& item, int x, int left) {
+static void set_slider_from_x(Ctx& c, const MenuOption& item, int x, const RECT& row) {
   float lo = item.minv, hi = item.maxv;
-  float t = (float)(x - (left + 16)) / (float)(kCardWidth - 32);
+  const int track_left = row.left;
+  const int track_width = std::max(row.right - 4 - row.left, 1);
+  float t = (float)(x - track_left) / (float)track_width;
   t = std::clamp(t, 0.0f, 1.0f);
   float value = lo + t * (hi - lo);
   value = lo + std::round((value - lo) / item.step) * item.step;
@@ -1539,11 +1639,68 @@ static void activate_option(Ctx& c, OptionId id) {
     default: break;
   }
 }
-static RECT option_rect(size_t index) {
-  int col = (int)(index / kRowsPerColumn), row = (int)(index % kRowsPerColumn);
-  int left = kContentX + col * (kCardWidth + 12);
-  int top = 122 + row * kCardGapY;
-  return RECT{left, top, left + kCardWidth, top + kCardHeight};
+// Options are grouped into section cards (PLAYERS, RANGE, INFO...) and the cards
+// are packed into two columns, shortest column first - the layout the reference
+// overlay uses. One pass computes every row rect, so drawing and hit-testing
+// read the same numbers.
+struct MenuSectionBox {
+  const char* title = "";
+  int left = 0, top = 0, right = 0, bottom = 0;
+  size_t first = 0;
+  int count = 0;
+};
+struct MenuLayout {
+  int page = -1;
+  RECT rows[40]{};
+  MenuSectionBox boxes[10]{};
+  int box_count = 0;
+};
+static MenuLayout g_menu_layout;
+static const MenuLayout& menu_layout(int page) {
+  if (g_menu_layout.page == page) return g_menu_layout;
+  MenuLayout fresh;
+  fresh.page = page;
+  size_t count = 0;
+  const MenuOption* items = page_options(page, count);
+  if (count > 40) count = 40;
+  const int left_edge = kSidebarWidth + 22;
+  const int right_edge = kMenuWidth - 22;
+  const int gap = 16;
+  const int col_w = (right_edge - left_edge - gap) / 2;
+  const int col_x[2] = {left_edge, left_edge + col_w + gap};
+  int col_y[2] = {kRowsTop, kRowsTop};
+  size_t index = 0;
+  while (index < count && fresh.box_count < 10) {
+    const char* section = items[index].section ? items[index].section : "";
+    size_t next = index;
+    while (next < count && std::strcmp(items[next].section ? items[next].section : "", section) == 0)
+      ++next;
+    const int rows = static_cast<int>(next - index);
+    const int height = kSectionHeadH + rows * kRowH;
+    const int col = (col_y[0] <= col_y[1]) ? 0 : 1;
+    MenuSectionBox& box = fresh.boxes[fresh.box_count++];
+    box.title = section;
+    box.left = col_x[col];
+    box.right = col_x[col] + col_w;
+    box.top = col_y[col];
+    box.bottom = box.top + height;
+    box.first = index;
+    box.count = rows;
+    for (int row = 0; row < rows; ++row) {
+      const int top = box.top + kSectionHeadH + row * kRowH;
+      fresh.rows[index + static_cast<size_t>(row)] =
+          RECT{box.left + 12, top, box.right - 12, top + kRowH - 6};
+    }
+    col_y[col] = box.bottom + kSectionGap;
+    index = next;
+  }
+  g_menu_layout = fresh;
+  return g_menu_layout;
+}
+static RECT option_rect(int page, size_t index) {
+  const MenuLayout& layout = menu_layout(page);
+  if (index < 40) return layout.rows[index];
+  return RECT{};
 }
 static void draw_text(HDC dc, int x, int y, const char* text, COLORREF color) {
   SetTextColor(dc, color);
@@ -1569,172 +1726,251 @@ static void fill_round_rect(HDC dc, const RECT& rect, COLORREF fill,
   DeleteObject(pen);
 }
 static void draw_menu_option(HDC dc, const Ctx& c, const MenuOption& item,
-                             size_t index, HFONT label_font, HFONT hint_font) {
-  RECT r = option_rect(index);
+                             size_t index, HFONT label_font, HFONT hint_font,
+                             HFONT value_font) {
+  const RECT r = option_rect(c.menu_tab, index);
+  if (r.right <= r.left) return;
   const bool hovered = c.hover_option == static_cast<int>(index);
-  const COLORREF card_fill = hovered ? RGB(34, 37, 49) : RGB(24, 27, 36);
-  const COLORREF card_border = hovered ? RGB(112, 91, 158) : RGB(48, 53, 66);
-  fill_round_rect(dc, r, card_fill, card_border, 12);
-  if (hovered) {
-    RECT accent{r.left, r.top + 10, r.left + 3, r.bottom - 10};
-    HBRUSH accent_brush = CreateSolidBrush(RGB(174, 118, 255));
-    FillRect(dc, &accent, accent_brush);
-    DeleteObject(accent_brush);
-  }
+  if (hovered) fill_round_rect(dc, RECT{r.left - 6, r.top + 1, r.right + 6, r.bottom - 1},
+                               kUiRowHover, RGB(21, 28, 35), 8);
 
-  RECT label_rect{r.left + 15, r.top + 7, r.right - 132, r.top + 31};
   SelectObject(dc, label_font);
-  draw_fit_text(dc, label_rect, item.label, RGB(237, 239, 247),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-  char value[48] = {};
+  draw_fit_text(dc, RECT{r.left, r.top + 7, r.right - 150, r.top + 29}, item.label,
+                kUiText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+  SelectObject(dc, hint_font);
+  draw_fit_text(dc, RECT{r.left, r.top + 26, r.right - 20, r.top + 42}, item.hint,
+                kUiTextDim, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+  char value[48] = {};
   if (item.kind == OptionKind::Toggle) {
     const bool on = option_value(c, item.id);
-    std::snprintf(value, sizeof(value), "%s", on ? "ON" : "OFF");
-    RECT button{r.right - 88, r.top + 13, r.right - 14, r.top + 41};
-    fill_round_rect(dc, button, on ? RGB(88, 54, 145) : RGB(45, 49, 60),
-                    on ? RGB(150, 105, 219) : RGB(73, 79, 94), 8);
-    draw_center_text(dc, button, value, on ? RGB(250, 245, 255) : RGB(186, 191, 204));
-    SelectObject(dc, hint_font);
-    draw_text(dc, r.left + 16, r.top + 37,
-              on ? "Enabled - click to turn off" : "Disabled - click to turn on",
-              RGB(145, 151, 166));
+    RECT track{r.right - 48, r.top + 12, r.right - 6, r.top + 32};
+    fill_round_rect(dc, track, on ? RGB(15, 58, 68) : RGB(24, 30, 37),
+                    on ? kUiAccentDim : RGB(38, 46, 55), 10);
+    const int knob_x = on ? track.right - 10 : track.left + 10;
+    const COLORREF knob_colour = on ? kUiAccent : RGB(96, 107, 119);
+    HBRUSH knob = CreateSolidBrush(knob_colour);
+    HPEN knob_pen = CreatePen(PS_SOLID, 1, knob_colour);
+    HGDIOBJ old_brush = SelectObject(dc, knob);
+    HGDIOBJ old_pen = SelectObject(dc, knob_pen);
+    Ellipse(dc, knob_x - 7, track.top + 3, knob_x + 7, track.bottom - 3);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(knob);
+    DeleteObject(knob_pen);
   } else if (item.kind == OptionKind::Slider) {
     const float v = option_number(c, item.id);
-    if (item.step < 1.0f) std::snprintf(value, sizeof(value), "%.2f", v);
-    else std::snprintf(value, sizeof(value), "%.0f", v);
-    RECT value_button{r.right - 74, r.top + 6, r.right - 13, r.top + 28};
-    fill_round_rect(dc, value_button, RGB(39, 34, 52), RGB(77, 64, 101), 7);
-    draw_center_text(dc, value_button, value, RGB(218, 196, 255));
-    RECT track{r.left + 16, r.top + 45, r.right - 16, r.top + 50};
-    fill_round_rect(dc, track, RGB(54, 59, 72), RGB(54, 59, 72), 4);
+    if (item.step < 1.0f) std::snprintf(value, sizeof(value), "%.2f%s", v, item.unit);
+    else std::snprintf(value, sizeof(value), "%.0f%s", v, item.unit);
+    SelectObject(dc, value_font);
+    draw_fit_text(dc, RECT{r.right - 170, r.top + 4, r.right - 6, r.top + 24}, value,
+                  RGB(196, 226, 235), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    RECT track{r.left, r.top + 46, r.right - 6, r.top + 49};
+    fill_round_rect(dc, track, RGB(26, 33, 40), RGB(26, 33, 40), 2);
     const float t = item.maxv > item.minv
         ? std::clamp((v - item.minv) / (item.maxv - item.minv), 0.0f, 1.0f)
         : 0.0f;
     RECT fill = track;
-    fill.right = fill.left + static_cast<int>((fill.right - fill.left) * t);
+    fill.right = track.left + static_cast<int>((track.right - track.left) * t);
     if (fill.right > fill.left)
-      fill_round_rect(dc, fill, RGB(162, 104, 235), RGB(162, 104, 235), 4);
-    const int knob_x = fill.left + static_cast<int>((track.right - track.left) * t);
-    HBRUSH knob = CreateSolidBrush(RGB(244, 236, 255));
-    HPEN knob_border = CreatePen(PS_SOLID, 1, RGB(160, 116, 226));
+      fill_round_rect(dc, fill, RGB(34, 170, 190), RGB(34, 170, 190), 2);
+    const int knob_x = track.left + static_cast<int>((track.right - track.left) * t);
+    HBRUSH knob = CreateSolidBrush(RGB(226, 246, 250));
+    HPEN knob_pen = CreatePen(PS_SOLID, 1, RGB(34, 170, 190));
     HGDIOBJ old_brush = SelectObject(dc, knob);
-    HGDIOBJ old_pen = SelectObject(dc, knob_border);
-    Ellipse(dc, knob_x - 5, track.top - 4, knob_x + 5, track.bottom + 4);
+    HGDIOBJ old_pen = SelectObject(dc, knob_pen);
+    Ellipse(dc, knob_x - 5, r.top + 41, knob_x + 5, r.top + 54);
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     DeleteObject(knob);
-    DeleteObject(knob_border);
+    DeleteObject(knob_pen);
   } else {
     if (item.id == OptionId::AimKey)
-      std::snprintf(value, sizeof(value), "< %s >", kAimKeyNames[std::clamp(c.aim_key, 0, 3)]);
+      std::snprintf(value, sizeof(value), "%s", kAimKeyNames[std::clamp(c.aim_key, 0, 3)]);
     else if (item.id == OptionId::AimBone)
-      std::snprintf(value, sizeof(value), "< %s >", kBoneNames[std::clamp(c.aim_bone, 0, 2)]);
+      std::snprintf(value, sizeof(value), "%s", kBoneNames[std::clamp(c.aim_bone, 0, 2)]);
     else
-      std::snprintf(value, sizeof(value), "< %s >", kMenuKeyNames[std::clamp(c.menu_key, 0, 3)]);
-    RECT button{r.right - 122, r.top + 12, r.right - 13, r.top + 41};
-    fill_round_rect(dc, button, hovered ? RGB(57, 43, 79) : RGB(40, 35, 52),
-                    RGB(84, 69, 111), 8);
-    draw_center_text(dc, button, value, RGB(221, 202, 255));
-    SelectObject(dc, hint_font);
-    draw_text(dc, r.left + 16, r.top + 37, "Click to cycle options", RGB(145, 151, 166));
+      std::snprintf(value, sizeof(value), "%s", kMenuKeyNames[std::clamp(c.menu_key, 0, 3)]);
+    RECT button{r.right - 140, r.top + 11, r.right - 6, r.top + 33};
+    fill_round_rect(dc, button, hovered ? RGB(22, 30, 37) : RGB(19, 25, 31),
+                    RGB(31, 42, 50), 8);
+    SelectObject(dc, value_font);
+    draw_center_text(dc, button, value, RGB(196, 226, 235));
   }
 }
+static void draw_pill(HDC dc, const RECT& r, const char* text, COLORREF text_colour,
+                      COLORREF dot_colour, bool with_dot, HFONT font) {
+  fill_round_rect(dc, r, RGB(15, 20, 25), RGB(27, 35, 42), 12);
+  if (with_dot) {
+    HBRUSH dot = CreateSolidBrush(dot_colour);
+    HPEN dot_pen = CreatePen(PS_SOLID, 1, dot_colour);
+    HGDIOBJ old_brush = SelectObject(dc, dot);
+    HGDIOBJ old_pen = SelectObject(dc, dot_pen);
+    Ellipse(dc, r.left + 10, r.top + 9, r.left + 16, r.top + 15);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(dot);
+    DeleteObject(dot_pen);
+  }
+  SelectObject(dc, font);
+  draw_text(dc, r.left + (with_dot ? 24 : 14), r.top + 7, text, text_colour);
+}
 static void draw_menu(HDC dc, const RECT& client, const Ctx& c) {
-  HBRUSH bg = CreateSolidBrush(RGB(13, 15, 21));
+  HBRUSH bg = CreateSolidBrush(kUiBg);
   FillRect(dc, &client, bg);
   DeleteObject(bg);
   RECT side{0, 0, kSidebarWidth, client.bottom};
-  HBRUSH side_brush = CreateSolidBrush(RGB(18, 20, 28));
+  HBRUSH side_brush = CreateSolidBrush(kUiSidebar);
   FillRect(dc, &side, side_brush);
   DeleteObject(side_brush);
   RECT divider{kSidebarWidth - 1, 0, kSidebarWidth, client.bottom};
-  HBRUSH divider_brush = CreateSolidBrush(RGB(38, 41, 53));
+  HBRUSH divider_brush = CreateSolidBrush(RGB(21, 27, 33));
   FillRect(dc, &divider, divider_brush);
   DeleteObject(divider_brush);
   SetBkMode(dc, TRANSPARENT);
 
-  HFONT title = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+  HFONT f_title = CreateFontA(25, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT normal = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+  HFONT f_head = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT small_font = CreateFontA(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+  HFONT f_body = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HGDIOBJ old_font = SelectObject(dc, title);
+  HFONT f_small = CreateFontA(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+      CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+  HFONT f_tiny = CreateFontA(10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+      CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+  HGDIOBJ old_font = SelectObject(dc, f_body);
 
-  RECT logo{18, 18, 48, 48};
-  fill_round_rect(dc, logo, RGB(112, 69, 178), RGB(157, 111, 220), 9);
-  draw_center_text(dc, logo, "N", RGB(255, 255, 255));
-  draw_text(dc, 59, 19, "NZL STUDIO", RGB(241, 238, 248));
-  SelectObject(dc, small_font);
-  draw_text(dc, 18, 59, "ROB RUN  |  CONTROL", RGB(129, 135, 151));
+  // --- sidebar: logo, search, grouped navigation -------------------------
+  RECT logo{22, 22, 48, 48};
+  fill_round_rect(dc, logo, RGB(13, 52, 60), RGB(32, 120, 136), 8);
+  draw_center_text(dc, logo, "N", RGB(120, 235, 250));
+  SelectObject(dc, f_head);
+  draw_text(dc, 58, 20, "NZL", kUiText);
+  SelectObject(dc, f_tiny);
+  draw_text(dc, 100, 27, "STUDIO", kUiTextFaint);
+  draw_text(dc, 58, 42, "WARHAX LAYOUT", RGB(58, 160, 176));
 
-  for (int i = 0; i < kTabCount; ++i) {
-    RECT tab{10, 96 + i * 54, kSidebarWidth - 10, 140 + i * 54};
-    const bool active = i == c.menu_tab;
+  RECT search{18, 72, kSidebarWidth - 18, 106};
+  fill_round_rect(dc, search, RGB(13, 18, 22), RGB(26, 33, 40), 8);
+  SelectObject(dc, f_small);
+  draw_text(dc, search.left + 12, search.top + 9, "Search settings...", RGB(72, 83, 95));
+
+  for (int i = 0; i < kNavCount; ++i) {
+    if (i == 0 || std::strcmp(kPages[i].group, kPages[i - 1].group) != 0) {
+      RECT heading = nav_rect(i);
+      SelectObject(dc, f_tiny);
+      draw_text(dc, 24, heading.top - kNavGroupH + 4, kPages[i].group, RGB(96, 110, 124));
+    }
+    const RECT item = nav_rect(i);
+    const bool active = kPages[i].tab == c.menu_tab;
     const bool hovered = i == c.hover_tab;
-    if (active || hovered) {
-      fill_round_rect(dc, tab, active ? RGB(45, 34, 64) : RGB(29, 32, 43),
-                      active ? RGB(80, 61, 111) : RGB(50, 55, 69), 9);
-    }
+    if (active)
+      fill_round_rect(dc, item, RGB(14, 26, 30), RGB(24, 46, 52), 8);
+    else if (hovered)
+      fill_round_rect(dc, item, RGB(15, 20, 25), RGB(26, 33, 40), 8);
     if (active) {
-      RECT stripe{tab.left, tab.top + 9, tab.left + 3, tab.bottom - 9};
-      HBRUSH accent = CreateSolidBrush(RGB(176, 119, 245));
-      FillRect(dc, &stripe, accent);
-      DeleteObject(accent);
+      RECT bar{item.left, item.top + 8, item.left + 3, item.bottom - 8};
+      HBRUSH bar_brush = CreateSolidBrush(kUiAccent);
+      FillRect(dc, &bar, bar_brush);
+      DeleteObject(bar_brush);
     }
-    SelectObject(dc, normal);
-    draw_text(dc, tab.left + 16, tab.top + 14, kTabNames[i],
-              active ? RGB(246, 237, 255) : (hovered ? RGB(214, 209, 228) : RGB(154, 160, 175)));
+    HPEN icon_pen = CreatePen(PS_SOLID, 1, active ? RGB(72, 200, 220) : kUiTextFaint);
+    HGDIOBJ icon_old_pen = SelectObject(dc, icon_pen);
+    HGDIOBJ icon_old_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Ellipse(dc, item.left + 14, item.top + 11, item.left + 26, item.top + 23);
+    SelectObject(dc, icon_old_brush);
+    SelectObject(dc, icon_old_pen);
+    DeleteObject(icon_pen);
+    SelectObject(dc, f_body);
+    draw_text(dc, item.left + 38, item.top + 9, kPages[i].nav,
+              active ? RGB(236, 246, 250) : RGB(150, 160, 172));
   }
 
-  SelectObject(dc, small_font);
-  draw_text(dc, 18, client.bottom - 46, "INSERT  toggle menu", RGB(158, 164, 178));
-  draw_text(dc, 18, client.bottom - 26, "END  exit", RGB(121, 128, 144));
+  SelectObject(dc, f_body);
+  draw_text(dc, 22, client.bottom - 64, "NZL CONTROL", RGB(196, 206, 216));
+  SelectObject(dc, f_tiny);
+  draw_text(dc, 22, client.bottom - 44, "INSERT   open / close menu", kUiTextFaint);
+  draw_text(dc, 22, client.bottom - 29, "END      exit overlay", kUiTextFaint);
 
-  SelectObject(dc, title);
-  draw_text(dc, kContentX, 20, kTabNames[std::clamp(c.menu_tab, 0, kTabCount - 1)],
-            RGB(241, 239, 248));
-  RECT close{client.right - 43, 10, client.right - 11, 42};
-  fill_round_rect(dc, close, c.hover_close ? RGB(105, 44, 59) : RGB(34, 36, 47),
-                  c.hover_close ? RGB(177, 77, 96) : RGB(57, 61, 75), 9);
-  draw_center_text(dc, close, "X", c.hover_close ? RGB(255, 226, 231) : RGB(205, 207, 218));
+  // --- top bar: status pills and the close button ------------------------
+  char pill_text[64] = {};
+  RECT state_pill{client.right - 372, 14, client.right - 236, 42};
+  std::snprintf(pill_text, sizeof(pill_text), "%s",
+                c.esp_ready ? "live" : "waiting...");
+  draw_pill(dc, state_pill, pill_text, c.esp_ready ? kUiGreen : kUiRed,
+            c.esp_ready ? kUiGreen : kUiRed, true, f_small);
+  RECT fps_pill{client.right - 228, 14, client.right - 140, 42};
+  std::snprintf(pill_text, sizeof(pill_text), "tgt %zu", c.render.size());
+  draw_pill(dc, fps_pill, pill_text, kUiTextDim, kUiTextDim, false, f_small);
+  RECT key_pill{client.right - 132, 14, client.right - 60, 42};
+  draw_pill(dc, key_pill, kMenuKeyNames[std::clamp(c.menu_key, 0, 3)], kUiTextDim,
+            kUiTextDim, false, f_small);
+  RECT close{client.right - 52, 12, client.right - 20, 44};
+  fill_round_rect(dc, close, c.hover_close ? RGB(70, 26, 34) : RGB(20, 26, 32),
+                  c.hover_close ? kUiRed : RGB(36, 44, 52), 8);
+  SelectObject(dc, f_body);
+  draw_center_text(dc, close, "X", c.hover_close ? RGB(255, 226, 231) : kUiTextDim);
 
-  RECT status{kContentX, 52, client.right - 56, 110};
-  const COLORREF status_fill = c.esp_ready ? RGB(24, 54, 44) : RGB(48, 40, 28);
-  const COLORREF status_edge = c.esp_ready ? RGB(47, 102, 75) : RGB(98, 77, 44);
-  fill_round_rect(dc, status, status_fill, status_edge, 9);
-  HBRUSH dot_brush = CreateSolidBrush(c.esp_ready ? RGB(108, 222, 151) : RGB(236, 184, 84));
-  HPEN dot_pen = CreatePen(PS_SOLID, 1, c.esp_ready ? RGB(108, 222, 151) : RGB(236, 184, 84));
-  HGDIOBJ old_dot_brush = SelectObject(dc, dot_brush);
-  HGDIOBJ old_dot_pen = SelectObject(dc, dot_pen);
-  Ellipse(dc, status.left + 12, status.top + 24, status.left + 22, status.top + 34);
-  SelectObject(dc, old_dot_brush);
-  SelectObject(dc, old_dot_pen);
-  DeleteObject(dot_brush);
-  DeleteObject(dot_pen);
-  SelectObject(dc, small_font);
-  RECT status_text{status.left + 32, status.top + 3, status.right - 12, status.bottom - 3};
-  draw_fit_text(dc, status_text, c.status.c_str(),
-                c.esp_ready ? RGB(183, 239, 202) : RGB(243, 211, 158),
+  // --- page heading ------------------------------------------------------
+  const MenuPage& page = kPages[std::clamp(nav_index_of(c.menu_tab), 0, kNavCount - 1)];
+  const int content_x = kSidebarWidth + 22;
+  SelectObject(dc, f_tiny);
+  draw_text(dc, content_x, 64, page.kicker, RGB(58, 160, 176));
+  SelectObject(dc, f_title);
+  draw_text(dc, content_x, 80, page.title, kUiText);
+  SelectObject(dc, f_small);
+  draw_text(dc, content_x, 118, page.subtitle, kUiTextDim);
+  SelectObject(dc, f_title);
+  draw_fit_text(dc, RECT{client.right - 130, 70, client.right - 56, 122}, page.number,
+                RGB(32, 74, 84), DT_RIGHT | DT_TOP | DT_SINGLELINE);
+
+  // --- section cards -----------------------------------------------------
+  size_t option_count = 0;
+  const MenuOption* options = page_options(c.menu_tab, option_count);
+  const MenuLayout& layout = menu_layout(c.menu_tab);
+  for (int box_index = 0; box_index < layout.box_count; ++box_index) {
+    const MenuSectionBox& box = layout.boxes[box_index];
+    fill_round_rect(dc, RECT{box.left, box.top, box.right, box.bottom}, kUiCard,
+                    kUiCardEdge, 12);
+    HBRUSH dot = CreateSolidBrush(kUiRed);
+    HPEN dot_pen = CreatePen(PS_SOLID, 1, kUiRed);
+    HGDIOBJ old_brush = SelectObject(dc, dot);
+    HGDIOBJ old_pen = SelectObject(dc, dot_pen);
+    Ellipse(dc, box.left + 18, box.top + 12, box.left + 25, box.top + 19);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(dot);
+    DeleteObject(dot_pen);
+    SelectObject(dc, f_tiny);
+    draw_text(dc, box.left + 34, box.top + 9, box.title, RGB(198, 208, 218));
+    for (int row = 0; row < box.count; ++row) {
+      const size_t option_index = box.first + static_cast<size_t>(row);
+      if (option_index >= option_count) break;
+      draw_menu_option(dc, c, options[option_index], option_index, f_body, f_small, f_small);
+    }
+  }
+
+  // --- status strip ------------------------------------------------------
+  RECT status{content_x, client.bottom - kStatusH - 12, client.right - 22,
+              client.bottom - 12};
+  fill_round_rect(dc, status, RGB(12, 16, 21), RGB(24, 31, 38), 10);
+  SelectObject(dc, f_tiny);
+  draw_fit_text(dc, RECT{status.left + 12, status.top + 8, status.right - 12, status.bottom - 6},
+                c.status.c_str(), c.esp_ready ? RGB(150, 214, 178) : RGB(226, 196, 140),
                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-  size_t count = 0;
-  const MenuOption* items = page_options(c.menu_tab, count);
-  for (size_t i = 0; i < count; ++i)
-    draw_menu_option(dc, c, items[i], i, normal, small_font);
-
-  SelectObject(dc, small_font);
-  draw_text(dc, kContentX, client.bottom - 23,
-            "Click a control to change it  |  Drag a slider  |  Insert hides",
-            RGB(115, 122, 138));
   SelectObject(dc, old_font);
-  DeleteObject(title);
-  DeleteObject(normal);
-  DeleteObject(small_font);
+  DeleteObject(f_title);
+  DeleteObject(f_head);
+  DeleteObject(f_body);
+  DeleteObject(f_small);
+  DeleteObject(f_tiny);
 }
 static RECT g_option_rect_drag{};
 static int g_drag_option = -1;
@@ -2104,10 +2340,10 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     {
       std::lock_guard<std::mutex> lock(g_state_mutex);
       if (!g_ctx) return 0;
-      for (int i = 0; i < kTabCount; ++i) {
-        RECT r{10, 96 + i * 54, kSidebarWidth - 10, 140 + i * 54};
+      for (int i = 0; i < kNavCount; ++i) {
+        const RECT r = nav_rect(i);
         if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-          g_ctx->menu_tab = i;
+          g_ctx->menu_tab = kPages[i].tab;
           g_ctx->hover_option = -1;
           changed = true;
           break;
@@ -2116,11 +2352,11 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (!changed && x >= kSidebarWidth) {
         size_t count = 0; const MenuOption* items = page_options(g_ctx->menu_tab, count);
         for (size_t i = 0; i < count; ++i) {
-          RECT r = option_rect(i);
+          RECT r = option_rect(g_ctx->menu_tab, i);
           if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) continue;
           if (items[i].kind == OptionKind::Slider) {
             g_drag_option = (int)i; g_option_rect_drag = r; g_drag_modified = true;
-            set_slider_from_x(*g_ctx, items[i], x, r.left);
+            set_slider_from_x(*g_ctx, items[i], x, r);
             SetCapture(h);
           } else {
             activate_option(*g_ctx, items[i].id);
@@ -2149,7 +2385,7 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_ctx) {
           size_t count = 0; const MenuOption* items = page_options(g_ctx->menu_tab, count);
           if ((size_t)g_drag_option < count && items[g_drag_option].kind == OptionKind::Slider) {
-            set_slider_from_x(*g_ctx, items[g_drag_option], x, g_option_rect_drag.left);
+            set_slider_from_x(*g_ctx, items[g_drag_option], x, g_option_rect_drag);
             changed = true;
           }
         }
@@ -2170,8 +2406,8 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int hover_tab = -1;
         int hover_option = -1;
         const bool hover_close = y >= 10 && y < 42 && x >= kMenuWidth - 43 && x < kMenuWidth - 11;
-        for (int i = 0; i < kTabCount; ++i) {
-          RECT r{10, 96 + i * 54, kSidebarWidth - 10, 140 + i * 54};
+        for (int i = 0; i < kNavCount; ++i) {
+          const RECT r = nav_rect(i);
           if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
             hover_tab = i;
             break;
@@ -2181,7 +2417,7 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           size_t count = 0;
           page_options(g_ctx->menu_tab, count);
           for (size_t i = 0; i < count; ++i) {
-            const RECT r = option_rect(i);
+            const RECT r = option_rect(g_ctx->menu_tab, i);
             if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
               hover_option = static_cast<int>(i);
               break;
