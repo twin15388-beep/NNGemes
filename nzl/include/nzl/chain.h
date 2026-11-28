@@ -238,6 +238,6 @@ struct ProjectionTerms {
 };
 std::optional<ProjectionTerms> find_projection_matrix(const IMemory& m,
                                                       uint64_t camera_model,
-                                                      uint32_t scan_end = 0x200,
+                                                      uint32_t scan_end = 0x800,
                                                       uint32_t step = 8);
 }

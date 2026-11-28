@@ -113,10 +113,12 @@ std::vector<PlayerSnap> snapshot_players(const IMemory& memory,
         const auto id = memory.i32(*character + offsets.char_id);
         if (id) player.id = *id;
       }
-      if (*character <= UINT64_MAX - offsets.char_is_dead) {
-        const auto dead = memory.u8(*character + offsets.char_is_dead);
-        if (dead) player.dead = *dead != 0;
-      }
+      // The byte at char_is_dead is NOT a boolean: live values are 0x20, 0x40,
+      // 0x80, 0xA0, 0xC0, 0xE0 - a flags field. Treating "non-zero" as dead
+      // marked almost every living player dead, and the "hide dead" filter then
+      // removed exactly the people the ESP is for. Until a real death signal
+      // (health, or a confirmed bit) is validated, nothing is marked dead.
+      (void)offsets.char_is_dead;
 
       player.pos = *position;
       player.dist = len(sub(*position, local_pos));

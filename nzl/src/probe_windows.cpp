@@ -515,6 +515,18 @@ int main(int argc, char** argv) {
       } else {
         logf("[camera] projection=NONE - falling back to assumed fov=%.1f\n",
              view.fov_deg);
+        // No matrix, so look for the one number that matters - a vertical
+        // cotangent 1/tan(fov/2) sits between 0.5 and 4 for any sane lens.
+        unsigned candidates = 0;
+        for (uint32_t field = 0; field < 0x400 && candidates < 12; field += 4) {
+          if (live_chain.camera_model > UINT64_MAX - field) break;
+          const auto value = mem.f32(live_chain.camera_model + field);
+          if (!value || !std::isfinite(*value)) continue;
+          if (!(*value > 0.5f && *value < 4.0f)) continue;
+          const float fov = std::atan(1.0f / *value) * 2.0f * 57.2957795f;
+          logf("    cam+0x%X = %.5f  -> fov %.1f\n", field, *value, fov);
+          ++candidates;
+        }
       }
       const auto draws = nzl::build_draw_list(view, players, 500.0f);
       size_t drawn_players = 0;
@@ -621,6 +633,7 @@ int main(int argc, char** argv) {
           if (!sample_header) continue;
           unsigned sampled = 0;
           std::vector<uint64_t> sampled_values;
+          std::string first_entry_class;
           for (int index = 0;
                static_cast<uint32_t>(index) < sample_header->array_length &&
                sampled < 6;
@@ -636,13 +649,15 @@ int main(int argc, char** argv) {
               continue;
             logf("    slot[%d] 0x%llX %s\n", index,
                  static_cast<unsigned long long>(*entry), entry_name);
+            if (sampled == 0) first_entry_class = entry_name;
             sampled_values.push_back(*entry);
             ++sampled;
           }
           // Loot has no verified transform offset. For loot-ish dictionaries,
           // name the fields of the first value so the transform field becomes
           // visible instead of guessed.
-          if (std::strstr(value_name, "Loot") && !sampled_values.empty()) {
+          if (std::strstr(first_entry_class.c_str(), "Loot") &&
+              !sampled_values.empty()) {
             const uint64_t loot_object = sampled_values.front();
             for (uint32_t field = 0x10; field < 0x100; field += 8) {
               if (loot_object > UINT64_MAX - field) break;
@@ -658,7 +673,7 @@ int main(int argc, char** argv) {
               logf("      loot+0x%X -> 0x%llX %s\n", field,
                    static_cast<unsigned long long>(*candidate), candidate_name);
             }
-            logf("      loot_scan done for %s\n", value_name);
+            logf("      loot_scan done for %s\n", first_entry_class.c_str());
           }
         }
         logf("[sweep] named_fields=%u\n", reported);

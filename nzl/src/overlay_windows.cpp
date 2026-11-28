@@ -421,6 +421,7 @@ struct PlayerCacheEntry {
   uint64_t character = 0, transform = 0, private_model = 0, armor_prim = 0, role_prim = 0;
   uint64_t hp_value_addr = 0, hp_max_addr = 0, armor_value_addr = 0, role_index_addr = 0;
   nzl::Vec3f pos{}; int32_t id = 0, hp = -1, maxhp = 0, role = -2; bool dead = false, armor = false;
+  uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
   std::wstring nickname;
   nzl::SkeletonSnapshot skeleton;
   nzl::SkeletonReadStage skeleton_stage = nzl::SkeletonReadStage::ProfileDisabled;
@@ -560,7 +561,12 @@ static bool refresh_player_records(Ctx& c, PlayerCache& cache) {
     if (e.id != id) e.nickname.clear();
     e.id = id;
     e.transform = field_value(indices[i].transform);
-    e.dead = field_value(indices[i].dead) != 0;
+    // The byte at char_is_dead is a flags mask (live values 0x20/0x40/0x80/
+    // 0xA0/0xC0/0xE0), not a boolean. Reading it as one marked nearly every
+    // living player dead, and the "hide dead" filter then removed the players
+    // this ESP exists for. Kept for diagnostics only until a real death signal
+    // is validated.
+    e.dead_flags = static_cast<uint8_t>(field_value(indices[i].dead) & 0xFF);
     e.private_model = field_value(indices[i].private_model);
     e.armor_prim = field_value(indices[i].armor_primitive);
     e.role_prim = field_value(indices[i].role_primitive);
@@ -730,8 +736,8 @@ static void refresh_player_metadata(Ctx& c, PlayerCache& cache) {
     else e.maxhp = 0;
     e.armor = x.armor >= 0 && values[x.armor] != 0;
     e.role = (x.role >= 0 && values[x.role] <= 4) ? (int32_t)values[x.role] : -2;
-    e.dead = x.dead >= 0 && static_cast<size_t>(x.dead) < values.size() &&
-             values[static_cast<size_t>(x.dead)] != 0;
+    if (x.dead >= 0 && static_cast<size_t>(x.dead) < values.size())
+      e.dead_flags = static_cast<uint8_t>(values[static_cast<size_t>(x.dead)] & 0xFF);
   }
 }
 static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
@@ -2238,13 +2244,18 @@ static void esp_worker(Ctx* ui) {
       view.width = std::max(work.width, 1); view.height = std::max(work.height, 1); view.fov_deg = work.fov;
       if (projection) { view.proj_x = projection->proj_x; view.proj_y = projection->proj_y; }
       work.render.clear();
-      size_t culled_dead = 0, culled_distance = 0, culled_view = 0, culled_edge = 0;
+      size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
+             culled_view = 0, culled_edge = 0;
       const float bone_height[] = {work.off.aim_head_height_m,
                                    work.off.aim_chest_height_m,
                                    work.off.aim_pelvis_height_m};
       int bone = std::clamp(work.aim_bone, 0, 2);
       for (auto& p : players) {
         if (p.dead && !work.show_dead) { ++culled_dead; continue; }
+        // The game's camera sits inside the local character (measured 1.5 m in
+        // the owner's live match), so anything that close is the player
+        // themselves and must not get a box.
+        if (p.dist < 2.5f) { ++culled_self; continue; }
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
         float fx, fy, fd, hx, hy, hd, ax, ay, ad;
         nzl::Vec3f head{p.pos.x, p.pos.y + work.off.head_height_m, p.pos.z};
