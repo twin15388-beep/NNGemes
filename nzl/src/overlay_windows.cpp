@@ -234,6 +234,9 @@ struct Ctx {
   // Height of the box: the profile's 1.80 m guess is adjustable in the menu so
   // the box can be fitted to the body instead of floating above or cutting feet.
   float head_height_m = nzl::game_profile::kOwnerProfile26866884.head_height_m;
+  // The entity position is not on the ground: the owner's boxes floated about
+  // 0.45 m above the feet. Negative moves the whole box down.
+  float foot_offset_m = -0.45f;
   float aim_react_ms = 120.0f;
   float aim_jitter_px = 3.0f;
   float aim_lead_ms = 60.0f;  // ping/velocity prediction window
@@ -1328,6 +1331,7 @@ static void save_settings(Ctx& c) {
   if (!f) return;
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
+  std::fprintf(f, "foot_offset=%.2f\n", c.foot_offset_m);
   std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms,
@@ -1345,6 +1349,7 @@ static void load_settings(Ctx& c) {
     if (std::sscanf(line, "%63[^=]=%lf", key, &val) != 2) continue;
     std::string k = key;
     if (k == "head_height") c.head_height_m = std::clamp((float)val, 1.2f, 2.4f);
+    else if (k == "foot_offset") c.foot_offset_m = std::clamp((float)val, -1.2f, 0.6f);
     else if (k == "fov") c.fov = (float)val; else if (k == "max_dist") c.max_dist = (float)val;
     else if (k == "radar_range") c.radar_range = (float)val; else if (k == "aim_fov") c.aim_fov = (float)val;
     else if (k == "aim_smooth") c.aim_smooth = (float)val;
@@ -1451,7 +1456,7 @@ static int nav_index_of(int tab) {
 
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead,
-  AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight,
+  AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
 };
 enum class OptionKind { Toggle, Slider, Cycle };
@@ -1505,6 +1510,8 @@ static const MenuOption kVisualOptions[] = {
    "nothing further away is drawn", "RANGE"},
   {OptionId::HeadHeight, "Box height", OptionKind::Slider, 1.2f, 2.4f, 0.05f, " m",
    "fit the box to the body", "RANGE"},
+  {OptionId::FootOffset, "Feet offset", OptionKind::Slider, -1.2f, 0.6f, 0.05f, " m",
+   "move the whole box down until it sits on the feet", "RANGE"},
   {OptionId::AutoFov, "Auto FOV (from camera)", OptionKind::Toggle, 0, 0, 0, "",
    "read cot(vFov/2) at camera+0x60", "RANGE"},
   {OptionId::Fov, "Manual FOV", OptionKind::Slider, 30, 140, 1, "\xB0",
@@ -1552,7 +1559,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_roles = src.show_roles; dst.show_cars = src.show_cars; dst.tracers = src.tracers; dst.visible_only = src.visible_only;
   dst.auto_fov = src.auto_fov; dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
-  dst.head_height_m = src.head_height_m;
+  dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
   dst.aim_react_ms = src.aim_react_ms; dst.aim_jitter_px = src.aim_jitter_px;
   dst.aim_lead_ms = src.aim_lead_ms;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
@@ -1591,6 +1598,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::AimSmooth: return c.aim_smooth;
     case OptionId::RadarRange: return c.radar_range;
     case OptionId::HeadHeight: return c.head_height_m;
+    case OptionId::FootOffset: return c.foot_offset_m;
     case OptionId::AimReact: return c.aim_react_ms;
     case OptionId::AimJitter: return c.aim_jitter_px;
     case OptionId::AimLead: return c.aim_lead_ms;
@@ -1605,6 +1613,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::AimSmooth: c.aim_smooth = value; break;
     case OptionId::RadarRange: c.radar_range = value; break;
     case OptionId::HeadHeight: c.head_height_m = value; break;
+    case OptionId::FootOffset: c.foot_offset_m = value; break;
     case OptionId::AimReact: c.aim_react_ms = value; break;
     case OptionId::AimJitter: c.aim_jitter_px = value; break;
     case OptionId::AimLead: c.aim_lead_ms = value; break;
@@ -2944,9 +2953,14 @@ static void esp_worker(Ctx* ui) {
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
         float fx, fy, fd, hx, hy, hd;
         const float head_m = std::clamp(work.head_height_m, 1.2f, 2.4f);
-        nzl::Vec3f head{p.pos.x, p.pos.y + head_m, p.pos.z};
-        if (!nzl::world_to_screen_loose(view, p.pos, fx, fy, fd) ||
-            !nzl::world_to_screen_loose(view, head, hx, hy, hd)) { ++culled_view; continue; }
+        // The reported position is not on the ground - the owner's screenshots
+        // show boxes floating a hand above the feet - so every vertical number is
+        // measured from a feet point the menu can shift (foot_offset_m).
+        const float feet_m = p.pos.y + std::clamp(work.foot_offset_m, -1.2f, 0.6f);
+        if (!nzl::world_to_screen_loose(view, {p.pos.x, feet_m, p.pos.z}, fx, fy, fd) ||
+            !nzl::world_to_screen_loose(view, {p.pos.x, feet_m + head_m, p.pos.z}, hx, hy, hd)) {
+          ++culled_view; continue;
+        }
         // A box is feet-to-head: for somebody close, one end is outside the
         // frame. Only drop the entity when both ends are far outside it.
         const float outside_margin = 1.6f;
@@ -2959,23 +2973,6 @@ static void esp_worker(Ctx* ui) {
         RenderEnt e; e.hx = hx; e.hy = hy; e.fx = fx; e.fy = fy;
         e.hh = head_m;
         e.pos = p.pos; e.id = p.id; e.dist = p.dist; e.dead = p.dead;
-        // Shoulder line in world space, laid out along the camera's horizontal
-        // right vector. The box is then the projection of that segment, so it
-        // hugs the body at any distance instead of drifting towards the middle
-        // of the screen the way a height-scaled rectangle centred on the head did.
-        const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
-        if (right_len > 0.2f) {
-          const float ux = cright.x / right_len, uz = cright.z / right_len;
-          const float half_shoulders = 0.36f;
-          const float chest_y = p.pos.y + head_m * 0.62f;
-          float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
-          if (nzl::world_to_screen_loose(view, {p.pos.x - ux * half_shoulders, chest_y, p.pos.z - uz * half_shoulders}, sl, st, sd) &&
-              nzl::world_to_screen_loose(view, {p.pos.x + ux * half_shoulders, chest_y, p.pos.z + uz * half_shoulders}, sr, sb, sdd)) {
-            e.lx = std::min(sl, sr);
-            e.rx = std::max(sl, sr);
-            e.box_valid = (e.rx - e.lx) >= 3.0f;
-          }
-        }
         // Speed from the previous frame; a teleport (respawn, car entry) is
         // dropped rather than turned into a 200 m/s lead.
         {
@@ -3023,8 +3020,12 @@ static void esp_worker(Ctx* ui) {
           float depth = 0; loot.on = loot.dist <= work.max_dist && nzl::world_to_screen(view, loot.pos, loot.sx, loot.sy, depth);
         }
       } else { work.loot.clear(); last_loot_refresh = 0; }
-      // Players standing inside a vehicle are behind its glass, so the assist
-      // must know about them before it decides what it is looking at.
+      // Single geometry pass: who sits in a car, where the box is, where the aim
+      // point is. All three use the same feet point, so they can never disagree -
+      // which is what "бокс поднят" was.
+      const float feet_offset = std::clamp(work.foot_offset_m, -1.2f, 0.6f);
+      const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
+      const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
       for (auto& e : work.render) {
         e.in_vehicle = false;
         for (const auto& car : work.cars) {
@@ -3035,17 +3036,31 @@ static void esp_worker(Ctx* ui) {
             break;
           }
         }
-      }
-      // Aim point, now that we know who sits in a car. Three things the owner
-      // reported are handled here:
-      //  * "целит выше головы" - the point is derived from the same head height
-      //    the box uses and clamped below the crown, instead of a separate table
-      //    that drifted above it;
-      //  * "за машиной целит вверх" - a target inside a vehicle is aimed at the
-      //    driver's chest through the glass, not at the roof-height head;
-      //  * "нужен предикт" - the point is led by the measured velocity.
-      const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
-      for (auto& e : work.render) {
+        // A seated target is lower than a standing one: shorten the box from the
+        // top instead of lifting the whole thing.
+        const float height = e.in_vehicle ? std::min(e.hh, 1.30f) : e.hh;
+        const float feet_m = e.pos.y + feet_offset;
+        float fx = e.fx, fy = e.fy, fd = 0, hx = e.hx, hy = e.hy, hd = 0;
+        if (nzl::world_to_screen_loose(view, {e.pos.x, feet_m, e.pos.z}, fx, fy, fd) &&
+            nzl::world_to_screen_loose(view, {e.pos.x, feet_m + height, e.pos.z}, hx, hy, hd)) {
+          e.fx = fx; e.fy = fy; e.hx = hx; e.hy = hy;
+        }
+        // Shoulder line in world space, laid out along the camera's horizontal
+        // right vector: the box is the projection of that segment, so it hugs the
+        // body at any distance instead of drifting towards the middle of the
+        // screen the way a height-scaled rectangle centred on the head did.
+        if (right_len > 0.2f) {
+          const float ux = cright.x / right_len, uz = cright.z / right_len;
+          const float half_shoulders = 0.36f;
+          const float chest_y = feet_m + height * 0.62f;
+          float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
+          if (nzl::world_to_screen_loose(view, {e.pos.x - ux * half_shoulders, chest_y, e.pos.z - uz * half_shoulders}, sl, st, sd) &&
+              nzl::world_to_screen_loose(view, {e.pos.x + ux * half_shoulders, chest_y, e.pos.z + uz * half_shoulders}, sr, sb, sdd)) {
+            e.lx = std::min(sl, sr);
+            e.rx = std::max(sl, sr);
+            e.box_valid = (e.rx - e.lx) >= 3.0f;
+          }
+        }
         int bone_index = bone;
         if (bone >= 3) {
           // "Random" bone: re-rolled every 400 ms so the pull point wanders over
@@ -3053,13 +3068,15 @@ static void esp_worker(Ctx* ui) {
           const uint32_t spin = static_cast<uint32_t>(now / 400) * 2654435761u;
           bone_index = static_cast<int>(((static_cast<uint32_t>(e.id) * 2246822519u) ^ spin) % 3u);
         }
-        float bone_h = e.hh - 0.06f;
-        if (bone_index == 1) bone_h = e.hh - 0.42f;
-        else if (bone_index == 2) bone_h = e.hh - 0.82f;
-        if (e.in_vehicle) bone_h = std::min(bone_h, e.hh - 0.55f);
-        bone_h = std::clamp(bone_h, 0.3f, e.hh - 0.02f);
+        float bone_h = height - 0.06f;
+        if (bone_index == 1) bone_h = height - 0.42f;
+        else if (bone_index == 2) bone_h = height - 0.82f;
+        if (e.in_vehicle) bone_h = std::min(bone_h, height - 0.30f);
+        bone_h = std::clamp(bone_h, 0.25f, height - 0.02f);
+        // The lead is applied in world space, then projected, so the point is
+        // correct even while the camera is turning.
         const nzl::Vec3f aim_world{e.pos.x + e.vel.x * lead_s,
-                                   e.pos.y + bone_h + e.vel.y * lead_s,
+                                   feet_m + bone_h + e.vel.y * lead_s,
                                    e.pos.z + e.vel.z * lead_s};
         float aim_depth = 0;
         if (!nzl::world_to_screen_loose(view, aim_world, e.ax, e.ay, aim_depth)) {
@@ -3203,8 +3220,9 @@ static void esp_worker(Ctx* ui) {
           const size_t at = std::strlen(status);
           if (at + 120 < sizeof(status))
             std::snprintf(status + at, sizeof(status) - at,
-                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d",
-                          unknown, roles[0], roles[1], roles[2], roles[3], roles[4]);
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | FEET %.2f m",
+                          unknown, roles[0], roles[1], roles[2], roles[3], roles[4],
+                          work.foot_offset_m);
         }
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))
