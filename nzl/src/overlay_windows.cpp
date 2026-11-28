@@ -674,7 +674,7 @@ struct PlayerCache {
   int32_t skeleton_bone_count = 0, skeleton_head1_index = -1;
   nzl::SkeletonReadStage skeleton_last_stage = nzl::SkeletonReadStage::ProfileDisabled;
   ULONGLONG last_roster_check = 0, last_record_refresh = 0, last_meta_refresh = 0;
-  ULONGLONG last_nickname_refresh = 0, last_skeleton_refresh = 0;
+  ULONGLONG last_nickname_refresh = 0, last_skeleton_refresh = 0, last_name_scan = 0;
 };
 // Read up to 64 independent fields per driver command, preserving one
 // output slot per request. Player pointer chains are refreshed separately
@@ -1526,11 +1526,17 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     // Colours come from the description strings until the role enum is proven;
     // the scan runs once per character and never repeats.
     refresh_role_text(c, cache);
-    for (auto& e : cache.entries) {
-      if (!e.nickname.empty() || e.name_scan_attempts >= 3) continue;
-      ++e.name_scan_attempts;
-      scan_nickname_from_models(c, e);
-      if (!e.nickname.empty()) e.name_scan_state = 2;
+    // The model scan costs on the order of a thousand driver reads for a full
+    // lobby, so it runs on its own three-second timer, not on the 250 ms metadata
+    // beat. Three attempts per character, then the slot chain keeps its answer.
+    if (!cache.last_name_scan || now - cache.last_name_scan >= 3000) {
+      cache.last_name_scan = now;
+      for (auto& e : cache.entries) {
+        if (!e.nickname.empty() || e.name_scan_attempts >= 3) continue;
+        ++e.name_scan_attempts;
+        scan_nickname_from_models(c, e);
+        if (!e.nickname.empty()) e.name_scan_state = 2;
+      }
     }
     refresh_weapon_in_hands(c, cache);
     refresh_in_vehicle(c, cache);
