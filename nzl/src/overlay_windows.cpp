@@ -186,6 +186,8 @@ struct RenderEnt {
   float ax = 0, ay = 0;                 // aim point screen (selected bone)
   nzl::Vec3f pos{}; int id = 0; float dist = 0; bool dead = false;
   std::wstring nickname;
+  uint8_t nick_source = 0;  // where the nickname came from, for the log
+  bool skeleton_valid = false;  // true only when real bones were read
   int hp = -1, maxhp = 0; bool armor = false;
   // ItemInHandsModel's best alphabetic string, e.g. the weapon name. Usually
   // empty: this build stores numeric ids there for everything but the local
@@ -673,6 +675,9 @@ struct PlayerCacheEntry {
   uint8_t in_vehicle_state = 0;  // 0 = not read yet, 1 = read
   uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
   std::wstring nickname;
+  // 0 none, 1 documented slot chain, 2 character-model scan, 3 description hint,
+  // 4 dropped because another player carried the exact same string
+  uint8_t nick_source = 0;
   uint8_t name_scan_state = 0;    // 0 = not scanned, 1 = scanned, 2 = found
   uint8_t name_scan_attempts = 0;
   nzl::SkeletonSnapshot skeleton;
@@ -683,6 +688,7 @@ struct PlayerCache {
   std::vector<PlayerCacheEntry> entries;
   size_t transform_repoints = 0, transform_refresh_failures = 0;
   NameStage name_stage = NameStage::Disabled;
+  size_t duplicate_names = 0;        // names dropped because several players shared them
   size_t name_class_misses = 0;      // slot data objects whose class name differed
   uint64_t name_slots_root = 0;      // resolved ClientCharacterSlotsModel route
   uint32_t name_slots_offset = 0, name_dict_offset = 0;
@@ -1050,6 +1056,7 @@ static void scan_nickname_from_models(Ctx& c, PlayerCacheEntry& e) {
   if (!best) return;
   if (best->count < 2 && hits.size() > 1) return;  // ambiguous, keep waiting
   e.nickname = best->text;
+  e.nick_source = 2;
   e.name_scan_state = 2;
 }
 // ItemInHandsModel hangs off BattleCharacterModel at +0x170 in the owner's build
@@ -1313,7 +1320,10 @@ static void refresh_role_text(Ctx& c, PlayerCache& cache) {
       }
       if (name_hint.empty() && looks_like_nickname(*text)) name_hint = *text;
     }
-    if (e.nickname.empty() && !name_hint.empty()) e.nickname = name_hint;
+    if (e.nickname.empty() && !name_hint.empty()) {
+      e.nickname = name_hint;
+      e.nick_source = 3;
+    }
   }
 }
 static void refresh_player_positions(Ctx& c, PlayerCache& cache) {
@@ -1533,7 +1543,29 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
                                      &c.class_name_cache);
     if (!nickname) { fail(NameStage::Nickname); continue; }
     player.nickname = std::move(*nickname);
+    player.nick_source = 1;
     ++named;
+  }
+  // The same string on two different players is a shared model string, not a
+  // nickname: the owner's screenshot showed three players all labelled "hubber"
+  // while the game itself drew "big A" over one of them. Drop such strings
+  // instead of printing a confident lie.
+  if (named > 1) {
+    std::unordered_map<std::wstring, int> counts;
+    for (const auto& player : cache.entries)
+      if (!player.nickname.empty()) ++counts[player.nickname];
+    size_t dropped = 0;
+    for (auto& player : cache.entries) {
+      if (player.nickname.empty()) continue;
+      const auto found = counts.find(player.nickname);
+      if (found == counts.end() || found->second < 2) continue;
+      player.nickname.clear();
+      player.nick_source = 4;
+      ++dropped;
+    }
+    cache.duplicate_names = dropped;
+  } else {
+    cache.duplicate_names = 0;
   }
   cache.name_stage = named ? NameStage::Ok : worst;
 }
@@ -2309,11 +2341,46 @@ static std::string exe_folder() {
   const size_t slash = path.find_last_of("\\/");
   return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
 }
+// Where the log and the screenshot go. The exe folder is the obvious place,
+// but it can be read-only (Program Files, a synced folder, an antivirus), and
+// then the file silently never appears - which is exactly what the owner
+// reported ("чет он не записал никуда nzl_overlay.txt"). So: exe folder first,
+// then %LOCALAPPDATA%\NZL, then %TEMP%, and the chosen path is printed to the
+// console and written as the second line of the log.
+static std::string g_artifact_folder;
+static std::string fallback_folder(const char* variable, const char* sub) {
+  char buffer[MAX_PATH] = {};
+  const DWORD length = GetEnvironmentVariableA(variable, buffer, MAX_PATH);
+  if (!length || length >= MAX_PATH) return std::string();
+  std::string folder = buffer;
+  for (char& ch : folder)
+    if (ch == '/') ch = '\\';
+  if (sub && *sub) {
+    folder += "\\";
+    folder += sub;
+    CreateDirectoryA(folder.c_str(), nullptr);
+  }
+  return folder;
+}
 static void open_overlay_log() {
-  const std::string path = exe_folder() + "nzl_overlay.txt";
-  g_overlay_log = std::fopen(path.c_str(), "w");
-  if (!g_overlay_log) g_overlay_log = std::fopen("nzl_overlay.txt", "w");
+  std::string path;
+  const char* tried[3] = {"exe folder", "%LOCALAPPDATA%" "\\" "NZL", "%TEMP%"};
+  const std::string folders[3] = {exe_folder(), fallback_folder("LOCALAPPDATA", "NZL"),
+                                  fallback_folder("TEMP", nullptr)};
+  for (int i = 0; i < 3 && !g_overlay_log; ++i) {
+    if (folders[i].empty()) continue;
+    path = folders[i] + "nzl_overlay.txt";
+    g_overlay_log = std::fopen(path.c_str(), "w");
+    if (g_overlay_log) {
+      g_artifact_folder = folders[i];
+      break;
+    }
+    std::fprintf(stderr, "[NZL] cannot write %s (%s), trying next location\n",
+                 path.c_str(), tried[i]);
+  }
   if (!g_overlay_log) return;
+  std::printf("[NZL] log: %s\n", path.c_str());
+  std::fflush(stdout);
   std::setvbuf(g_overlay_log, nullptr, _IOLBF, 0);
   SYSTEMTIME st{};
   GetLocalTime(&st);
@@ -2326,6 +2393,7 @@ static void open_overlay_log() {
                "dev"
 #endif
   );
+  std::fprintf(g_overlay_log, "[log] %s\n", path.c_str());
   std::fflush(g_overlay_log);
 }
 static void log_line(const char* fmt, ...) {
@@ -2372,7 +2440,8 @@ static void save_screen_bmp() {
   DeleteDC(memory);
   ReleaseDC(nullptr, screen);
   if (rows == 0) return;
-  const std::string path = exe_folder() + "nzl_shot.bmp";
+  const std::string path =
+      (g_artifact_folder.empty() ? exe_folder() : g_artifact_folder) + "nzl_shot.bmp";
   FILE* file = std::fopen(path.c_str(), "wb");
   if (!file) return;
   BITMAPFILEHEADER header{};
@@ -3433,7 +3502,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HBRUSH fgb = CreateSolidBrush(frac > 0.5f ? RGB(80, 240, 110) : frac > 0.25f ? RGB(255, 200, 60) : RGB(255, 70, 70));
             FillRect(dc, &fill, fgb); DeleteObject(fgb);
           }
-          if (g_ctx->show_skeleton) {
+          // Only a real skeleton draws. The hand-made stick figure is what the
+          // owner rejected twice ("нарисуй настоящий скелет"), so the toggle now
+          // waits for bones that actually come out of the model instead of
+          // painting a mannequin over the body.
+          if (g_ctx->show_skeleton && e.skeleton_valid) {
             // A stick figure with one vertical line read as a mannequin. Real
             // proportions: head, neck, shoulders, elbows, hands, hips, knees and
             // feet, with the joints marked so the shape reads as a body at any
@@ -4367,7 +4440,9 @@ static void esp_worker(Ctx* ui) {
         for (const auto& cached : player_cache.entries) {
           if (cached.character != p.addr) continue;
           e.nickname = cached.nickname;
+          e.nick_source = cached.nick_source;
           e.weapon = cached.weapon;
+          e.skeleton_valid = cached.skeleton_valid;
           e.friend_of_mine = is_friend(work, cached.nickname, e.id);
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
@@ -4548,11 +4623,12 @@ static void esp_worker(Ctx* ui) {
           // "the model has no string at that offset".
           log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
                    "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                   "armor=%d nick=\"%ls\" weapon=\"%ls\"\n",
+                   "armor=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
-                      e.nickname.c_str(), e.weapon.c_str());
+                      e.nickname.c_str(), static_cast<int>(e.nick_source),
+                      e.weapon.c_str());
         }
         if (want_shot) save_screen_bmp();
       }
@@ -4563,16 +4639,9 @@ static void esp_worker(Ctx* ui) {
       const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
       const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
       for (auto& e : work.render) {
-        // InVehicleModel is authoritative; the car radius stays as a fallback for
-        // when that model has not been read for this character yet.
-        for (const auto& car : work.cars) {
-          const float dx = e.pos.x - car.pos.x, dz = e.pos.z - car.pos.z;
-          const float dy = e.pos.y - car.pos.y;
-          if (dx * dx + dz * dz <= 1.8f * 1.8f && std::fabs(dy) < 1.5f) {
-            e.in_vehicle = true;
-            break;
-          }
-        }
+        // InVehicleModel is authoritative. The old "within 1.8 m of a car" guess
+        // is gone: it marked a player standing next to a car as seated, and the
+        // owner's own screenshot shows "[car]" on a man crossing the road.
         if (!e.on_screen) continue;
         // A seated target is lower than a standing one: shorten the box from the
         // top instead of lifting the whole thing.
@@ -4890,11 +4959,11 @@ static void esp_worker(Ctx* ui) {
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))
           std::snprintf(status + used2, sizeof(status) - used2,
-                        "\nNAME %s slot+0x%X dict+0x%X NAMED %zu CLSMISS %zu | REPOINT %zu TFAIL %zu\n%s",
+                        "\nNAME %s slot+0x%X dict+0x%X NAMED %zu DUP %zu CLSMISS %zu | REPOINT %zu TFAIL %zu\n%s",
                         name_stage_text(player_cache.name_stage),
                         player_cache.name_slots_offset,
                         player_cache.name_dict_offset, named_count,
-                        player_cache.name_class_misses,
+                        player_cache.duplicate_names, player_cache.name_class_misses,
                         player_cache.transform_repoints,
                         player_cache.transform_refresh_failures,
                         projection_detail);

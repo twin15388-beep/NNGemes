@@ -68,9 +68,46 @@ class ProbeMemory final : public nzl::IMemory {
  private:
   DWORD pid_ = 0;
 };
+// The dump used to land in the current working directory, which is wherever the
+// shell happened to be - the owner ran the exe and found no dump at all. Now it
+// goes next to the exe, with %LOCALAPPDATA%\\NZL and %TEMP% as fallbacks, and the
+// absolute path is printed first and last.
+static std::string g_log_path;
+static std::string probe_folder(const char* variable, const char* sub) {
+  char buffer[MAX_PATH] = {};
+  const DWORD length = GetEnvironmentVariableA(variable, buffer, MAX_PATH);
+  if (!length || length >= MAX_PATH) return std::string();
+  std::string folder = buffer;
+  for (char& ch : folder)
+    if (ch == '/') ch = '\\';
+  if (sub && *sub) {
+    folder += "\\";
+    folder += sub;
+    CreateDirectoryA(folder.c_str(), nullptr);
+  }
+  return folder;
+}
+static void open_probe_log() {
+  char exe[MAX_PATH] = {};
+  GetModuleFileNameA(nullptr, exe, MAX_PATH);
+  std::string exe_folder = exe;
+  const size_t slash = exe_folder.find_last_of("\\/");
+  exe_folder = slash == std::string::npos ? std::string() : exe_folder.substr(0, slash + 1);
+  const std::string folders[3] = {exe_folder, probe_folder("LOCALAPPDATA", "NZL"),
+                                  probe_folder("TEMP", nullptr)};
+  for (const auto& folder : folders) {
+    if (folder.empty()) continue;
+    g_log_path = folder + "nzl_probe.txt";
+    g_log = std::fopen(g_log_path.c_str(), "w");
+    if (g_log) return;
+  }
+  g_log_path.clear();
+}
 int main(int argc, char** argv) {
-  g_log = std::fopen("nzl_probe.txt", "w");
+  open_probe_log();
+  std::printf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   logf("[NZL Studio probe] transport check, no offsets used\n");
+  logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
   logf("[probe] dump build: deep-2 (ints, floats, children of every model)\n");
@@ -1346,6 +1383,7 @@ int main(int argc, char** argv) {
       }
 
       logf("[probe] RESULT: ROOT_OK - exact owner fingerprint, TypeInfo names, full class chain, and Dictionary bounds validated.\n");
+      logf("[probe] dump written to: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
       if (!transport) result_code = 5;
     }
   }
