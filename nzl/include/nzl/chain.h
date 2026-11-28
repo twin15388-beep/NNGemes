@@ -41,6 +41,7 @@ struct Offsets {
   uint32_t max_dict_entries = 0;
   uint32_t char_id = 0;
   uint32_t char_transform = 0;
+  uint32_t battle_entities_models = 0;
   uint32_t char_is_dead = 0;
   uint32_t ctm_x = 0;
   uint32_t ctm_y = 0;
@@ -134,6 +135,7 @@ struct Offsets {
         max_dict_entries(p.dictionary.max_entries),
         char_id(profile_offset32(p.character.id)),
         char_transform(profile_offset32(p.character.transform)),
+        battle_entities_models(profile_offset32(p.chain.battle_entities_models)),
         char_is_dead(profile_offset32(p.character.is_dead)),
         ctm_x(profile_offset32(p.character.transform_x)),
         ctm_y(profile_offset32(p.character.transform_y)),

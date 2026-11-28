@@ -82,37 +82,60 @@ std::vector<PlayerSnap> snapshot_players(const IMemory& memory,
                                          uint64_t expected_character_class) {
   std::vector<PlayerSnap> players;
   if (!chain.ok || !offsets.profile_configured) return players;
-  const auto header = read_dict(memory, chain.dict, offsets);
-  if (!header) return players;
 
-  // Span the entries array, not the live count: holes are skipped by
-  // dict_value_at, and an entry that moved past Count still gets drawn.
-  for (int index = 0; static_cast<uint32_t>(index) < header->array_length; ++index) {
-    const auto character = dict_value_at(memory, *header, index, offsets);
-    if (!character) continue;
-    if (expected_character_class) {
-      const auto klass = memory.ptr(*character);
-      if (!klass || *klass != expected_character_class) continue;
+  std::vector<uint64_t> seen;
+  auto already_seen = [&seen](uint64_t address) {
+    for (uint64_t existing : seen)
+      if (existing == address) return true;
+    return false;
+  };
+  auto collect = [&](uint64_t dictionary) {
+    const auto header = read_dict(memory, dictionary, offsets);
+    if (!header) return;
+    // Span the entries array, not the live count: holes are skipped by
+    // dict_value_at, and an entry that moved past Count still gets drawn.
+    for (int index = 0; static_cast<uint32_t>(index) < header->array_length;
+         ++index) {
+      const auto character = dict_value_at(memory, *header, index, offsets);
+      if (!character) continue;
+      if (expected_character_class) {
+        const auto klass = memory.ptr(*character);
+        if (!klass || *klass != expected_character_class) continue;
+      }
+      if (already_seen(*character)) continue;
+
+      const auto position = read_char_pos(memory, *character, offsets);
+      if (!position) continue;
+      PlayerSnap player;
+      player.addr = *character;
+
+      if (*character <= UINT64_MAX - offsets.char_id) {
+        const auto id = memory.i32(*character + offsets.char_id);
+        if (id) player.id = *id;
+      }
+      if (*character <= UINT64_MAX - offsets.char_is_dead) {
+        const auto dead = memory.u8(*character + offsets.char_is_dead);
+        if (dead) player.dead = *dead != 0;
+      }
+
+      player.pos = *position;
+      player.dist = len(sub(*position, local_pos));
+      if (!std::isfinite(player.dist)) continue;
+      seen.push_back(*character);
+      players.push_back(player);
     }
+  };
 
-    const auto position = read_char_pos(memory, *character, offsets);
-    if (!position) continue;
-    PlayerSnap player;
-    player.addr = *character;
-
-    if (*character <= UINT64_MAX - offsets.char_id) {
-      const auto id = memory.i32(*character + offsets.char_id);
-      if (id) player.id = *id;
-    }
-    if (*character <= UINT64_MAX - offsets.char_is_dead) {
-      const auto dead = memory.u8(*character + offsets.char_is_dead);
-      if (dead) player.dead = *dead != 0;
-    }
-
-    player.pos = *position;
-    player.dist = len(sub(*position, local_pos));
-    if (!std::isfinite(player.dist)) continue;
-    players.push_back(player);
+  collect(chain.dict);
+  // The world-entities character dictionary can be a small replication set:
+  // the owner's live match had 3 entries while corpses and living players were
+  // visible. BattleEntitiesModel._models is the battle's full entity list, so
+  // characters are collected from it as well and deduplicated by address.
+  if (offsets.battle_entities_models && plausible_ptr(chain.battle_entities) &&
+      chain.battle_entities <= UINT64_MAX - offsets.battle_entities_models) {
+    const auto full_list = memory.ptr(chain.battle_entities +
+                                      offsets.battle_entities_models);
+    if (full_list && plausible_ptr(*full_list)) collect(*full_list);
   }
   std::sort(players.begin(), players.end(),
             [](const PlayerSnap& left, const PlayerSnap& right) {

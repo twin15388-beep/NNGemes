@@ -48,6 +48,11 @@ struct BuildFingerprint {
 
 struct ChainOffsets {
   OffsetValue unity_entry_game{};
+  // BattleEntitiesModel._models, Dictionary<int, IEntityModel>: the battle's
+  // full entity list. WorldEntitiesModel._characters can hold only a handful of
+  // characters (3 in the owner's live match), so characters are also collected
+  // from here and merged by object address.
+  OffsetValue battle_entities_models{};
   OffsetValue game_game_model{};
   OffsetValue game_model_battle{};
   OffsetValue battle_model_entities{};
@@ -197,7 +202,9 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
   // One build only. In particular, 0xD0 from build 26615022 is not a
   // fallback for this 0xD8 profile. The live attach path validates each
   // object klass at the selected offsets and reports the exact failed stage.
-  p.chain = {offset(0x28, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022"),
+  p.chain = {
+      offset(0x50, Evidence::SingleSource, "owner 2026-11-28 BattleEntitiesModel class dump: _models, Dictionary<int, IEntityModel>"),
+             offset(0x28, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022"),
              offset(0xD8, Evidence::OwnerFingerprint, "InsideExploit/rob-run-sdk@86baa8e/26866884 dump.cs; live GameModel klass gate"),
              offset(0x10, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022 + uxxx00@69c3cae/2026-11-23"),
              offset(0x90, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba@0ef798f/26615022 + lm3684759@21df822/dump-2026-11-22 + uxxx00@69c3cae/2026-11-23"),

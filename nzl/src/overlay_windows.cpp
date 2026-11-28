@@ -972,6 +972,22 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
   if (!cache.last_roster_check || now - cache.last_roster_check >= 1000) {
     DictionaryStats stats;
     auto chars = dict_values(c, c.chain.dict, c.player_class, &stats);
+    // WorldEntitiesModel._characters can be a small replication set (3 entries
+    // in the owner's live match, corpses included). BattleEntitiesModel._models
+    // is the battle's full entity list, so characters are collected from both
+    // and deduplicated by object address.
+    if (c.off.battle_entities_models &&
+        nzl::plausible_ptr(c.chain.battle_entities) &&
+        c.chain.battle_entities <= UINT64_MAX - c.off.battle_entities_models) {
+      const auto full_list =
+          c.mem->ptr(c.chain.battle_entities + c.off.battle_entities_models);
+      if (full_list && nzl::plausible_ptr(*full_list)) {
+        for (uint64_t address : dict_values(c, *full_list, c.player_class)) {
+          if (std::find(chars.begin(), chars.end(), address) == chars.end())
+            chars.push_back(address);
+        }
+      }
+    }
     cache.dictionary_header_valid = stats.header_valid;
     cache.dictionary_count = stats.count;
     cache.dictionary_capacity = stats.capacity;

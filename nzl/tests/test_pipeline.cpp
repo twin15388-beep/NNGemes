@@ -37,6 +37,29 @@ int main(){
   m.put<int32_t>(ch+0x38,7); m.put<uint8_t>(ch+0xF0,0);
   auto chain=nzl::resolve_chain(m,ue,o); C(chain.ok);
   auto snaps=nzl::snapshot_players(m,chain,o,{0,0,0}); C(snaps.size()==1); C(snaps[0].id==7); C(snaps[0].dist>9.9f&&snaps[0].dist<10.1f);
+  // Second character source: BattleEntitiesModel._models is merged in and
+  // deduplicated, so a character that only lives there is not lost.
+  {
+    uint64_t full=0xC00000, fullEntries=0xD00000, ch2=0xE00000, tr2=0xF00000;
+    for(auto a:{full,fullEntries,ch2,tr2}) blob(a);
+    m.put<uint64_t>(be+o.battle_entities_models,full);
+    m.put<uint64_t>(full+0x18,fullEntries); m.put<int32_t>(full+0x20,2);
+    m.put<uint64_t>(fullEntries+0x18,4);
+    // slot 0 repeats the character from the first dictionary, slot 3 is new
+    uint64_t f0=fullEntries+0x20;
+    m.put<int32_t>(f0,1); m.put<uint64_t>(f0+0x10,ch);
+    uint64_t f3=fullEntries+0x20+3*o.dict_stride;
+    m.put<int32_t>(f3,1); m.put<uint64_t>(f3+0x10,ch2);
+    m.put<uint64_t>(ch2+0x58,tr2);
+    m.put<float>(tr2+0x10,0.f); m.put<float>(tr2+0x14,0.f); m.put<float>(tr2+0x18,40.f);
+    m.put<int32_t>(ch2+0x38,8); m.put<uint8_t>(ch2+0xF0,0);
+    const auto merged=nzl::snapshot_players(m,chain,o,{0,0,0});
+    C(merged.size()==2);
+    C(merged[0].id==7 || merged[0].id==8);
+    C(merged[1].id==7 || merged[1].id==8);
+    C(merged[0].addr!=merged[1].addr);
+  }
+
   nzl::CameraView c; c.width=1920; c.height=1080; c.fov_deg=90;
   auto cmds=nzl::build_draw_list(c,snaps,400.f); C(cmds.size()==2); C(cmds[0].kind==nzl::DrawCmd::Rect); C(cmds[1].kind==nzl::DrawCmd::Text);
   nzl::PlayerSnap behind=snaps[0]; behind.pos={0,0,-5};

@@ -552,15 +552,20 @@ int main(int argc, char** argv) {
             const auto read_id = mem.i32(*entity + offsets.char_id);
             if (read_id) entity_id = *read_id;
           }
+          int dead_byte = -1;
+          if (*entity <= UINT64_MAX - offsets.char_is_dead) {
+            const auto dead = mem.u8(*entity + offsets.char_is_dead);
+            if (dead) dead_byte = *dead;
+          }
           char entry_class[NA_KLASS_MAX_NAME_BYTES]{};
           const auto klass_pointer = mem.ptr(*entity);
           const bool named = klass_pointer &&
               na_klass_read_name(name_read, name_ctx, *klass_pointer,
                                  static_cast<NA_U32>(offsets.il2cpp_class_name),
                                  entry_class, sizeof(entry_class));
-          logf("  slot[%d] id=%d entity=0x%llX class=%s\n", index, entity_id,
-               static_cast<unsigned long long>(*entity),
-               named ? entry_class : "<unreadable>");
+          logf("  slot[%d] id=%d entity=0x%llX class=%s deadbyte=%d\n", index,
+               entity_id, static_cast<unsigned long long>(*entity),
+               named ? entry_class : "<unreadable>", dead_byte);
         }
         logf("[snapshot] covered=%zu of roster=%d, with_position=%zu\n", seen,
              roster->count, players.size());
@@ -615,6 +620,7 @@ int main(int argc, char** argv) {
           const auto sample_header = nzl::read_dict(mem, *value, offsets);
           if (!sample_header) continue;
           unsigned sampled = 0;
+          std::vector<uint64_t> sampled_values;
           for (int index = 0;
                static_cast<uint32_t>(index) < sample_header->array_length &&
                sampled < 6;
@@ -630,7 +636,29 @@ int main(int argc, char** argv) {
               continue;
             logf("    slot[%d] 0x%llX %s\n", index,
                  static_cast<unsigned long long>(*entry), entry_name);
+            sampled_values.push_back(*entry);
             ++sampled;
+          }
+          // Loot has no verified transform offset. For loot-ish dictionaries,
+          // name the fields of the first value so the transform field becomes
+          // visible instead of guessed.
+          if (std::strstr(value_name, "Loot") && !sampled_values.empty()) {
+            const uint64_t loot_object = sampled_values.front();
+            for (uint32_t field = 0x10; field < 0x100; field += 8) {
+              if (loot_object > UINT64_MAX - field) break;
+              const auto candidate = mem.ptr(loot_object + field);
+              if (!candidate || !nzl::plausible_ptr(*candidate)) continue;
+              const auto candidate_class = mem.ptr(*candidate);
+              if (!candidate_class) continue;
+              char candidate_name[NA_KLASS_MAX_NAME_BYTES]{};
+              if (!na_klass_read_name(sweep_read, sweep_ctx, *candidate_class,
+                                      static_cast<NA_U32>(offsets.il2cpp_class_name),
+                                      candidate_name, sizeof(candidate_name)))
+                continue;
+              logf("      loot+0x%X -> 0x%llX %s\n", field,
+                   static_cast<unsigned long long>(*candidate), candidate_name);
+            }
+            logf("      loot_scan done for %s\n", value_name);
           }
         }
         logf("[sweep] named_fields=%u\n", reported);
