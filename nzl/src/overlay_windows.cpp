@@ -2368,7 +2368,11 @@ static void esp_worker(Ctx* ui) {
     }
     if (!mem_ready) {
       if (!mem || !mem->init()) {
-        set_runtime(ui, pid, false, "Driver not ready - waiting", true);
+        // A manual-mapped driver dies with the Windows session, and the game
+        // must start AFTER it. Saying so here beats a silent "waiting" loop.
+        set_runtime(ui, pid, false,
+                    "Driver not mapped in this Windows session - close the game, "
+                    "run .\\NZL.bat load, then start the game", true);
         Sleep(1200); continue;
       }
       mem_ready = true;

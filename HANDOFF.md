@@ -1674,3 +1674,25 @@ cd "D:\NZL Rob run"
 - Проба печатает `[slots] BattleCharacterModel fields` и детей с классами
   `Weapon/Inventory/Health/Private`, а также `[loot] child+0x.. floats` — по ним
   следующим шагом привязываются оружие и точный офсет позиции лута.
+
+## Драйвер не пережил сессию: `doctor` (2026-11-28)
+
+`nzl_probe-9.txt` — три строки, `HKLM\SYSTEM\NaCoreFilter OPEN FAILED win32=2`:
+проба запускалась, когда драйвер не был отображён в этой сессии Windows (после
+перезагрузки manual-map не выживает). Через `.\NZL.bat probe` это не пройдёт —
+`NZL-Probe.ps1` сам останавливается на отсутствии ключа, значит exe запускали
+напрямую.
+
+Добавлено: `.\NZL.bat doctor` (`tools\NZL-Doctor.ps1`) — одна команда, которая
+проверяет администратора, ключ `NaCoreFilter` и Key/Shm, `driver.sys`,
+`kdmapper.exe`, `CrashDumpEnabled=2`, запущена ли игра, собраны ли
+`nzl_overlay.exe`/`nzl_probe.exe`, и печатает ровно тот следующий шаг, который
+нужен. Порядок по-прежнему: закрой игру → `load` → запусти игру → `overlay`.
+
+Оверлей при отсутствии драйвера больше не висит с «Driver not ready», а пишет:
+«Driver not mapped in this Windows session — close the game, run .\NZL.bat load,
+then start the game».
+
+`tools/check_ps1.py`: проверка LF-only .bat больше не срабатывает, если
+`.gitattributes` объявляет `*.bat text eol=crlf` — тогда git сам отдаёт CRLF на
+Windows-чекауте, а LF-блоб здесь ни на что не влияет.

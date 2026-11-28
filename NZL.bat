@@ -5,6 +5,7 @@ rem  C:\Windows\system32 that a fresh elevated PowerShell starts in.
 rem
 rem  Usage, PowerShell, from the project folder:
 rem    cd "D:\NZL Rob run"
+rem    .\NZL.bat doctor       preflight: driver, game, build, crash dump
 rem    .\NZL.bat overlay      ESP (INSERT = menu, END = exit)
 rem    .\NZL.bat probe        transport + chain, game must be in a match
 rem    .\NZL.bat report       full report, zipped, copied to Dropbox
@@ -16,8 +17,9 @@ rem    .\NZL.bat update       pull the repo when "local changes" blocks it
 rem  From any folder: PowerShell needs '& "D:\NZL Rob run\NZL.bat" overlay',
 rem  cmd.exe is happy with the bare quoted path.
 rem
-rem  Tools: overlay probe report build load crash dump package collect analyze update clean
-rem  Everything runs as tools\NZL-<name>.ps1 next to this file. Extra
+rem  Tools: doctor overlay probe report build load crash dump package collect analyze update clean
+rem  Everything runs as tools\NZL-<name>.ps1 next to this file (so 'doctor'
+rem  runs tools\NZL-Doctor.ps1). Extra
 rem  arguments are passed through: NZL.bat report -NoZip
 rem ===========================================================================
 setlocal
@@ -67,7 +69,7 @@ echo [NZL] No such tool: %TOOL%
 echo [NZL] Looked for: %PS1%
 echo.
 echo   Verbs:
-echo     build load overlay probe report crash dump collect package analyze update clean
+echo     doctor build load overlay probe report crash dump collect package analyze update clean
 echo.
 echo   Files in tools\:
 for %%F in ("%ROOT%tools\NZL-*.ps1") do echo     %%~nF

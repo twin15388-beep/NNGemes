@@ -206,6 +206,24 @@ def encoding_problems(path):
     return problems
 
 
+def git_attributes_force_crlf():
+    """.gitattributes with "*.bat text eol=crlf" makes git hand out CRLF."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, '.gitattributes')
+    if not os.path.isfile(path):
+        return False
+    try:
+        text = open(path, 'r', encoding='utf-8', errors='replace').read()
+    except OSError:
+        return False
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] in ('*.bat', '*.[bB][aA][tT]') and \
+                'text' in fields[1:] and 'eol=crlf' in fields[1:]:
+            return True
+    return False
+
+
 def bat_line_endings(path):
     """cmd.exe splits a batch file on \\n and strips ONE \\r. A file with
     \\r\\r\\n therefore leaves a stray \\r inside every line - 'set "ROOT=...\\r"'
@@ -217,7 +235,11 @@ def bat_line_endings(path):
         problems.append("%s: doubled CR before LF (%d lines) - cmd.exe keeps a "
                         "trailing \\r inside each line" % (path, raw.count(b"\r\r\n")))
     bare = raw.count(b"\n") - raw.count(b"\r\n")
-    if bare:
+    # A LF-only copy is only a defect when nothing will convert it. With
+    # ".bat text eol=crlf" in .gitattributes every Windows checkout writes CRLF,
+    # so the LF blob that this Linux-side gate sees is not what runs on the
+    # owner's machine. Without that attribute the LF copy is what he runs.
+    if bare and not git_attributes_force_crlf():
         problems.append("%s: %d LF-only line endings - .bat must be CRLF "
                         "(labels and goto break otherwise)" % (path, bare))
     return problems
