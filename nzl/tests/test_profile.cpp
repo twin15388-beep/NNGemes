@@ -57,6 +57,12 @@ int main() {
             offsets.security_alarm_dictionary == 0x30 &&
             offsets.metal_detector_dictionary == 0x90,
         "houses and their protection modules use the WorldEntitiesModel offsets of the owner deep-2 dump");
+  check(offsets.plot_container_dictionary == 0x140 && offsets.plot_dictionary == 0x150,
+        "a plot map uses PlotContainerModel / PlotModel for houses instead of BuildingModel");
+  check(offsets.plot_container_dictionary != offsets.building_dictionary &&
+            offsets.plot_dictionary != offsets.plot_container_dictionary &&
+            offsets.plot_dictionary != offsets.building_dictionary,
+        "the three house dictionaries are distinct");
   // A house must not be read as loot: the six world dictionaries share one
   // enumeration, so every new offset has to stay distinct from the older ones.
   check(offsets.building_dictionary != offsets.loot_dictionary &&

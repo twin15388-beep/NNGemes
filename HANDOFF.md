@@ -2015,3 +2015,41 @@ BUILD 7 (house 7 panel 4 alarm 7 detect 2) FRIENDS 0 (F7 mark / F8 clear)
 Ещё в этом раунде: `tools/check_overlay_members.py` из прошлого раунда поймал
 бы любую опечатку в новых полях, поэтому C2039 в этот раз ждём только от
 Windows-специфики.
+
+## Дома: PositionModel найден точно, второй сценарий — «участки» (2026-11-28)
+
+Пришли пробы 18–21. Главное: **набор словарей зависит от сцены**, а не только от
+билда. В матче 20/21 (участки) `BuildingModel` в `WorldEntitiesModel+0x190` нет
+вообще, зато есть:
+
+| offset | класс | count |
+|---|---|---|
+| +0x0E0 | CargoOpenWorkbenchModel | 2 |
+| +0x140 | **PlotContainerModel** (участок с домом) | 8 |
+| +0x148 | ShelvingModel | 2 |
+| +0x150 | **PlotModel** | 2 |
+| +0x158 | MoneyWorkbenchModel | 2 |
+| +0x1A8 | CargoInventorySlotModel | 60 |
+| +0x1C8 | SettlementCashModel | 3 |
+| +0x1D0/+0x1D8 | PlotCarModel | 2/2 |
+| +0x1F8 | MainBuilding…Upgrade… | 45 |
+| +0x200 | PlotCarGarageModel | 2 |
+
+Совпадающие поля в двух матчах держат один и тот же класс (+0x048 DoorModel,
++0x058 VehicleModel, +0x060 CarModel, +0x070 BreakableColliderSetModel,
++0x088 BreachEntityModel, +0x0A8 RadiusInteractEntityModel, +0x188
+VehicleSpawnerModel), то есть **offset → класс стабилен, меняется только
+заполненность**. Поэтому домов теперь три источника: `0x190` BuildingModel,
+`0x140` PlotContainerModel, `0x150` PlotModel — пустой словарь стоит одного
+чтения указателя.
+
+И самое ценное: у `PlotContainerModel` есть ребёнок `PositionModel` на `+0x38`,
+и вектор в нём `+0x10` — это ровно место участка: в дампе
+`-471.69 12.69 101.87`, те же три числа, что в `LocationPlotContainerDescription`.
+Отсюда новая первичная догадка позиции для домов и машин — **класс
+`PositionModel`, `+0x10`, vec3**; поиск тройки float остаётся запасным путём
+для объектов, которые держат вектор внутри себя (лут). Класс сравнивается
+точно, поэтому `LastPositionModel` и `InteractPositionModel` не подхватываются.
+
+В статусе число домов теперь сумма трёх словарей: `house 17` значит 7 домов +
+8 участков + 2 plot. Формат строки не менялся, чтобы старые скриншоты читались.

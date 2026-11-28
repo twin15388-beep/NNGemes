@@ -110,6 +110,11 @@ struct Offsets {
   uint32_t security_panel_dictionary = 0;
   uint32_t security_alarm_dictionary = 0;
   uint32_t metal_detector_dictionary = 0;
+  // Plot map: houses are PlotContainerModel / PlotModel there instead of
+  // BuildingModel, so both families are enumerated and an empty one costs one
+  // pointer read.
+  uint32_t plot_container_dictionary = 0;
+  uint32_t plot_dictionary = 0;
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
@@ -229,6 +234,8 @@ struct Offsets {
         security_panel_dictionary(profile_offset32(p.optional_features.security_panel_dictionary)),
         security_alarm_dictionary(profile_offset32(p.optional_features.security_alarm_dictionary)),
         metal_detector_dictionary(profile_offset32(p.optional_features.metal_detector_dictionary)),
+        plot_container_dictionary(profile_offset32(p.optional_features.plot_container_dictionary)),
+        plot_dictionary(profile_offset32(p.optional_features.plot_dictionary)),
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),

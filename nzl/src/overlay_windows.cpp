@@ -213,6 +213,10 @@ struct LootPath {
   uint32_t vector = 0;  // offset of the Vec3 inside the object that holds it
   bool valid = false;
 };
+// Three dictionaries can hold a house (a robbery scene uses BuildingModel, a
+// plot scene uses PlotContainerModel / PlotModel) and three hold protection
+// modules, so every per-dictionary array is sized from this.
+inline constexpr int kStructureSources = 6;
 struct Ctx {
   DWORD pid = 0;
   nzl::DriverMemory* mem = nullptr;
@@ -238,9 +242,9 @@ struct Ctx {
   // exactly like the loot above. They are large and static, so they are collected
   // on a slow timer.
   std::vector<StructEnt> structures;
-  LootPath struct_paths[4]{};
-  uint32_t struct_attempts[4] = {0, 0, 0, 0};
-  uint32_t struct_dict_objects[4] = {0, 0, 0, 0};
+  LootPath struct_paths[kStructureSources]{};
+  uint32_t struct_attempts[kStructureSources] = {};
+  uint32_t struct_dict_objects[kStructureSources] = {};
   // Friend list = the owner's team. Stored lowercase. The worker owns the list,
   // publishes it for the menu and reads the two request flags the menu sets.
   std::vector<std::string> friends;
@@ -1378,6 +1382,33 @@ static std::optional<nzl::Vec3f> loot_position_from(const Ctx& c, uint64_t objec
 // Search once per session (and again if the path stops working): walk the two
 // field levels the loot models use and keep the first path whose vector passes
 // the same validation the runtime reader applies.
+// Every transformed world object in this build carries a PositionModel child,
+// and the vector at its +0x10 is the object's place on the map: in the owner's
+// 2026-11-28 plot dump PlotContainerModel+0x38 was a PositionModel reading
+// (-471.69, 12.69, 101.87), the same triple as the plot description. That is
+// exact and cheap, so it is tried before the float-triple search, which stays as
+// the fallback for models that keep the vector inline (the loot does).
+static std::optional<nzl::Vec3f> position_from_child_model(Ctx& c, uint64_t object,
+                                                           const nzl::Vec3f& local,
+                                                           uint32_t* field_out = nullptr) {
+  if (!c.mem || !nzl::plausible_ptr(object)) return std::nullopt;
+  for (uint32_t field = 0x10; field <= 0x100; field += 8) {
+    if (object > UINT64_MAX - field) break;
+    const auto child = c.mem->ptr(object + field);
+    if (!child || !nzl::plausible_ptr(*child)) continue;
+    if (!object_klass_name_is(*c.mem, *child, c.off.il2cpp_class_name, "PositionModel",
+                              &c.class_name_cache))
+      continue;
+    if (*child > UINT64_MAX - 0x10) continue;
+    float xyz[3]{};
+    if (!c.mem->read(*child + 0x10, xyz, sizeof(xyz))) continue;
+    const nzl::Vec3f position{xyz[0], xyz[1], xyz[2]};
+    if (!nzl::world_position_plausible(position, local)) continue;
+    if (field_out) *field_out = field;
+    return position;
+  }
+  return std::nullopt;
+}
 static LootPath resolve_loot_path(Ctx& c, uint64_t object,
                                   const nzl::Vec3f& local) {
   LootPath path;
@@ -1566,6 +1597,22 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
   // from a public dump and produced nothing in the owner's matches, so fall back
   // to the same layout search the loot uses: project nothing, find the triple of
   // floats that is a real place in this scene. Cars then work without that chain.
+  // Cars carry a PositionModel as well (same model family as the plots), which is
+  // exact; the float-triple search below is only for cars that do not.
+  if (out.empty()) {
+    for (uint64_t object : objects) {
+      const auto position = position_from_child_model(c, object, local);
+      if (!position) continue;
+      const float dx = position->x - local.x;
+      const float dy = position->y - local.y;
+      const float dz = position->z - local.z;
+      CarEnt entity;
+      entity.pos = *position;
+      entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      out.push_back(entity);
+      if (out.size() >= 200) break;
+    }
+  }
   if (out.empty()) {
     if (!c.car_scan_path.valid && c.car_scan_attempts < 4) {
       for (uint64_t object : objects) {
@@ -1599,13 +1646,15 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
   std::vector<StructEnt> out;
   if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
   struct Source { uint32_t offset; uint8_t kind; const char* klass; bool want; };
-  const Source sources[4] = {
+  const Source sources[kStructureSources] = {
       {c.off.building_dictionary, 0, "BuildingModel", c.show_buildings},
+      {c.off.plot_container_dictionary, 0, "PlotContainerModel", c.show_buildings},
+      {c.off.plot_dictionary, 0, "PlotModel", c.show_buildings},
       {c.off.security_panel_dictionary, 1, "SecurityPanelModel", c.show_security},
       {c.off.security_alarm_dictionary, 2, "SecurityAlarmModel", c.show_security},
       {c.off.metal_detector_dictionary, 3, "MetalDetectorModel", c.show_security},
   };
-  for (int slot = 0; slot < 4; ++slot) {
+  for (int slot = 0; slot < kStructureSources; ++slot) {
     c.struct_dict_objects[slot] = 0;
     if (!sources[slot].offset || !sources[slot].want) continue;
     if (c.chain.world_entities > UINT64_MAX - sources[slot].offset) continue;
@@ -1628,11 +1677,17 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
       c.struct_attempts[slot] = c.struct_paths[slot].valid ? 0 : c.struct_attempts[slot] + 1;
     }
     if (!c.struct_paths[slot].valid) continue;
-    size_t resolved = 0, attempts = 0;
+    size_t resolved = 0, attempts = 0, position_models = 0;
     for (uint64_t object : objects) {
       if (resolved >= 200 || attempts >= 400) break;
       ++attempts;
-      const auto position = loot_position_from(c, object, local, c.struct_paths[slot]);
+      // Exact path first: the PositionModel child. The layout search is only
+      // used for the objects that do not have one.
+      auto position = position_from_child_model(c, object, local);
+      if (position)
+        ++position_models;
+      else
+        position = loot_position_from(c, object, local, c.struct_paths[slot]);
       if (!position) continue;
       const float dx = position->x - local.x;
       const float dy = position->y - local.y;
@@ -1647,6 +1702,9 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
     // If nothing resolves any more the layout moved; drop the path and find it
     // again on the next pass instead of drawing ghosts.
     if (resolved == 0) c.struct_paths[slot] = {};
+    // Nothing else to do: when every object came through PositionModel the
+    // layout search never ran, which is the normal case on a plot map.
+    (void)position_models;
   }
   return out;
 }
@@ -3813,9 +3871,11 @@ static void esp_worker(Ctx* ui) {
                           work.foot_offset_m, work.cars.size(), work.loot.size(),
                           work.loot_dict_objects[0], work.loot_dict_objects[1],
                           work.loot_dict_objects[2], work.loot_dict_objects[3],
-                          work.structures.size(), work.struct_dict_objects[0],
-                          work.struct_dict_objects[1], work.struct_dict_objects[2],
-                          work.struct_dict_objects[3], work.friends.size(),
+                          work.structures.size(),
+                          work.struct_dict_objects[0] + work.struct_dict_objects[1] +
+                              work.struct_dict_objects[2],
+                          work.struct_dict_objects[3], work.struct_dict_objects[4],
+                          work.struct_dict_objects[5], work.friends.size(),
                           work.friend_tag.empty() ? "" : " + tag"); 
         }
         const size_t used2 = std::strlen(status);

@@ -164,6 +164,12 @@ struct OptionalFeatureOffsets {
   OffsetValue security_panel_dictionary{};
   OffsetValue security_alarm_dictionary{};
   OffsetValue metal_detector_dictionary{};
+  // The other half of the world: a plot map (the owner's second 2026-11-28
+  // match) has no BuildingModel at all and shows +0x140 PlotContainerModel (8)
+  // and +0x150 PlotModel (2) instead. Same model family, different scene, so both
+  // sets are walked; an empty dictionary simply yields nothing.
+  OffsetValue plot_container_dictionary{};
+  OffsetValue plot_dictionary{};
   // Nested features stay disabled until checked in a live match. Vehicle
   // fields have an exact-build SDK source and use runtime model-class gates;
   // this support flag does not claim that their live coordinates were tested.
@@ -318,6 +324,8 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0xB8, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0xB8 -> SecurityPanelModel (house protection panel), 4 objects"),
       offset(0x30, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x30 -> SecurityAlarmModel (alarm module), 7 objects"),
       offset(0x90, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x90 -> MetalDetectorModel, 2 objects"),
+      offset(0x140, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x140 -> PlotContainerModel, 8 objects; PlotContainerModel+0x38 is a PositionModel whose +0x10 vec3 is the plot location"),
+      offset(0x150, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x150 -> PlotModel, 2 objects"),
       false, false, false, false, true};
 
   p.head_height_m = 1.80f;
