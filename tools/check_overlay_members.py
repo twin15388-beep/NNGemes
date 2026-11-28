@@ -136,6 +136,20 @@ def declarator_name(part: str) -> str | None:
     if "(" in part or ")" in part:
         return None
     part = part.strip().rstrip(",;").strip()
+    # Array declarators: `LootPath paths[kCount]` names the variable `paths`, not
+    # `kCount`, so every trailing [...] group is dropped first.
+    while part.endswith("]"):
+        depth = 0
+        for index in range(len(part) - 1, -1, -1):
+            if part[index] == "]":
+                depth += 1
+            elif part[index] == "[":
+                depth -= 1
+                if depth == 0:
+                    part = part[:index].strip()
+                    break
+        else:
+            break
     words = re.findall(r"[A-Za-z_]\w*", part)
     if not words:
         return None
