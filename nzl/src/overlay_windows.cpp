@@ -173,6 +173,9 @@ struct RenderEnt {
   // exactly the "ESP съезжает" report.
   float lx = 0, rx = 0;
   bool box_valid = false;
+  // False when the entity is behind the camera: it stays in the snapshot (the
+  // radar needs it) but nothing is drawn for it.
+  bool on_screen = false;
   float hh = 1.8f;                      // head height used for this entity
   nzl::Vec3f vel{};                     // m/s, for the lead prediction
   float ax = 0, ay = 0;                 // aim point screen (selected bone)
@@ -184,8 +187,8 @@ struct RenderEnt {
   // aim assist skips those and the label says so.
   bool in_vehicle = false;
 };
-struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; };
-struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; };
+struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
+struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
 // Loot. The two live dictionaries are WorldEntitiesModel+0xA0
 // (RandomLootObjectModel, 19 in the owner's run) and +0xB0 (LootNodeModel, 59).
 // Neither model carries the transform directly - the probe found BoolData,
@@ -211,8 +214,12 @@ struct Ctx {
   std::vector<LootEnt> loot;
   std::vector<CarEnt> cars;
   std::unordered_map<uint64_t, std::string> class_name_cache;
-  LootPath loot_path{};
-  uint32_t loot_path_attempts = 0;
+  // One path per dictionary: ground items (RandomLootObjectModel) and crates /
+  // containers (LootNodeModel) do not share a layout, and one path resolved on
+  // an item used to starve every container.
+  LootPath loot_paths[2]{};
+  uint32_t loot_path_attempts[2] = {0, 0};
+  uint32_t loot_dict_objects[2] = {0, 0};
   nzl::Vec3f cam_fwd{0, 0, 1}, cam_right{1, 0, 0}, radar_cam{};
   float fov = nzl::game_profile::kOwnerProfile26866884.assumed_vertical_fov_deg;
   int width = 1920, height = 1080;
@@ -237,9 +244,11 @@ struct Ctx {
   // The entity position is not on the ground: the owner's boxes floated about
   // 0.45 m above the feet. Negative moves the whole box down.
   float foot_offset_m = -0.45f;
+  float loot_range_m = 200.0f;  // world items and cars, separate from players
   float aim_react_ms = 120.0f;
   float aim_jitter_px = 3.0f;
   float aim_lead_ms = 60.0f;  // ping/velocity prediction window
+  bool aim_visible_only = true; // only lock people actually inside the frame
   bool show_dead = false, show_boxes = true, show_skeleton = false,
        show_text = true, show_hp = true, show_armor = true,
        show_loot = false, show_radar = true, aim = false, basis_quat = true;
@@ -491,7 +500,11 @@ static const char* name_stage_text(NameStage stage) {
 struct PlayerCacheEntry {
   uint64_t character = 0, transform = 0, private_model = 0, armor_prim = 0, role_prim = 0;
   uint64_t hp_value_addr = 0, hp_max_addr = 0, armor_value_addr = 0, role_index_addr = 0;
+  uint64_t role_desc = 0;  // description object: the only place strings live
   nzl::Vec3f pos{}; int32_t id = 0, hp = -1, maxhp = 0, role = -2; bool dead = false, armor = false;
+  int32_t role_raw = -1;  // the unvalidated integer behind role, for reporting
+  uint8_t role_text_state = 0;  // 0 = not scanned, 1 = scanned, 2 = hit
+  int32_t role_text = -2;
   uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
   std::wstring nickname;
   nzl::SkeletonSnapshot skeleton;
@@ -697,9 +710,11 @@ static bool refresh_player_records(Ctx& c, PlayerCache& cache) {
     if (c.off.hp_chain && nzl::plausible_ptr(health_data) &&
         health_data <= UINT64_MAX - c.off.health_value)
       cache.entries[i].hp_value_addr = health_data + c.off.health_value;
-    if (c.off.role_chain && nzl::plausible_ptr(role_description) &&
-        role_description <= UINT64_MAX - c.off.role_index)
-      cache.entries[i].role_index_addr = role_description + c.off.role_index;
+    if (c.off.role_chain && nzl::plausible_ptr(role_description)) {
+      cache.entries[i].role_desc = role_description;
+      if (role_description <= UINT64_MAX - c.off.role_index)
+        cache.entries[i].role_index_addr = role_description + c.off.role_index;
+    }
   }
   return true;
 }
@@ -739,6 +754,89 @@ static void refresh_transform_pointers(Ctx& c, PlayerCache& cache) {
         ++cache.transform_repoints;
       entry.transform = transform;
     }
+  }
+}
+// A raw il2cpp System.String: klass at +0, length at +0x10, UTF-16 at +0x14.
+// read_string_data() above expects the game's StringData wrapper; this one takes
+// the string object itself, which is what a plain field scan finds.
+static std::optional<std::wstring> read_system_string(
+    const nzl::IMemory& memory, uint64_t string_object, const nzl::Offsets& offsets,
+    uint32_t max_units = 48) {
+  constexpr uint32_t kLengthOffset = 0x10, kCharsOffset = 0x14;
+  if (!nzl::plausible_ptr(string_object)) return std::nullopt;
+  if (!object_klass_name_is(memory, string_object, offsets.il2cpp_class_name, "String"))
+    return std::nullopt;
+  auto length = memory.i32(string_object + kLengthOffset);
+  if (!length || *length <= 0 || static_cast<uint32_t>(*length) > max_units)
+    return std::nullopt;
+  uint16_t buffer[64]{};
+  const size_t units = static_cast<size_t>(*length);
+  if (!memory.read(string_object + kCharsOffset, buffer, units * sizeof(uint16_t)))
+    return std::nullopt;
+  std::wstring text;
+  text.reserve(units);
+  for (size_t i = 0; i < units; ++i) {
+    const uint16_t ch = buffer[i];
+    if (!ch) break;
+    text.push_back(ch < 0x20 || ch > 0x7e ? L'?' : static_cast<wchar_t>(ch));
+  }
+  return text;
+}
+// The role enum chain reads nothing usable, but the description object carries
+// strings. One keyword hit is enough to colour a box: ROBBER RUN spells the role
+// out in its own data somewhere, we just have to find which field holds it.
+static int32_t role_from_text(const std::wstring& raw) {
+  std::wstring text;
+  text.reserve(raw.size());
+  for (wchar_t ch : raw)
+    text.push_back(ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
+  struct Keyword { const wchar_t* word; int32_t role; };
+  static const Keyword kKeywords[] = {
+      {L"robber", 1}, {L"police", 2}, {L"cop", 2}, {L"citizen", 3},
+      {L"prisoner", 4}, {L"settler", 0},
+  };
+  for (const auto& keyword : kKeywords)
+    if (text.find(keyword.word) != std::wstring::npos) return keyword.role;
+  return -2;
+}
+// Scan the description object's first 0x60 bytes for System.String fields and
+// take the first one that names a role. Once per character, result cached.
+// Nicknames are the other thing the slot chain refuses to hand over. A string
+// field that looks like a nickname - 3..20 word characters - is better than the
+// "#26195" placeholder the owner keeps seeing.
+static bool looks_like_nickname(const std::wstring& text) {
+  if (text.size() < 3 || text.size() > 20) return false;
+  bool has_letter = false;
+  for (wchar_t ch : text) {
+    const bool letter = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+    const bool digit = ch >= L'0' && ch <= L'9';
+    if (letter) has_letter = true;
+    if (!letter && !digit && ch != L'_' && ch != L'-' && ch != L'.') return false;
+  }
+  return has_letter;
+}
+static void refresh_role_text(Ctx& c, PlayerCache& cache) {
+  if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
+  for (auto& e : cache.entries) {
+    if (e.role >= 0 || e.role_text_state != 0 || !nzl::plausible_ptr(e.role_desc)) continue;
+    e.role_text_state = 1;
+    uint64_t pointers[10]{};
+    if (!c.mem->read(e.role_desc, pointers, sizeof(pointers))) continue;
+    std::wstring name_hint;
+    for (uint64_t pointer : pointers) {
+      if (!nzl::plausible_ptr(pointer)) continue;
+      const auto text = read_system_string(*c.mem, pointer, c.off);
+      if (!text) continue;
+      const int32_t role = role_from_text(*text);
+      if (role >= 0) {
+        e.role_text = role;
+        e.role_text_state = 2;
+        e.role = role;  // the validated enum is unknown; this one is measured
+        continue;
+      }
+      if (name_hint.empty() && looks_like_nickname(*text)) name_hint = *text;
+    }
+    if (e.nickname.empty() && !name_hint.empty()) e.nickname = name_hint;
   }
 }
 static void refresh_player_positions(Ctx& c, PlayerCache& cache) {
@@ -807,7 +905,8 @@ static void refresh_player_metadata(Ctx& c, PlayerCache& cache) {
     if (x.maxhp >= 0) { int32_t v = (int32_t)(uint32_t)values[x.maxhp]; e.maxhp = (v > 0 && v <= 100000) ? v : 0; }
     else e.maxhp = 0;
     e.armor = x.armor >= 0 && values[x.armor] != 0;
-    e.role = (x.role >= 0 && values[x.role] <= 4) ? (int32_t)values[x.role] : -2;
+    e.role_raw = (x.role >= 0) ? static_cast<int32_t>(values[x.role]) : -1;
+    e.role = (e.role_raw >= 0 && e.role_raw <= 4) ? e.role_raw : -2;
     if (x.dead >= 0 && static_cast<size_t>(x.dead) < values.size())
       e.dead_flags = static_cast<uint8_t>(values[static_cast<size_t>(x.dead)] & 0xFF);
   }
@@ -1100,6 +1199,9 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
   refresh_player_positions(c, cache);
   if (!cache.last_meta_refresh || now - cache.last_meta_refresh >= 250) {
     refresh_player_metadata(c, cache);
+    // Colours come from the description strings until the role enum is proven;
+    // the scan runs once per character and never repeats.
+    refresh_role_text(c, cache);
     cache.last_meta_refresh = now;
   }
   if (c.show_skeleton &&
@@ -1196,40 +1298,45 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
   if (!c.mem || !c.off.loot_dictionary ||
       !nzl::plausible_ptr(c.chain.world_entities))
     return out;
-  std::vector<uint64_t> objects;
-  const uint32_t dictionaries[] = {c.off.loot_dictionary, c.off.loot_node_dictionary};
-  for (uint32_t offset : dictionaries) {
+  const uint32_t dictionaries[2] = {c.off.loot_dictionary, c.off.loot_node_dictionary};
+  for (int slot = 0; slot < 2; ++slot) {
+    c.loot_dict_objects[slot] = 0;
+    const uint32_t offset = dictionaries[slot];
     if (!offset || c.chain.world_entities > UINT64_MAX - offset) continue;
     const auto dict = c.mem->ptr(c.chain.world_entities + offset);
     if (!dict || !nzl::plausible_ptr(*dict)) continue;
+    std::vector<uint64_t> objects;
     for (uint64_t object : dict_values(c, *dict)) objects.push_back(object);
-  }
-  if (objects.empty()) return out;
-  if (!c.loot_path.valid && c.loot_path_attempts >= 4) return out;
-  if (!c.loot_path.valid) {
-    for (uint64_t object : objects) {
-      c.loot_path = resolve_loot_path(c, object, local);
-      if (c.loot_path.valid) break;
+    c.loot_dict_objects[slot] = static_cast<uint32_t>(objects.size());
+    if (objects.empty()) continue;
+    if (!c.loot_paths[slot].valid && c.loot_path_attempts[slot] >= 4) continue;
+    if (!c.loot_paths[slot].valid) {
+      for (uint64_t object : objects) {
+        c.loot_paths[slot] = resolve_loot_path(c, object, local);
+        if (c.loot_paths[slot].valid) break;
+      }
+      c.loot_path_attempts[slot] = c.loot_paths[slot].valid ? 0 : c.loot_path_attempts[slot] + 1;
+      if (!c.loot_paths[slot].valid && c.loot_path_attempts[slot] > 3)
+        c.loot_path_attempts[slot] = 4;
     }
-    c.loot_path_attempts = c.loot_path.valid ? 0 : c.loot_path_attempts + 1;
-    if (!c.loot_path.valid && c.loot_path_attempts > 3) c.loot_path_attempts = 4;
+    if (!c.loot_paths[slot].valid) continue;
+    size_t failures = 0, resolved = 0;
+    for (uint64_t object : objects) {
+      const auto position = loot_position_from(c, object, local, c.loot_paths[slot]);
+      if (!position) { ++failures; continue; }
+      const float dx = position->x - local.x;
+      const float dy = position->y - local.y;
+      const float dz = position->z - local.z;
+      LootEnt entity;
+      entity.pos = *position;
+      entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      out.push_back(entity);
+      ++resolved;
+    }
+    // If most objects stopped resolving, the layout moved; drop this path so the
+    // next refresh finds it again.
+    if (failures > resolved) c.loot_paths[slot] = {};
   }
-  if (!c.loot_path.valid) return out;
-  size_t failures = 0;
-  for (uint64_t object : objects) {
-    const auto position = loot_position_from(c, object, local, c.loot_path);
-    if (!position) { ++failures; continue; }
-    const float dx = position->x - local.x;
-    const float dy = position->y - local.y;
-    const float dz = position->z - local.z;
-    LootEnt entity;
-    entity.pos = *position;
-    entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    out.push_back(entity);
-  }
-  // If most objects stopped resolving, the layout moved; drop the path so the
-  // next refresh finds it again.
-  if (failures > out.size()) c.loot_path = {};
   return out;
 }
 // The car chain is enabled only for the matching build profile. The SDK offsets
@@ -1331,10 +1438,10 @@ static void save_settings(Ctx& c) {
   if (!f) return;
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
-  std::fprintf(f, "foot_offset=%.2f\n", c.foot_offset_m);
-  std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "foot_offset=%.2f\nloot_range=%.0f\n", c.foot_offset_m, c.loot_range_m);
+  std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
-               c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms,
+               c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
                c.basis_quat, c.visible_only, c.aim_bone, c.aim_key, c.menu_key);
@@ -1350,6 +1457,7 @@ static void load_settings(Ctx& c) {
     std::string k = key;
     if (k == "head_height") c.head_height_m = std::clamp((float)val, 1.2f, 2.4f);
     else if (k == "foot_offset") c.foot_offset_m = std::clamp((float)val, -1.2f, 0.6f);
+    else if (k == "loot_range") c.loot_range_m = std::clamp((float)val, 25.0f, 600.0f);
     else if (k == "fov") c.fov = (float)val; else if (k == "max_dist") c.max_dist = (float)val;
     else if (k == "radar_range") c.radar_range = (float)val; else if (k == "aim_fov") c.aim_fov = (float)val;
     else if (k == "aim_smooth") c.aim_smooth = (float)val;
@@ -1367,6 +1475,7 @@ static void load_settings(Ctx& c) {
     else if (k == "aim_react_ms") c.aim_react_ms = std::clamp((float)val, 0.0f, 1000.0f);
     else if (k == "aim_jitter_px") c.aim_jitter_px = std::clamp((float)val, 0.0f, 20.0f);
     else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
+    else if (k == "aim_visible_only") c.aim_visible_only = val != 0;
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
     else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 2); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
@@ -1455,8 +1564,8 @@ static int nav_index_of(int tab) {
 }
 
 enum class OptionId {
-  AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead,
-  AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset,
+  AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead, AimVisibleOnly,
+  AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
 };
 enum class OptionKind { Toggle, Slider, Cycle };
@@ -1484,6 +1593,8 @@ static const MenuOption kAimOptions[] = {
    "drift size, re-rolled every 90 ms", "AIM"},
   {OptionId::AimLead, "Ping lead", OptionKind::Slider, 0, 300, 10, " ms",
    "aim where the body will be: velocity x this window", "AIM"},
+  {OptionId::AimVisibleOnly, "Only visible targets", OptionKind::Toggle, 0, 0, 0, "",
+   "never lock a body that is outside the frame", "AIM"},
   {OptionId::AimSkipVehicle, "Skip targets in cars", OptionKind::Toggle, 0, 0, 0, "",
    "leave alone anyone behind vehicle glass", "AIM"},
   {OptionId::AimFov, "Capture radius", OptionKind::Slider, 30, 600, 10, " px",
@@ -1516,8 +1627,8 @@ static const MenuOption kVisualOptions[] = {
    "read cot(vFov/2) at camera+0x60", "RANGE"},
   {OptionId::Fov, "Manual FOV", OptionKind::Slider, 30, 140, 1, "\xB0",
    "only used when Auto FOV is off", "RANGE"},
-  {OptionId::ShowDead, "Show dead", OptionKind::Toggle, 0, 0, 0, "",
-   "include corpses", "INFO"},
+  {OptionId::ShowDead, "Corpse bags", OptionKind::Toggle, 0, 0, 0, "",
+   "marker on the bag, never a box or an aim lock", "INFO"},
   {OptionId::Roles, "Role label", OptionKind::Toggle, 0, 0, 0, "",
    "SETTLER / ROBBER / COP next to the name", "INFO"},
   {OptionId::Tracers, "Snaplines", OptionKind::Toggle, 0, 0, 0, "",
@@ -1530,6 +1641,8 @@ static const MenuOption kLootOptions[] = {
    "ground items from the two world dictionaries", "WORLD"},
   {OptionId::Cars, "Vehicle ESP", OptionKind::Toggle, 0, 0, 0, "",
    "cars around the player", "WORLD"},
+  {OptionId::LootRange, "Loot range", OptionKind::Slider, 25, 600, 25, " m",
+   "items and cars: preloaded around you so a quick turn is instant", "WORLD"},
 };
 static const MenuOption kRadarOptions[] = {
   {OptionId::Radar, "Radar", OptionKind::Toggle, 0, 0, 0, "",
@@ -1560,8 +1673,10 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.auto_fov = src.auto_fov; dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
+  dst.loot_range_m = src.loot_range_m;
   dst.aim_react_ms = src.aim_react_ms; dst.aim_jitter_px = src.aim_jitter_px;
   dst.aim_lead_ms = src.aim_lead_ms;
+  dst.aim_visible_only = src.aim_visible_only;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
   dst.width = src.width; dst.height = src.height; dst.menu = src.menu;
@@ -1599,6 +1714,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::RadarRange: return c.radar_range;
     case OptionId::HeadHeight: return c.head_height_m;
     case OptionId::FootOffset: return c.foot_offset_m;
+    case OptionId::LootRange: return c.loot_range_m;
     case OptionId::AimReact: return c.aim_react_ms;
     case OptionId::AimJitter: return c.aim_jitter_px;
     case OptionId::AimLead: return c.aim_lead_ms;
@@ -1614,6 +1730,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::RadarRange: c.radar_range = value; break;
     case OptionId::HeadHeight: c.head_height_m = value; break;
     case OptionId::FootOffset: c.foot_offset_m = value; break;
+    case OptionId::LootRange: c.loot_range_m = value; break;
     case OptionId::AimReact: c.aim_react_ms = value; break;
     case OptionId::AimJitter: c.aim_jitter_px = value; break;
     case OptionId::AimLead: c.aim_lead_ms = value; break;
@@ -1633,7 +1750,7 @@ static void set_slider_from_x(Ctx& c, const MenuOption& item, int x, const RECT&
 static void cycle_option(Ctx& c, OptionId id, int direction = 1) {
   switch (id) {
     case OptionId::AimKey: c.aim_key = (c.aim_key + direction + 4) % 4; break;
-    case OptionId::AimBone: c.aim_bone = (c.aim_bone + direction + 3) % 3; break;
+    case OptionId::AimBone: c.aim_bone = (c.aim_bone + direction + 4) % 4; break;
     case OptionId::MenuKey: c.menu_key = (c.menu_key + direction + 4) % 4; break;
     default: break;
   }
@@ -1658,6 +1775,7 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::CornerBox: c.box_corners = !c.box_corners; break;
     case OptionId::AimRandom: c.aim_random = !c.aim_random; break;
     case OptionId::AimSkipVehicle: c.aim_skip_vehicle = !c.aim_skip_vehicle; break;
+    case OptionId::AimVisibleOnly: c.aim_visible_only = !c.aim_visible_only; break;
     case OptionId::BasisQuat: c.basis_quat = !c.basis_quat; break;
     case OptionId::AimKey: case OptionId::AimBone: case OptionId::MenuKey: cycle_option(c, id); break;
     default: break;
@@ -2127,6 +2245,28 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HPEN outline_pen = CreatePen(PS_SOLID, 4, RGB(12, 6, 16));
         HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(120, 70, 160));
         for (auto& e : g_ctx->render) {
+          if (!e.on_screen) continue;
+          if (e.dead) {
+            // The owner asked for the opposite of a corpse box: nothing on the
+            // body, a marker on the bag it dropped.
+            if (!g_ctx->show_dead) continue;
+            const float bx = (e.hx + e.fx) * 0.5f;
+            const float by = e.fy - 4.0f;
+            POINT gem[4] = {{static_cast<LONG>(bx), static_cast<LONG>(by - 7)},
+                            {static_cast<LONG>(bx + 6), static_cast<LONG>(by)},
+                            {static_cast<LONG>(bx), static_cast<LONG>(by + 7)},
+                            {static_cast<LONG>(bx - 6), static_cast<LONG>(by)}};
+            SelectObject(dc, role_pens[5]);
+            HGDIOBJ old_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            Polygon(dc, gem, 4);
+            SelectObject(dc, old_brush);
+            char bag[32];
+            std::snprintf(bag, sizeof(bag), "BAG %.0fm", e.dist);
+            SetTextColor(dc, RGB(170, 170, 170));
+            TextOutA(dc, static_cast<int>(bx) + 9, static_cast<int>(by) - 7, bag,
+                     static_cast<int>(std::strlen(bag)));
+            continue;
+          }
           const float hgt = std::fabs(e.fy - e.hy);
           if (hgt < 2.0f) continue;
           const int slot = e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4);
@@ -2280,13 +2420,12 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
           SetTextColor(dc, RGB(255, 190, 90));
           for (auto& car : g_ctx->cars) {
-            if (!car.on) continue;
-            Rectangle(dc, static_cast<int>(car.sx) - 7, static_cast<int>(car.sy) - 5,
-                      static_cast<int>(car.sx) + 7, static_cast<int>(car.sy) + 5);
-            char text[48];
-            std::snprintf(text, sizeof(text), "%.0fm", car.dist);
-            TextOutA(dc, static_cast<int>(car.sx) + 9, static_cast<int>(car.sy) - 7,
-                     text, static_cast<int>(std::strlen(text)));
+            if (!car.on || car.behind) continue;
+            const int x = static_cast<int>(car.sx), y = static_cast<int>(car.sy);
+            Rectangle(dc, x - 9, y - 6, x + 9, y + 6);
+            char text[64];
+            std::snprintf(text, sizeof(text), "CAR %.0fm", car.dist);
+            TextOutA(dc, x + 12, y - 7, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
         }
@@ -2295,12 +2434,12 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
           SetTextColor(dc, RGB(255, 226, 130));
           for (auto& loot : g_ctx->loot) {
-            if (!loot.on) continue;
+            if (!loot.on || loot.behind) continue;
             const int x = static_cast<int>(loot.sx), y = static_cast<int>(loot.sy);
             // Diamond, like a ground item marker rather than another box.
             MoveToEx(dc, x, y - 5, nullptr); LineTo(dc, x + 5, y);
             LineTo(dc, x, y + 5); LineTo(dc, x - 5, y); LineTo(dc, x, y - 5);
-            char text[48];
+            char text[64];
             std::snprintf(text, sizeof(text), "%.0fm", loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
           }
@@ -2943,7 +3082,7 @@ static void esp_worker(Ctx* ui) {
              culled_view = 0, culled_edge = 0;
       int bone = std::clamp(work.aim_bone, 0, 3);
       for (auto& p : players) {
-        if (p.dead && !work.show_dead) { ++culled_dead; continue; }
+        (void)culled_dead;  // corpses are kept: they are drawn as loot bags
         // The third-person camera rides ~1.5 m behind and 2 m above the local
         // character, so the owner's own body sits ~3 m from the camera and used
         // to be drawn as a screen-filling box with a giant distance label.
@@ -2957,20 +3096,29 @@ static void esp_worker(Ctx* ui) {
         // show boxes floating a hand above the feet - so every vertical number is
         // measured from a feet point the menu can shift (foot_offset_m).
         const float feet_m = p.pos.y + std::clamp(work.foot_offset_m, -1.2f, 0.6f);
-        if (!nzl::world_to_screen_loose(view, {p.pos.x, feet_m, p.pos.z}, fx, fy, fd) ||
-            !nzl::world_to_screen_loose(view, {p.pos.x, feet_m + head_m, p.pos.z}, hx, hy, hd)) {
-          ++culled_view; continue;
+        // Behind the camera the projection returns false. Dropping the entity
+        // there is what emptied the radar for anyone at the player's back and made
+        // the ESP look "not loaded" right after a fast turn: it is kept in the
+        // snapshot with on_screen = false and simply not drawn.
+        const bool feet_ok = nzl::world_to_screen_loose(view, {p.pos.x, feet_m, p.pos.z}, fx, fy, fd);
+        const bool head_ok = nzl::world_to_screen_loose(view, {p.pos.x, feet_m + head_m, p.pos.z}, hx, hy, hd);
+        const bool projected = feet_ok && head_ok;
+        if (!projected) ++culled_view;
+        if (projected) {
+          // A box is feet-to-head: for somebody close, one end is outside the
+          // frame. Only drop the entity when both ends are far outside it.
+          const float outside_margin = 1.6f;
+          auto far_outside = [&](float sx, float sy) {
+            return sx < -outside_margin * view.width || sx > (1.0f + outside_margin) * view.width ||
+                   sy < -outside_margin * view.height || sy > (1.0f + outside_margin) * view.height;
+          };
+          if (far_outside(hx, hy) && far_outside(fx, fy)) { ++culled_edge; continue; }
+          if (work.visible_only && (hx < 0 || hx > view.width || hy < 0 || hy > view.height)) {
+            ++culled_edge; continue;
+          }
         }
-        // A box is feet-to-head: for somebody close, one end is outside the
-        // frame. Only drop the entity when both ends are far outside it.
-        const float outside_margin = 1.6f;
-        auto far_outside = [&](float sx, float sy) {
-          return sx < -outside_margin * view.width || sx > (1.0f + outside_margin) * view.width ||
-                 sy < -outside_margin * view.height || sy > (1.0f + outside_margin) * view.height;
-        };
-        if (far_outside(hx, hy) && far_outside(fx, fy)) { ++culled_view; continue; }
-        if (work.visible_only && (hx < 0 || hx > view.width || hy < 0 || hy > view.height)) { ++culled_edge; continue; }
         RenderEnt e; e.hx = hx; e.hy = hy; e.fx = fx; e.fy = fy;
+        e.on_screen = projected;
         e.hh = head_m;
         e.pos = p.pos; e.id = p.id; e.dist = p.dist; e.dead = p.dead;
         // Speed from the previous frame; a teleport (respawn, car entry) is
@@ -2990,7 +3138,10 @@ static void esp_worker(Ctx* ui) {
           tr.t = now;
         }
         for (const auto& cached : player_cache.entries) {
-          if (cached.character == p.addr) { e.nickname = cached.nickname; break; }
+          if (cached.character != p.addr) continue;
+          e.nickname = cached.nickname;
+          if (e.role < 0 && cached.role >= 0) e.role = cached.role;
+          break;
         }
         e.hp = p.hp; e.maxhp = p.maxhp; e.armor = p.armor; e.role = p.role;
         work.render.push_back(e);
@@ -3004,7 +3155,10 @@ static void esp_worker(Ctx* ui) {
         for (auto& car : work.cars) {
           float dx = car.pos.x - cpos.x, dy = car.pos.y - cpos.y, dz = car.pos.z - cpos.z;
           car.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-          float depth = 0; car.on = car.dist <= work.max_dist && nzl::world_to_screen(view, car.pos, car.sx, car.sy, depth);
+          float depth = 0;
+          const bool car_ok = nzl::world_to_screen_loose(view, car.pos, car.sx, car.sy, depth);
+          car.behind = !car_ok;
+          car.on = car.dist <= work.loot_range_m;
         }
       } else { work.cars.clear(); last_car_refresh = 0; }
       if (work.show_loot) {
@@ -3017,7 +3171,10 @@ static void esp_worker(Ctx* ui) {
         for (auto& loot : work.loot) {
           float dx = loot.pos.x - cpos.x, dy = loot.pos.y - cpos.y, dz = loot.pos.z - cpos.z;
           loot.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-          float depth = 0; loot.on = loot.dist <= work.max_dist && nzl::world_to_screen(view, loot.pos, loot.sx, loot.sy, depth);
+          float depth = 0;
+          const bool loot_ok = nzl::world_to_screen_loose(view, loot.pos, loot.sx, loot.sy, depth);
+          loot.behind = !loot_ok;
+          loot.on = loot.dist <= work.loot_range_m;
         }
       } else { work.loot.clear(); last_loot_refresh = 0; }
       // Single geometry pass: who sits in a car, where the box is, where the aim
@@ -3036,6 +3193,7 @@ static void esp_worker(Ctx* ui) {
             break;
           }
         }
+        if (!e.on_screen) continue;
         // A seated target is lower than a standing one: shorten the box from the
         // top instead of lifting the whole thing.
         const float height = e.in_vehicle ? std::min(e.hh, 1.30f) : e.hh;
@@ -3093,15 +3251,26 @@ static void esp_worker(Ctx* ui) {
         aim_state = {};
       } else {
         const float cx = view.width * 0.5f, cy = view.height * 0.5f;
+        // Candidate = whoever is closest to the crosshair, but the current lock
+        // keeps a 25% advantage so the reticle does not hop between two people
+        // standing together ("что ближе к прицелу то и выцеливает").
         float best = work.aim_fov;
         const RenderEnt* target = nullptr;
+        float current = work.aim_fov;
+        const RenderEnt* held = nullptr;
         for (const auto& e : work.render) {
-          if (e.dead) continue;
+          if (e.dead) continue;                      // corpses are not aim targets
+          if (!e.on_screen) continue;                // nothing behind the camera
+          if (e.dist < 3.0f) continue;               // the owner's own body
           if (work.aim_skip_vehicle && e.in_vehicle) continue;
+          if (work.aim_visible_only &&
+              (e.hx < 0 || e.hx > view.width || e.hy < 0 || e.hy > view.height)) continue;
           const float dx = e.ax - cx, dy = e.ay - cy;
           const float d = std::sqrt(dx * dx + dy * dy);
           if (d < best) { best = d; target = &e; }
+          if (e.id == aim_state.target) { current = d; held = &e; }
         }
+        if (held && current <= std::max(best * 1.25f, 1.0f)) target = held;
         if (!target) {
           aim_state = {};
         } else {
@@ -3220,9 +3389,11 @@ static void esp_worker(Ctx* ui) {
           const size_t at = std::strlen(status);
           if (at + 120 < sizeof(status))
             std::snprintf(status + at, sizeof(status) - at,
-                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | FEET %.2f m",
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (%u/%u)",
                           unknown, roles[0], roles[1], roles[2], roles[3], roles[4],
-                          work.foot_offset_m);
+                          player_cache.entries.empty() ? -1 : player_cache.entries.front().role_raw,
+                          work.foot_offset_m, work.cars.size(), work.loot.size(),
+                          work.loot_dict_objects[0], work.loot_dict_objects[1]);
         }
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))
