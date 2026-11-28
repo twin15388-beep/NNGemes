@@ -3976,11 +3976,16 @@ static void esp_worker(Ctx* ui) {
                     work.render.size());
         for (const auto& e : work.render) {
           if (!e.on_screen) continue;
+          // The nickname and the weapon go in as well: "не показывает ник" and
+          // "оружие в руках не видел" are otherwise impossible to tell apart from
+          // "the model has no string at that offset".
           std::printf("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
-                      "head=(%.1f,%.1f) width=%.1f self=%d veh=%d\n",
+                      "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
+                      "armor=%d nick=\"%ls\" weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
-                      e.in_vehicle ? 1 : 0);
+                      e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
+                      e.nickname.c_str(), e.weapon.c_str());
         }
       }
       // Single geometry pass: who sits in a car, where the box is, where the aim
@@ -4355,7 +4360,25 @@ static void esp_worker(Ctx* ui) {
   }
   if (mem) mem->close();
 }
+// A DPI-unaware process has its windows virtualised: the overlay would be laid
+// out in logical pixels and stretched by the compositor, so every projected box
+// lands a fraction of the screen away from the character, worse the further it is
+// from the crosshair - byte for byte the "box next to him" symptom. Per-monitor
+// v2 is asked for first, then the system-wide call for older Windows.
+static void enable_dpi_awareness() {
+  if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+    using SetContextFn = BOOL(WINAPI*)(void*);
+    const auto set_context =
+        reinterpret_cast<SetContextFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (set_context) {
+      constexpr intptr_t kPerMonitorV2 = -4;
+      if (set_context(reinterpret_cast<void*>(kPerMonitorV2))) return;
+    }
+  }
+  SetProcessDPIAware();
+}
 int main() {
+  enable_dpi_awareness();
   std::printf("[NZL Studio] persistent menu + background ESP reconnect. INSERT=menu, END=exit.\n");
   Ctx ctx; load_settings(ctx); g_ctx = &ctx;
   HINSTANCE instance = GetModuleHandleW(nullptr);
