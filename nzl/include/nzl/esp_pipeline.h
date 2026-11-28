@@ -50,6 +50,12 @@ std::vector<PlayerSnap> snapshot_players(const IMemory& m, const ChainResult& ch
                                          const Offsets& o, const Vec3f& local_pos,
                                          uint64_t expected_character_class = 0);
 // Unity LH, Y-up, +Z forward, vertical FOV. 20% NDC margin like reference.
+// BattleCameraModel keeps the vertical field of view as the projection term
+// cot(vFov/2) - the same number Unity feeds into m11. Convert it to the degrees
+// world_to_screen() wants. Values outside a plausible lens are rejected so a
+// garbage read can never blank the ESP.
+bool camera_fov_deg_from_cot(float cot_half, float& out_deg);
+
 bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth);
 // Box (feet->head 1.8m) + name/dist text commands for on-screen players.
 std::vector<DrawCmd> build_draw_list(const CameraView& c, const std::vector<PlayerSnap>& players, float max_dist);

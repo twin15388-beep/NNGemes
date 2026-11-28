@@ -1,4 +1,5 @@
 #include "nzl/esp_pipeline.h"
+#include <cmath>
 #include <cstdio>
 static int fails=0;
 #define C(x) do{ if(!(x)){ std::printf("FAIL %s\n",#x); fails++; } else std::printf("ok: %s\n",#x); }while(0)
@@ -58,6 +59,40 @@ int main(){
     C(merged[0].id==7 || merged[0].id==8);
     C(merged[1].id==7 || merged[1].id==8);
     C(merged[0].addr!=merged[1].addr);
+  }
+
+  // The roster republishes one character under a second entity id: #112441 and
+  // #112302 stood on the exact same point in the owner's run. A twin within
+  // 15 cm must not produce a second box.
+  {
+    uint64_t full=0x1100000, fullEntries=0x1200000;
+    uint64_t real=0x1300000, realTr=0x1400000, twin=0x1500000, twinTr=0x1600000;
+    for(auto a:{full,fullEntries,real,realTr,twin,twinTr}) blob(a);
+    m.put<uint64_t>(be+o.battle_entities_models,full);
+    m.put<uint64_t>(full+0x18,fullEntries); m.put<int32_t>(full+0x20,2);
+    m.put<uint64_t>(fullEntries+0x18,4);
+    uint64_t f0=fullEntries+0x20, f3=fullEntries+0x20+3*o.dict_stride;
+    m.put<int32_t>(f0,1); m.put<uint64_t>(f0+0x10,real);
+    m.put<uint64_t>(real+0x58,realTr);
+    m.put<float>(realTr+0x10,0.f); m.put<float>(realTr+0x14,0.f); m.put<float>(realTr+0x18,40.f);
+    m.put<int32_t>(real+0x38,8); m.put<uint8_t>(real+0xF0,0);
+    m.put<int32_t>(f3,1); m.put<uint64_t>(f3+0x10,twin);
+    m.put<uint64_t>(twin+0x58,twinTr);
+    m.put<float>(twinTr+0x10,0.05f); m.put<float>(twinTr+0x14,0.f); m.put<float>(twinTr+0x18,40.f);
+    m.put<int32_t>(twin+0x38,99); m.put<uint8_t>(twin+0xF0,0);
+    const auto deduped=nzl::snapshot_players(m,chain,o,{0,0,0});
+    C(deduped.size()==2);
+    bool saw99=false; for(const auto& p:deduped) saw99 = saw99 || p.id==99;
+    C(!saw99);
+  }
+  // The lens: BattleCameraModel stores cot(vFov/2). 1.956 was the live value in
+  // two separate matches, i.e. ~54 degrees vertical, not the 90 we assumed.
+  {
+    float deg=0; C(nzl::camera_fov_deg_from_cot(1.9558f,deg)); C(deg>53.5f&&deg<55.0f);
+    C(!nzl::camera_fov_deg_from_cot(0.0f,deg));
+    C(!nzl::camera_fov_deg_from_cot(-3.0f,deg));
+    C(!nzl::camera_fov_deg_from_cot(1e9f,deg));
+    C(!nzl::camera_fov_deg_from_cot(std::nanf(""),deg));
   }
 
   nzl::CameraView c; c.width=1920; c.height=1080; c.fov_deg=90;

@@ -80,6 +80,7 @@ struct Offsets {
   uint32_t cam_fwd = 0;
   uint32_t cam_right = 0;
   uint32_t cam_up = 0;
+  uint32_t cam_fov = 0;
   uint32_t character_private_model = 0;
   uint32_t health_model = 0;
   uint32_t health_data = 0;
@@ -181,6 +182,7 @@ struct Offsets {
         cam_fwd(profile_offset32(p.camera.forward)),
         cam_right(profile_offset32(p.camera.right)),
         cam_up(profile_offset32(p.camera.up)),
+        cam_fov(profile_offset32(p.camera.field_of_view)),
         character_private_model(profile_offset32(p.optional_features.character_private_model)),
         health_model(profile_offset32(p.optional_features.health_model)),
         health_data(profile_offset32(p.optional_features.health_data)),

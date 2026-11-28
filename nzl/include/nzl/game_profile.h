@@ -124,7 +124,7 @@ struct CameraOffsets {
   OffsetValue forward{};
   OffsetValue right{};
   OffsetValue up{};
-  OffsetValue field_of_view{};  // unknown in the current reference dump
+  OffsetValue field_of_view{};  // cot(vFov/2); see camera_fov_deg_from_cot()
 };
 
 struct OptionalFeatureOffsets {
@@ -274,7 +274,7 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
               offset(0x3C, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x48, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x54, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
-              {}};
+              offset(0x60, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample 2026-11-28; 1.9538 and 1.9558 in two separate matches = cot(vFov/2) -> 54.2 deg vertical, which matches the measured screen error (boxes landed at 52% of the correct distance from the screen centre)")};
 
   p.optional_features = {
       offset(0x10, Evidence::SingleSource, "owner SDK dump, build 26866884; HP/armor/role chains not live-verified"),

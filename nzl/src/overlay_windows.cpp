@@ -201,6 +201,7 @@ struct Ctx {
   DWORD attached_pid = 0;
   std::string status = "Waiting for ROB RUN";
   HWND overlay_wnd = nullptr, menu_wnd = nullptr;
+  bool auto_fov = true;
   bool show_dead = false, show_boxes = true, show_skeleton = false,
        show_text = true, show_hp = false, show_armor = false,
        show_loot = false, show_radar = false, aim = false, basis_quat = true;
@@ -1173,7 +1174,8 @@ static void save_settings(Ctx& c) {
   if (!f) return;
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth);
-  std::fprintf(f, "show_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+               c.auto_fov,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
                c.basis_quat, c.visible_only, c.aim_bone, c.aim_key, c.menu_key);
@@ -1196,11 +1198,12 @@ static void load_settings(Ctx& c) {
     else if (k == "roles") c.show_roles = val != 0; else if (k == "loot") c.show_loot = val != 0;
     else if (k == "cars") c.show_cars = val != 0; else if (k == "radar") c.show_radar = val != 0;
     else if (k == "tracers") c.tracers = val != 0; else if (k == "aim") c.aim = val != 0;
+    else if (k == "auto_fov") c.auto_fov = val != 0;
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
     else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 2); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
   }
-  c.fov = std::clamp(c.fov, 40.0f, 140.0f);
+  c.fov = std::clamp(c.fov, 30.0f, 140.0f);
   c.max_dist = std::clamp(c.max_dist, 25.0f, 1500.0f);
   c.aim_fov = std::clamp(c.aim_fov, 30.0f, 600.0f);
   c.aim_smooth = std::clamp(c.aim_smooth, 1.0f, 20.0f);
@@ -1225,7 +1228,7 @@ static constexpr int kTabCount = 5;
 
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth,
-  Fov, MaxDistance, ShowDead, Boxes, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly,
+  AutoFov, Fov, MaxDistance, ShowDead, Boxes, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
 };
 enum class OptionKind { Toggle, Slider, Cycle };
@@ -1238,7 +1241,8 @@ static const MenuOption kAimOptions[] = {
   {OptionId::AimSmooth, "Smoothing", OptionKind::Slider, 1, 20, 1},
 };
 static const MenuOption kVisualOptions[] = {
-  {OptionId::Fov, "Projection FOV", OptionKind::Slider, 40, 140, 1},
+  {OptionId::AutoFov, "Auto FOV (from camera)", OptionKind::Toggle},
+  {OptionId::Fov, "Manual FOV", OptionKind::Slider, 30, 140, 1},
   {OptionId::MaxDistance, "Max distance", OptionKind::Slider, 25, 1500, 25},
   {OptionId::Boxes, "Player boxes", OptionKind::Toggle},
   {OptionId::Skeleton, "Skeleton (approx.)", OptionKind::Toggle},
@@ -1276,6 +1280,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_text = src.show_text; dst.show_hp = src.show_hp; dst.show_armor = src.show_armor;
   dst.show_loot = src.show_loot; dst.show_radar = src.show_radar; dst.aim = src.aim; dst.basis_quat = src.basis_quat;
   dst.show_roles = src.show_roles; dst.show_cars = src.show_cars; dst.tracers = src.tracers; dst.visible_only = src.visible_only;
+  dst.auto_fov = src.auto_fov;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
   dst.width = src.width; dst.height = src.height; dst.menu = src.menu;
@@ -1295,6 +1300,7 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::Loot: return c.show_loot;
     case OptionId::Cars: return c.show_cars;
     case OptionId::Radar: return c.show_radar;
+    case OptionId::AutoFov: return c.auto_fov;
     case OptionId::BasisQuat: return c.basis_quat;
     default: return false;
   }
@@ -1350,6 +1356,7 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::Loot: c.show_loot = !c.show_loot; break;
     case OptionId::Cars: c.show_cars = !c.show_cars; break;
     case OptionId::Radar: c.show_radar = !c.show_radar; break;
+    case OptionId::AutoFov: c.auto_fov = !c.auto_fov; break;
     case OptionId::BasisQuat: c.basis_quat = !c.basis_quat; break;
     case OptionId::AimKey: case OptionId::AimBone: case OptionId::MenuKey: cycle_option(c, id); break;
     default: break;
@@ -2182,8 +2189,9 @@ static void esp_worker(Ctx* ui) {
         {chain.camera_model + off.cam_fwd, 28, 12},
         {chain.camera_model + off.cam_right, 40, 12},
         {chain.camera_model + off.cam_up, 52, 12},
+        {chain.camera_model + off.cam_fov, 64, 4},
       };
-      uint8_t camera_buf[64]{};
+      uint8_t camera_buf[72]{};
       if (!NaBatchRead(pid, camera_items, (uint32_t)std::size(camera_items), camera_buf, sizeof(camera_buf))) {
         ++camera_read_failures;
         ++camera_read_fail_streak;
@@ -2199,6 +2207,14 @@ static void esp_worker(Ctx* ui) {
       std::memcpy(forward_raw, camera_buf + 28, 12);
       std::memcpy(right_raw, camera_buf + 40, 12);
       std::memcpy(up_raw, camera_buf + 52, 12);
+      // The lens lives next to the basis, as cot(vFov/2). Using 90 degrees while
+      // the game renders 54 puts every player at 52% of their true distance
+      // from the screen centre - which is why the boxes only ever lined up
+      // while the crosshair was on top of somebody.
+      float cam_fov_cot = 0.0f;
+      std::memcpy(&cam_fov_cot, camera_buf + 64, 4);
+      float camera_fov_deg = 0.0f;
+      const bool camera_fov_valid = nzl::camera_fov_deg_from_cot(cam_fov_cot, camera_fov_deg);
       nzl::Vec3f cpos{cpos_raw[0], cpos_raw[1], cpos_raw[2]}, cfwd{}, cright{}, cup{};
       if (!std::isfinite(cpos.x) || !std::isfinite(cpos.y) || !std::isfinite(cpos.z)) {
         ++camera_position_failures;
@@ -2241,7 +2257,9 @@ static void esp_worker(Ctx* ui) {
       auto players = snapshot_players(work, cpos, player_cache, now);
       nzl::CameraView view;
       view.pos = cpos; view.fwd = cfwd; view.right = cright; view.up = cup;
-      view.width = std::max(work.width, 1); view.height = std::max(work.height, 1); view.fov_deg = work.fov;
+      view.width = std::max(work.width, 1); view.height = std::max(work.height, 1);
+      const bool fov_from_camera = work.auto_fov && camera_fov_valid;
+      view.fov_deg = fov_from_camera ? camera_fov_deg : work.fov;
       if (projection) { view.proj_x = projection->proj_x; view.proj_y = projection->proj_y; }
       work.render.clear();
       size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
@@ -2252,10 +2270,10 @@ static void esp_worker(Ctx* ui) {
       int bone = std::clamp(work.aim_bone, 0, 2);
       for (auto& p : players) {
         if (p.dead && !work.show_dead) { ++culled_dead; continue; }
-        // The game's camera sits inside the local character (measured 1.5 m in
-        // the owner's live match), so anything that close is the player
-        // themselves and must not get a box.
-        if (p.dist < 2.5f) { ++culled_self; continue; }
+        // The third-person camera rides ~1.5 m behind and 2 m above the local
+        // character, so the owner's own body sits ~3 m from the camera and used
+        // to be drawn as a screen-filling box with a giant distance label.
+        if (p.dist < 4.0f) { ++culled_self; continue; }
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
         float fx, fy, fd, hx, hy, hd, ax, ay, ad;
         nzl::Vec3f head{p.pos.x, p.pos.y + work.off.head_height_m, p.pos.z};
@@ -2359,26 +2377,29 @@ static void esp_worker(Ctx* ui) {
       char status[768];
       if (measured_fps > 0.0)
         std::snprintf(status, sizeof(status),
-                      "DATA %.1f/s | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/far/proj/edge %zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.0f VIEW %dx%d %s",
+                      "DATA %.1f/s | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/self/far/proj/edge %zu/%zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.1f%s VIEW %dx%d %s",
                       measured_fps, paint_fps, (unsigned long long)last_work_ms,
                       dictionary_status, player_cache.entries.size(), players.size(),
-                      work.render.size(), skeleton_status, culled_dead, culled_distance,
-                      culled_view, culled_edge, player_cache.dictionary_read_failures,
+                      work.render.size(), skeleton_status, culled_dead, culled_self,
+                      culled_distance, culled_view, culled_edge,
+                      player_cache.dictionary_read_failures,
                       (unsigned long long)camera_read_failures,
                       (unsigned long long)camera_position_failures,
                       (unsigned long long)camera_basis_failures,
-                      work.fov, view.width, view.height, basis_status);
+                      view.fov_deg, fov_from_camera ? " cam" : " manual",
+                      view.width, view.height, basis_status);
       else
         std::snprintf(status, sizeof(status),
-                      "DATA measuring | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/far/proj/edge %zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.0f VIEW %dx%d %s",
+                      "DATA measuring | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/self/far/proj/edge %zu/%zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.1f%s VIEW %dx%d %s",
                       paint_fps, (unsigned long long)last_work_ms, dictionary_status,
                       player_cache.entries.size(), players.size(), work.render.size(),
-                      skeleton_status, culled_dead, culled_distance, culled_view,
+                      skeleton_status, culled_dead, culled_self, culled_distance, culled_view,
                       culled_edge, player_cache.dictionary_read_failures,
                       (unsigned long long)camera_read_failures,
                       (unsigned long long)camera_position_failures,
                       (unsigned long long)camera_basis_failures,
-                      work.fov, view.width, view.height, basis_status);
+                      view.fov_deg, fov_from_camera ? " cam" : " manual",
+                      view.width, view.height, basis_status);
       {
         // Named-stage diagnostics: "нет имён" must come back as the gate that
         // stopped it, and REPOINT/TFAIL show whether transform pointers are

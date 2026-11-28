@@ -143,7 +143,35 @@ std::vector<PlayerSnap> snapshot_players(const IMemory& memory,
             [](const PlayerSnap& left, const PlayerSnap& right) {
               return left.dist < right.dist;
             });
-  return players;
+  // The same character is republished under a second entity id often enough to
+  // cover the screen in doubled boxes (#112441 and #112302 stood on the exact
+  // same spot in the owner's run, and five more pairs sat within 12 cm). Two
+  // characters cannot occupy one point, so the closer entry wins and its twin
+  // is dropped.
+  constexpr float kSameSpotMetres = 0.15f;
+  std::vector<PlayerSnap> unique;
+  unique.reserve(players.size());
+  for (auto& player : players) {
+    bool duplicate = false;
+    for (const auto& kept : unique) {
+      const float dx = kept.pos.x - player.pos.x;
+      const float dy = kept.pos.y - player.pos.y;
+      const float dz = kept.pos.z - player.pos.z;
+      if (dx * dx + dy * dy + dz * dz <= kSameSpotMetres * kSameSpotMetres) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) unique.push_back(player);
+  }
+  return unique;
+}
+bool camera_fov_deg_from_cot(float cot_half, float& out_deg){
+  if(!std::isfinite(cot_half) || cot_half < 0.3f || cot_half > 10.0f) return false;
+  const float deg = 2.0f * std::atan(1.0f / cot_half) * 57.2957795131f;
+  if(!(deg > 20.0f && deg < 150.0f)) return false;
+  out_deg = deg;
+  return true;
 }
 bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth){
   // Prefer the game's own projection terms. A guessed FOV of 90 degrees plus

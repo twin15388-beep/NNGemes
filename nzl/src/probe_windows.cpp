@@ -16,6 +16,7 @@
 #include <vector>
 #include <iterator>
 #include <limits>
+#include <cmath>
 #include <string_view>
 #include "nzl/chain.h"
 #include "nzl/esp_pipeline.h"
@@ -717,6 +718,147 @@ int main(int argc, char** argv) {
         }
         logf("[sweep] named_fields=%u\n", reported);
       }
+      // The lens: the value next to the basis is cot(vFov/2). Print the
+      // interpreted angle so a report says outright whether the camera agrees
+      // with the FOV the overlay is using.
+      {
+        if (live_chain.camera_model &&
+            live_chain.camera_model <= UINT64_MAX - offsets.cam_fov) {
+          const auto cot = mem.f32(live_chain.camera_model + offsets.cam_fov);
+          if (cot && std::isfinite(*cot) && *cot > 0.3f && *cot < 10.0f)
+            logf("[camera] fov: cam+0x%X=%.5f cot(vFov/2) -> %.2f deg vertical\n",
+                 offsets.cam_fov, *cot,
+                 2.0f * std::atan(1.0f / *cot) * 57.2957795131f);
+          else
+            logf("[camera] fov: cam+0x%X unreadable or implausible\n",
+                 offsets.cam_fov);
+        }
+      }
+
+      // Names never arrived: the overlay's six-gate nickname chain reported
+      // "entity-id-gate", i.e. BattleCharacterSlotData.EntityId did not point at
+      // an IntData. Walk the chain here and print the class behind every
+      // pointer instead of trusting the dump's field offsets.
+      {
+        const auto slot_read = [](void* ctx, NA_U64 va, void* out,
+                                  NA_U32 size) -> int {
+          return static_cast<decltype(mem)*>(ctx)->read(va, out, size) ? 1 : 0;
+        };
+        void* slot_ctx = const_cast<void*>(static_cast<const void*>(&mem));
+        auto class_of = [&](uint64_t object, char* name, size_t name_size) {
+          name[0] = 0;
+          const auto klass = mem.ptr(object);
+          if (!klass || !nzl::plausible_ptr(*klass)) return false;
+          return na_klass_read_name(slot_read, slot_ctx, *klass,
+                                    static_cast<NA_U32>(offsets.il2cpp_class_name),
+                                    name, name_size) != 0;
+        };
+        auto dump_fields = [&](const char* label, uint64_t object, uint32_t end) {
+          logf("[slots] %s=0x%llX fields 0x0..0x%X\n", label,
+               static_cast<unsigned long long>(object), static_cast<unsigned>(end));
+          for (uint32_t field = 0x10; field < end; field += 8) {
+            if (object > UINT64_MAX - field) break;
+            const auto value = mem.ptr(object + field);
+            if (!value || !nzl::plausible_ptr(*value)) continue;
+            char value_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*value, value_name, sizeof(value_name));
+            logf("        +0x%02X -> 0x%llX %s\n", field,
+                 static_cast<unsigned long long>(*value),
+                 value_name[0] ? value_name : "<no-class>");
+          }
+        };
+        struct SlotCandidate { uint64_t root; uint32_t offset; const char* owner; };
+        const SlotCandidate candidates[] = {
+          {live_chain.battle_entities, 0x80, "BattleEntitiesModel"},
+          {live_chain.battle_model, 0x248, "BattleModel"},
+          {live_chain.battle_model, offsets.battle_model_character_slots, "BattleModel"},
+          {live_chain.world_entities, 0x18, "WorldEntitiesModel"},
+        };
+        uint64_t slot_model = 0;
+        for (const auto& candidate : candidates) {
+          if (!candidate.offset || !candidate.root ||
+              candidate.root > UINT64_MAX - candidate.offset) continue;
+          const auto pointer = mem.ptr(candidate.root + candidate.offset);
+          if (!pointer || !nzl::plausible_ptr(*pointer)) {
+            logf("[slots] %s+0x%X -> none\n", candidate.owner, candidate.offset);
+            continue;
+          }
+          char pointer_name[NA_KLASS_MAX_NAME_BYTES]{};
+          class_of(*pointer, pointer_name, sizeof(pointer_name));
+          logf("[slots] %s+0x%X -> 0x%llX %s\n", candidate.owner, candidate.offset,
+               static_cast<unsigned long long>(*pointer),
+               pointer_name[0] ? pointer_name : "<no-class>");
+          if (!slot_model && std::strstr(pointer_name, "CharacterSlots"))
+            slot_model = *pointer;
+        }
+        if (!slot_model) {
+          logf("[slots] no ClientCharacterSlotsModel found\n");
+        } else {
+          dump_fields("ClientCharacterSlotsModel", slot_model, 0x80);
+          uint64_t slot_dict = 0;
+          for (uint32_t field = 0x10; field < 0x80 && !slot_dict; field += 8) {
+            const auto pointer = mem.ptr(slot_model + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            char pointer_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*pointer, pointer_name, sizeof(pointer_name));
+            if (!std::strstr(pointer_name, "Dictionary")) continue;
+            const auto header = nzl::read_dict(mem, *pointer, offsets);
+            if (!header || header->count <= 0) continue;
+            logf("[slots] dictionary at ClientCharacterSlotsModel+0x%X count=%d\n",
+                 field, header->count);
+            slot_dict = *pointer;
+          }
+          if (!slot_dict) {
+            logf("[slots] no non-empty dictionary on the slot model\n");
+          } else {
+            const auto header = nzl::read_dict(mem, slot_dict, offsets);
+            uint64_t first_slot = 0;
+            if (header) {
+              int shown = 0;
+              for (int index = 0;
+                   static_cast<uint32_t>(index) < header->array_length && shown < 3;
+                   ++index) {
+                const auto entry = nzl::dict_value_at(mem, *header, index, offsets);
+                if (!entry) continue;
+                char entry_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*entry, entry_name, sizeof(entry_name));
+                logf("        slot[%d] 0x%llX %s\n", index,
+                     static_cast<unsigned long long>(*entry),
+                     entry_name[0] ? entry_name : "<no-class>");
+                if (!first_slot) first_slot = *entry;
+                ++shown;
+              }
+            }
+            if (first_slot) {
+              dump_fields("BattleCharacterSlotModel", first_slot, 0x60);
+              for (uint32_t field = 0x10; field < 0x60; field += 8) {
+                const auto pointer = mem.ptr(first_slot + field);
+                if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+                char pointer_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*pointer, pointer_name, sizeof(pointer_name));
+                if (!std::strstr(pointer_name, "SlotData") &&
+                    !std::strstr(pointer_name, "Data"))
+                  continue;
+                dump_fields("BattleCharacterSlotData", *pointer, 0x80);
+                for (uint32_t inner = 0x10; inner < 0x80; inner += 8) {
+                  const auto leaf = mem.ptr(*pointer + inner);
+                  if (!leaf || !nzl::plausible_ptr(*leaf)) continue;
+                  char leaf_name[NA_KLASS_MAX_NAME_BYTES]{};
+                  class_of(*leaf, leaf_name, sizeof(leaf_name));
+                  const auto raw = mem.i32(*leaf + offsets.primitive_value);
+                  logf("          data+0x%02X -> 0x%llX %s value=%d\n", inner,
+                       static_cast<unsigned long long>(*leaf),
+                       leaf_name[0] ? leaf_name : "<no-class>",
+                       raw ? *raw : 0);
+                }
+                break;
+              }
+            }
+          }
+        }
+        logf("[slots] done\n");
+      }
+
       logf("[probe] RESULT: ROOT_OK - exact owner fingerprint, TypeInfo names, full class chain, and Dictionary bounds validated.\n");
       if (!transport) result_code = 5;
     }
