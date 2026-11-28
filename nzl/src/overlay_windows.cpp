@@ -2782,20 +2782,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
           SetTextColor(dc, RGB(255, 190, 90));
-          for (auto& structure : g_ctx->structures) {
-            if (!structure.on) continue;
-            float px = 0, py = 0;
-            plot(structure.pos.x, structure.pos.z, px, py);
-            const float ox = px - cx, oy = py - cy;
-            if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
-            HBRUSH dot = CreateSolidBrush(structure.kind == 0 ? RGB(200, 206, 222)
-                                                             : RGB(255, 120, 120));
-            const int size = structure.kind == 0 ? 3 : 2;
-            RECT blip{static_cast<int>(px) - size, static_cast<int>(py) - size,
-                      static_cast<int>(px) + size, static_cast<int>(py) + size};
-            FillRect(dc, &blip, dot);
-            DeleteObject(dot);
-          }
           for (auto& car : g_ctx->cars) {
             if (!car.on || car.behind) continue;
             const int x = static_cast<int>(car.sx), y = static_cast<int>(car.sy);
@@ -2898,6 +2884,20 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HBRUSH dot = CreateSolidBrush(role_slot_color(slot));
             RECT blip{static_cast<int>(px) - 3, static_cast<int>(py) - 3,
                       static_cast<int>(px) + 3, static_cast<int>(py) + 3};
+            FillRect(dc, &blip, dot);
+            DeleteObject(dot);
+          }
+          for (auto& structure : g_ctx->structures) {
+            if (!structure.on) continue;
+            float px = 0, py = 0;
+            plot(structure.pos.x, structure.pos.z, px, py);
+            const float ox = px - cx, oy = py - cy;
+            if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
+            HBRUSH dot = CreateSolidBrush(structure.kind == 0 ? RGB(200, 206, 222)
+                                                             : RGB(255, 120, 120));
+            const int size = structure.kind == 0 ? 3 : 2;
+            RECT blip{static_cast<int>(px) - size, static_cast<int>(py) - size,
+                      static_cast<int>(px) + size, static_cast<int>(py) + size};
             FillRect(dc, &blip, dot);
             DeleteObject(dot);
           }
