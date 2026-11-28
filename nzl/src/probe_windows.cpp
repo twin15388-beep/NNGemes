@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
   logf("[NZL Studio probe] transport check, no offsets used\n");
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-1 (strings, roles, weapons, world classes)\n");
+  logf("[probe] dump build: deep-2 (ints, floats, children of every model)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -1097,6 +1097,128 @@ int main(int argc, char** argv) {
             }
           }
         }
+        // ---- deep2: the fields the first dump could not name --------------
+        // deep-1 proved which dictionaries exist and that every character has an
+        // ItemInHandsModel at +0x170, but it printed pointers as integers and no
+        // floats at all, so a role id, a price, a rarity and a world position
+        // were all still invisible. This pass prints, for every child of every
+        // sampled player model and for one sample of each world class:
+        //   ints   0x10..0x80 step 4   (role, price, rarity, ids)
+        //   floats 0x10..0x60 step 4   (positions, rotation, health)
+        //   strings, as before
+        auto dump_ints_short = [&](const char* label, uint64_t object) {
+          logf("[deep2] %s ints:", label);
+          for (uint32_t field = 0x10; field < 0x80; field += 4) {
+            const auto value = mem.i32(object + field);
+            logf(" %d", value ? *value : 0);
+          }
+          logf("\n");
+        };
+        auto dump_floats = [&](const char* label, uint64_t object) {
+          logf("[deep2] %s floats:", label);
+          for (uint32_t field = 0x10; field < 0x60; field += 4) {
+            const auto value = mem.f32(object + field);
+            logf(" %.2f", value ? *value : 0.0f);
+          }
+          logf("\n");
+        };
+        if (live_chain.dict) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          int chars = 0;
+          if (roster) {
+            for (int index = 0;
+                 static_cast<uint32_t>(index) < roster->array_length && chars < 2;
+                 ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (!entry) continue;
+              char entry_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*entry, entry_name, sizeof(entry_name));
+              if (!std::strstr(entry_name, "BattleCharacterModel")) continue;
+              logf("[deep2] === character[%d] 0x%llX ===\n", chars,
+                   static_cast<unsigned long long>(*entry));
+              for (uint32_t field = 0x10; field < 0x200; field += 8) {
+                if (*entry > UINT64_MAX - field) break;
+                const auto child = mem.ptr(*entry + field);
+                if (!child || !nzl::plausible_ptr(*child)) continue;
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                if (!child_name[0]) continue;
+                // Only the models that can hold a role, a health number or an
+                // item description are interesting; camera/input models are not.
+                const bool wanted =
+                    std::strstr(child_name, "Data") || std::strstr(child_name, "Config") ||
+                    std::strstr(child_name, "BodyId") || std::strstr(child_name, "HitBox") ||
+                    std::strstr(child_name, "Health") || std::strstr(child_name, "Item") ||
+                    std::strstr(child_name, "Weapon") || std::strstr(child_name, "Equip") ||
+                    std::strstr(child_name, "Private") || std::strstr(child_name, "Slot");
+                if (!wanted) continue;
+                logf("[deep2] char+0x%02X %s 0x%llX\n", field, child_name,
+                     static_cast<unsigned long long>(*child));
+                dump_ints_short(child_name, *child);
+                dump_floats(child_name, *child);
+                dump_strings("      ", *child, 0x120);
+                // one level down: BasePrimitiveData, ItemDescription and friends
+                for (uint32_t inner = 0x10; inner < 0x80; inner += 8) {
+                  if (*child > UINT64_MAX - inner) break;
+                  const auto leaf = mem.ptr(*child + inner);
+                  if (!leaf || !nzl::plausible_ptr(*leaf)) continue;
+                  char leaf_name[NA_KLASS_MAX_NAME_BYTES]{};
+                  class_of(*leaf, leaf_name, sizeof(leaf_name));
+                  if (!leaf_name[0]) continue;
+                  logf("[deep2]   +0x%02X %s 0x%llX\n", inner, leaf_name,
+                       static_cast<unsigned long long>(*leaf));
+                  dump_ints_short(leaf_name, *leaf);
+                  dump_floats(leaf_name, *leaf);
+                  dump_strings("        ", *leaf, 0x80);
+                }
+              }
+              ++chars;
+            }
+          }
+        }
+        // One sample of each world class, with the same treatment: this is where
+        // a vehicle's model name, a loot item's price and a hide spot's kind live.
+        if (nzl::plausible_ptr(live_chain.world_entities)) {
+          int sampled = 0;
+          for (uint32_t field = 0x18; field <= 0x1C0 && sampled < 12; field += 8) {
+            if (live_chain.world_entities > UINT64_MAX - field) break;
+            const auto pointer = mem.ptr(live_chain.world_entities + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            char dict_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*pointer, dict_name, sizeof(dict_name));
+            if (!std::strstr(dict_name, "Dictionary")) continue;
+            const auto header = nzl::read_dict(mem, *pointer, offsets);
+            if (!header || header->count <= 0) continue;
+            uint64_t sample = 0;
+            for (int index = 0; static_cast<uint32_t>(index) < header->array_length && !sample; ++index) {
+              const auto value = nzl::dict_value_at(mem, *header, index, offsets);
+              if (value) sample = *value;
+            }
+            if (!sample) continue;
+            char sample_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(sample, sample_name, sizeof(sample_name));
+            logf("[deep2] === world+0x%03X %s x%d sample 0x%llX ===\n", field,
+                 sample_name[0] ? sample_name : "<no-class>", header->count,
+                 static_cast<unsigned long long>(sample));
+            dump_ints_short("world", sample);
+            dump_floats("world", sample);
+            dump_strings("world", sample, 0x120);
+            for (uint32_t inner = 0x10; inner < 0x140; inner += 8) {
+              if (sample > UINT64_MAX - inner) break;
+              const auto child = mem.ptr(sample + inner);
+              if (!child || !nzl::plausible_ptr(*child)) continue;
+              char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*child, child_name, sizeof(child_name));
+              if (!child_name[0] || std::strstr(child_name, "Dictionary")) continue;
+              logf("[deep2]   w+0x%02X %s 0x%llX\n", inner, child_name,
+                   static_cast<unsigned long long>(*child));
+              dump_floats(child_name, *child);
+              dump_strings("        ", *child, 0x80);
+            }
+            ++sampled;
+          }
+        }
+        logf("[deep2] done\n");
         logf("[slots] done\n");
       }
 
