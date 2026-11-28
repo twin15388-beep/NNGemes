@@ -1570,7 +1570,7 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
 // Their boxes are drawn hollow and white so they cannot be mistaken for players.
 static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
   std::vector<NpcEnt> out;
-  const uint32_t offset = c.chain.vigilant_npc_dictionary;
+  const uint32_t offset = c.off.vigilant_npc_dictionary;
   if (!c.mem || !offset || !nzl::plausible_ptr(c.chain.world_entities)) return out;
   if (c.chain.world_entities > UINT64_MAX - offset) return out;
   const auto dict = c.mem->ptr(c.chain.world_entities + offset);

@@ -2160,3 +2160,23 @@ fov и вертикальный якорь вычисляются точно, б
 В `[geom]` добавлены `role`, `hp`, `armor`, `nick`, `weapon`: иначе «ник не
 показывает» и «оружия в руках не видел» не отличить от «строки по этому
 смещению нет».
+
+## Компиляция оверлея на хосте (2026-11-28)
+
+Долго жили с тем, что `nzl_overlay` собирается только у владельца, а здесь его
+проверяли текстовые линты. Так до релиза дошли `C2039 RenderEnt::weapon` и
+`C3861 'plot'`. Теперь есть `tools/check_overlay_compile.sh`: `zig c++
+-target x86_64-windows-gnu` (пакет `ziglang` с PyPI, clang + заголовки MinGW)
+разбирает настоящий `windows.h` и GDI. Проверяются `overlay_windows.cpp`,
+`probe_windows.cpp`, `main_windows.cpp`, `driver_memory_windows.cpp`,
+`client/sc_client.cpp`.
+
+Первая же проверка нашла настоящую ошибку: словарь NPC я положил в
+`ChainResult` (там его нет), а поля словарей живут в `Offsets`; при этом удалил
+инициализатор из конструктора `Offsets`, из-за чего тумблер гражданских молча
+не нашёл бы ничего. Исправлено: `c.off.vigilant_npc_dictionary`, инициализатор на
+месте.
+
+Проверок перед коммитом теперь девять: скобочная глубина, `OVERLAY_SCOPES_OK`,
+`OVERLAY_OPTIONS_OK`, `OVERLAY_MEMBERS_OK`, `STRUCT_MEMBERS_OK`, `WIN_TYPES_OK`,
+`PS1_CHECKS_OK`, `WIRE_TYPES_OK`, `OVERLAY_COMPILE_OK`, плюс пять наборов тестов.
