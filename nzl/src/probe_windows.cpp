@@ -424,42 +424,51 @@ int main(int argc, char** argv) {
       return true;
     };
 
-    uint64_t scan_start = 0x10000;
-    uint64_t candidates[256]{};
-    uint32_t scan_calls = 0;
-    while (scan_start && !root_found) {
-      uint64_t next = 0;
-      const uint32_t found = NaScan(static_cast<uint32_t>(pid), klass[0],
-                                    scan_start, candidates, 256, &next);
-      ++scan_calls;
-      for (uint32_t i = 0; i < found; ++i) {
-        const auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], offsets);
-        if (!chain_classes_match(candidate)) continue;
-        const auto roster = nzl::read_dict(mem, candidate.dict, offsets);
-        if (!roster || roster->count <= 0) continue;
-        live_chain = candidate;
-        root_found = true;
-        break;
+    // The Game object only exists once a match is live, and the heap moves as
+    // the game allocates, so a single pass that runs out of cursor proves
+    // nothing. Round after round, restarting from the bottom of the heap, until
+    // the deadline: the owner can run the probe and then walk into a match.
+    const ULONGLONG root_deadline = GetTickCount64() + 45000;
+    uint32_t rounds = 0;
+    uint32_t total_scan_calls = 0;
+    while (!root_found && GetTickCount64() < root_deadline) {
+      ++rounds;
+      uint64_t scan_start = 0x10000;
+      uint64_t candidates[256]{};
+      uint32_t scan_calls = 0;
+      uint64_t last_cursor = 0;
+      while (scan_start && !root_found) {
+        uint64_t next = 0;
+        const uint32_t found = NaScan(static_cast<uint32_t>(pid), klass[0],
+                                      scan_start, candidates, 256, &next);
+        ++scan_calls;
+        for (uint32_t i = 0; i < found; ++i) {
+          const auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], offsets);
+          if (!chain_classes_match(candidate)) continue;
+          const auto roster = nzl::read_dict(mem, candidate.dict, offsets);
+          if (!roster || roster->count <= 0) continue;
+          live_chain = candidate;
+          root_found = true;
+          break;
+        }
+        last_cursor = next;
+        if (root_found || !next) break;
+        if (next <= scan_start) break;
+        scan_start = next;
       }
-      if ((scan_calls % 64) == 0 || root_found)
-        logf("[root] scan calls=%lu start=0x%llX next=0x%llX candidates=%lu root=%s\n",
-             static_cast<unsigned long>(scan_calls),
-             static_cast<unsigned long long>(scan_start),
-             static_cast<unsigned long long>(next),
-             static_cast<unsigned long>(found), root_found ? "FOUND" : "not-yet");
-      if (root_found || !next) break;
-      if (next <= scan_start) {
-        logf("[root] STOP: scan cursor did not advance (0x%llX -> 0x%llX).\n",
-             static_cast<unsigned long long>(scan_start),
-             static_cast<unsigned long long>(next));
-        break;
+      total_scan_calls += scan_calls;
+      if (!root_found) {
+        logf("[root] round %u: %lu scan calls, cursor reached 0x%llX, no Game object yet\n",
+             rounds, static_cast<unsigned long>(scan_calls),
+             static_cast<unsigned long long>(last_cursor));
+        Sleep(1000);
       }
-      scan_start = next;
     }
 
     if (!root_found) {
-      logf("[root] RESULT: ROOT_NOT_FOUND after %lu scan calls; profile offsets were class-gated.\n",
-           static_cast<unsigned long>(scan_calls));
+      logf("[root] RESULT: ROOT_NOT_FOUND after %u rounds / %u scan calls; profile offsets were class-gated. "
+           "Was a match actually live? The Game object only exists in game.\n",
+           rounds, total_scan_calls);
       result_code = 9;
     } else {
       const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);

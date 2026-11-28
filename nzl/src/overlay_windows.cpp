@@ -167,6 +167,14 @@ static std::optional<std::wstring> read_string_data(
 }
 struct RenderEnt {
   float hx = 0, hy = 0, fx = 0, fy = 0; // head / feet screen
+  // Box edges taken from the shoulder line in WORLD space, then projected.
+  // Deriving the width from the projected height and centring it on the head
+  // made the box slide off the body towards the middle of the screen, which is
+  // exactly the "ESP съезжает" report.
+  float lx = 0, rx = 0;
+  bool box_valid = false;
+  float hh = 1.8f;                      // head height used for this entity
+  nzl::Vec3f vel{};                     // m/s, for the lead prediction
   float ax = 0, ay = 0;                 // aim point screen (selected bone)
   nzl::Vec3f pos{}; int id = 0; float dist = 0; bool dead = false;
   std::wstring nickname;
@@ -228,6 +236,7 @@ struct Ctx {
   float head_height_m = nzl::game_profile::kOwnerProfile26866884.head_height_m;
   float aim_react_ms = 120.0f;
   float aim_jitter_px = 3.0f;
+  float aim_lead_ms = 60.0f;  // ping/velocity prediction window
   bool show_dead = false, show_boxes = true, show_skeleton = false,
        show_text = true, show_hp = true, show_armor = true,
        show_loot = false, show_radar = true, aim = false, basis_quat = true;
@@ -241,7 +250,7 @@ static const int kAimKeys[] = {VK_RBUTTON, VK_LBUTTON, VK_MENU, VK_SHIFT};
 static const char* kAimKeyNames[] = {"RMB", "LMB", "ALT", "SHIFT"};
 static const int kMenuKeys[] = {VK_INSERT, VK_DELETE, VK_HOME, VK_F9};
 static const char* kMenuKeyNames[] = {"INSERT", "DELETE", "HOME", "F9"};
-static const char* kBoneNames[] = {"Head", "Chest", "Pelvis"};
+static const char* kBoneNames[] = {"Head", "Chest", "Pelvis", "Random"};
 static const char* kRoleNames[] = {"SETTLER", "ROBBER", "COP", "CITIZEN", "PRISONER"};
 // Role index -> palette slot. Robber and prisoner are the criminals the owner
 // asked to see in red; police blue, citizens green, settlers white.
@@ -1319,9 +1328,9 @@ static void save_settings(Ctx& c) {
   if (!f) return;
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
-  std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
-               c.aim_react_ms, c.aim_jitter_px,
+               c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
                c.basis_quat, c.visible_only, c.aim_bone, c.aim_key, c.menu_key);
@@ -1352,6 +1361,7 @@ static void load_settings(Ctx& c) {
     else if (k == "aim_skip_vehicle") c.aim_skip_vehicle = val != 0;
     else if (k == "aim_react_ms") c.aim_react_ms = std::clamp((float)val, 0.0f, 1000.0f);
     else if (k == "aim_jitter_px") c.aim_jitter_px = std::clamp((float)val, 0.0f, 20.0f);
+    else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
     else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 2); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
@@ -1361,7 +1371,7 @@ static void load_settings(Ctx& c) {
   c.aim_fov = std::clamp(c.aim_fov, 30.0f, 600.0f);
   c.aim_smooth = std::clamp(c.aim_smooth, 1.0f, 20.0f);
   c.radar_range = std::clamp(c.radar_range, 30.0f, 500.0f);
-  c.aim_bone = std::clamp(c.aim_bone, 0, 2);
+  c.aim_bone = std::clamp(c.aim_bone, 0, 3);
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
   std::fclose(f);
@@ -1440,7 +1450,7 @@ static int nav_index_of(int tab) {
 }
 
 enum class OptionId {
-  AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle,
+  AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead,
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
 };
@@ -1467,6 +1477,8 @@ static const MenuOption kAimOptions[] = {
    "wait before moving on a freshly acquired target", "AIM"},
   {OptionId::AimJitter, "Jitter", OptionKind::Slider, 0, 12, 1, " px",
    "drift size, re-rolled every 90 ms", "AIM"},
+  {OptionId::AimLead, "Ping lead", OptionKind::Slider, 0, 300, 10, " ms",
+   "aim where the body will be: velocity x this window", "AIM"},
   {OptionId::AimSkipVehicle, "Skip targets in cars", OptionKind::Toggle, 0, 0, 0, "",
    "leave alone anyone behind vehicle glass", "AIM"},
   {OptionId::AimFov, "Capture radius", OptionKind::Slider, 30, 600, 10, " px",
@@ -1542,6 +1554,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m;
   dst.aim_react_ms = src.aim_react_ms; dst.aim_jitter_px = src.aim_jitter_px;
+  dst.aim_lead_ms = src.aim_lead_ms;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
   dst.width = src.width; dst.height = src.height; dst.menu = src.menu;
@@ -1580,6 +1593,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::HeadHeight: return c.head_height_m;
     case OptionId::AimReact: return c.aim_react_ms;
     case OptionId::AimJitter: return c.aim_jitter_px;
+    case OptionId::AimLead: return c.aim_lead_ms;
     default: return 0;
   }
 }
@@ -1593,6 +1607,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::HeadHeight: c.head_height_m = value; break;
     case OptionId::AimReact: c.aim_react_ms = value; break;
     case OptionId::AimJitter: c.aim_jitter_px = value; break;
+    case OptionId::AimLead: c.aim_lead_ms = value; break;
     default: break;
   }
 }
@@ -1788,7 +1803,7 @@ static void draw_menu_option(HDC dc, const Ctx& c, const MenuOption& item,
     if (item.id == OptionId::AimKey)
       std::snprintf(value, sizeof(value), "%s", kAimKeyNames[std::clamp(c.aim_key, 0, 3)]);
     else if (item.id == OptionId::AimBone)
-      std::snprintf(value, sizeof(value), "%s", kBoneNames[std::clamp(c.aim_bone, 0, 2)]);
+      std::snprintf(value, sizeof(value), "%s", kBoneNames[std::clamp(c.aim_bone, 0, 3)]);
     else
       std::snprintf(value, sizeof(value), "%s", kMenuKeyNames[std::clamp(c.menu_key, 0, 3)]);
     RECT button{r.right - 140, r.top + 11, r.right - 6, r.top + 33};
@@ -2051,8 +2066,26 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
       g_overlay_paint_millifps.store((uint32_t)milli_fps, std::memory_order_relaxed);
       paint_frames = 0; paint_window_start = paint_now;
     }
-    PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+    PAINTSTRUCT ps; HDC target = BeginPaint(h, &ps);
     RECT rc{}; GetClientRect(h, &rc);
+    const int paint_width = rc.right - rc.left, paint_height = rc.bottom - rc.top;
+    HDC dc = target;
+    HDC paint_buffer = nullptr;
+    HBITMAP paint_bitmap = nullptr;
+    HGDIOBJ paint_old_bitmap = nullptr;
+    if (paint_width > 0 && paint_height > 0) {
+      paint_buffer = CreateCompatibleDC(target);
+      paint_bitmap = paint_buffer ? CreateCompatibleBitmap(target, paint_width, paint_height) : nullptr;
+      if (paint_buffer && paint_bitmap) {
+        paint_old_bitmap = SelectObject(paint_buffer, paint_bitmap);
+        dc = paint_buffer;
+      } else {
+        if (paint_bitmap) DeleteObject(paint_bitmap);
+        if (paint_buffer) DeleteDC(paint_buffer);
+        paint_buffer = nullptr;
+        paint_bitmap = nullptr;
+      }
+    }
     HBRUSH black = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &rc, black); DeleteObject(black);
     SetBkMode(dc, TRANSPARENT);
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -2087,13 +2120,23 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         for (auto& e : g_ctx->render) {
           const float hgt = std::fabs(e.fy - e.hy);
           if (hgt < 2.0f) continue;
-          const float wid = std::max(hgt * 0.44f, 6.0f);
           const int slot = e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4);
           const COLORREF col = role_slot_color(slot);
-          const int left = static_cast<int>(e.hx - wid * 0.5f);
-          const int right = static_cast<int>(e.hx + wid * 0.5f);
           const int top = static_cast<int>(e.hy);
           const int bottom = static_cast<int>(e.fy);
+          // The box comes from the projected shoulder line when that worked;
+          // the fallback only exists so a single bad projection cannot blank a
+          // player completely.
+          float wid = std::max(hgt * 0.44f, 6.0f);
+          int left = static_cast<int>(e.hx - wid * 0.5f);
+          int right = static_cast<int>(e.hx + wid * 0.5f);
+          if (e.box_valid) {
+            left = static_cast<int>(e.lx);
+            right = static_cast<int>(e.rx);
+            wid = static_cast<float>(right - left);
+            if (wid < 3.0f) { wid = 3.0f; right = left + 3; }
+          }
+          const float cx = (left + right) * 0.5f;
           SetTextColor(dc, col);
           if (g_ctx->tracers) {
             SelectObject(dc, guide_pen);
@@ -2140,20 +2183,62 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             FillRect(dc, &fill, fgb); DeleteObject(fgb);
           }
           if (g_ctx->show_skeleton) {
+            // A stick figure with one vertical line read as a mannequin. Real
+            // proportions: head, neck, shoulders, elbows, hands, hips, knees and
+            // feet, with the joints marked so the shape reads as a body at any
+            // distance. Widths come from the projected box, so it foreshortens
+            // with the perspective like the model does.
             SelectObject(dc, guide_pen);
-            const float cx = e.hx, neck = top + hgt * 0.16f, chest = top + hgt * 0.38f;
-            const float pelvis = top + hgt * 0.58f, knee = top + hgt * 0.79f;
-            MoveToEx(dc, static_cast<int>(cx), static_cast<int>(neck), nullptr);
-            LineTo(dc, static_cast<int>(cx), static_cast<int>(pelvis));
-            MoveToEx(dc, static_cast<int>(cx - wid * 0.55f), static_cast<int>(chest + hgt * 0.10f), nullptr);
-            LineTo(dc, static_cast<int>(cx), static_cast<int>(chest));
-            LineTo(dc, static_cast<int>(cx + wid * 0.55f), static_cast<int>(chest + hgt * 0.10f));
-            MoveToEx(dc, static_cast<int>(cx), static_cast<int>(pelvis), nullptr);
-            LineTo(dc, static_cast<int>(cx - wid * 0.30f), static_cast<int>(knee));
-            LineTo(dc, static_cast<int>(cx - wid * 0.32f), static_cast<int>(bottom));
-            MoveToEx(dc, static_cast<int>(cx), static_cast<int>(pelvis), nullptr);
-            LineTo(dc, static_cast<int>(cx + wid * 0.30f), static_cast<int>(knee));
-            LineTo(dc, static_cast<int>(cx + wid * 0.32f), static_cast<int>(bottom));
+            const float head_r = std::max(hgt * 0.075f, 1.5f);
+            const float head_y = top + head_r * 1.2f;
+            const float neck = top + hgt * 0.155f;
+            const float shoulder = top + hgt * 0.20f;
+            const float chest = top + hgt * 0.36f;
+            const float waist = top + hgt * 0.50f;
+            const float pelvis = top + hgt * 0.56f;
+            const float knee_y = top + hgt * 0.775f;
+            const float foot_y = bottom;
+            const float shoulder_x = wid * 0.26f;
+            const float hip_x = wid * 0.17f;
+            const float hand_y = top + hgt * 0.55f;
+            auto dot = [&](float dx, float dy) {
+              RECT joint{static_cast<int>(dx) - 1, static_cast<int>(dy) - 1,
+                         static_cast<int>(dx) + 1, static_cast<int>(dy) + 1};
+              HBRUSH jb = CreateSolidBrush(col);
+              FillRect(dc, &joint, jb);
+              DeleteObject(jb);
+            };
+            auto line = [&](float x1, float y1, float x2, float y2) {
+              MoveToEx(dc, static_cast<int>(x1), static_cast<int>(y1), nullptr);
+              LineTo(dc, static_cast<int>(x2), static_cast<int>(y2));
+            };
+            // head
+            HGDIOBJ hollow = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            Ellipse(dc, static_cast<int>(cx - head_r), static_cast<int>(head_y - head_r),
+                    static_cast<int>(cx + head_r), static_cast<int>(head_y + head_r));
+            SelectObject(dc, hollow);
+            // spine
+            line(cx, neck, cx, pelvis);
+            // shoulders
+            line(cx - shoulder_x, shoulder, cx + shoulder_x, shoulder);
+            // arms: shoulder -> elbow -> hand, elbows slightly out and back
+            line(cx - shoulder_x, shoulder, cx - shoulder_x * 1.22f, chest);
+            line(cx - shoulder_x * 1.22f, chest, cx - shoulder_x * 0.95f, hand_y);
+            line(cx + shoulder_x, shoulder, cx + shoulder_x * 1.22f, chest);
+            line(cx + shoulder_x * 1.22f, chest, cx + shoulder_x * 0.95f, hand_y);
+            // hips
+            line(cx - hip_x, waist, cx + hip_x, waist);
+            // legs: hip -> knee -> foot, feet a little apart
+            line(cx - hip_x, pelvis, cx - hip_x * 1.05f, knee_y);
+            line(cx - hip_x * 1.05f, knee_y, cx - hip_x * 1.15f, foot_y);
+            line(cx + hip_x, pelvis, cx + hip_x * 1.05f, knee_y);
+            line(cx + hip_x * 1.05f, knee_y, cx + hip_x * 1.15f, foot_y);
+            // joints
+            dot(cx, neck); dot(cx, chest); dot(cx, pelvis);
+            dot(cx - shoulder_x, shoulder); dot(cx + shoulder_x, shoulder);
+            dot(cx - shoulder_x * 1.22f, chest); dot(cx + shoulder_x * 1.22f, chest);
+            dot(cx - hip_x, waist); dot(cx + hip_x, waist);
+            dot(cx - hip_x * 1.05f, knee_y); dot(cx + hip_x * 1.05f, knee_y);
           }
           const int text_y = top - 15;
           if (g_ctx->show_text) {
@@ -2166,17 +2251,18 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 text.push_back(static_cast<wchar_t>(*ch));
             }
             if (g_ctx->show_armor && e.armor) text += L" ARM";
+            if (g_ctx->show_hp && e.hp >= 0) text += L" HP" + std::to_wstring(e.hp);
             if (e.in_vehicle) text += L" [car]";
             SIZE text_size{};
             GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &text_size);
             // A dark chip behind the label: text over a bright sky was unreadable.
-            RECT chip{static_cast<int>(e.hx) - text_size.cx / 2 - 4, text_y - 1,
-                      static_cast<int>(e.hx) + text_size.cx / 2 + 4, text_y + text_size.cy};
+            RECT chip{static_cast<int>(cx) - text_size.cx / 2 - 4, text_y - 1,
+                      static_cast<int>(cx) + text_size.cx / 2 + 4, text_y + text_size.cy};
             HBRUSH chip_brush = CreateSolidBrush(RGB(16, 10, 22));
             FillRect(dc, &chip, chip_brush);
             DeleteObject(chip_brush);
             SetTextColor(dc, col);
-            TextOutW(dc, static_cast<int>(e.hx) - text_size.cx / 2, text_y,
+            TextOutW(dc, static_cast<int>(cx) - text_size.cx / 2, text_y,
                      text.c_str(), static_cast<int>(text.size()));
           }
         }
@@ -2296,6 +2382,12 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         DeleteObject(guide_pen);
         SelectObject(dc, oldfont); SelectObject(dc, oldpen); DeleteObject(pen); DeleteObject(thin); DeleteObject(font);
       }
+    }
+    if (paint_buffer) {
+      BitBlt(target, 0, 0, paint_width, paint_height, paint_buffer, 0, 0, SRCCOPY);
+      SelectObject(paint_buffer, paint_old_bitmap);
+      DeleteObject(paint_bitmap);
+      DeleteDC(paint_buffer);
     }
     EndPaint(h, &ps); return 0;
   }
@@ -2480,6 +2572,21 @@ static HWND find_game_window(DWORD pid) {
   EnumWindows(enum_game_window, (LPARAM)pid);
   return enum_candidate;
 }
+// A dropped driver read used to flip esp_ready to false, and the next paint then
+// drew the status text instead of the boxes: the whole ESP blinked at random
+// moments. A transient failure now only updates the message.
+static void set_paused(Ctx* ui, const std::string& status) {
+  if (!ui) return;
+  bool status_changed = false;
+  HWND menu = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    status_changed = ui->status != status;
+    ui->status = status;
+    menu = ui->menu_wnd;
+  }
+  if (status_changed && menu) InvalidateRect(menu, nullptr, FALSE);
+}
 static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& status, bool clear_data) {
   HWND overlay = nullptr, menu = nullptr;
   bool menu_status_changed = false;
@@ -2570,6 +2677,22 @@ static void esp_worker(Ctx* ui) {
   nzl::Offsets off(profile);
   nzl::ChainResult chain;
   PlayerCache player_cache;
+  // Velocity per target: the ESP reads positions 60 times a second, so a
+  // two-sample difference is enough to lead a sprinting player. Tracked by id in
+  // a fixed table because the roster is small and this runs every frame.
+  struct TrackEnt { int id = 0; nzl::Vec3f pos{}; ULONGLONG t = 0; };
+  TrackEnt tracks[96]{};
+  auto track_of = [&](int id) -> TrackEnt& {
+    for (auto& t : tracks) if (t.id == id && t.id != 0) return t;
+    TrackEnt* slot = &tracks[0];
+    for (auto& t : tracks) {
+      if (t.id == 0) { slot = &t; break; }
+      if (t.t < slot->t) slot = &t;
+    }
+    *slot = TrackEnt{};
+    slot->id = id;
+    return *slot;
+  };
   // Projection terms come from the game's own matrix, refreshed once a second
   // so a resolution or FOV change is picked up without a restart.
   std::optional<nzl::ProjectionTerms> projection;
@@ -2741,7 +2864,7 @@ static void esp_worker(Ctx* ui) {
         ++camera_read_failures;
         ++camera_read_fail_streak;
         if (camera_read_fail_streak == 5)
-          set_runtime(ui, pid, false, "Camera batch read unavailable - ESP paused", false);
+          set_paused(ui, "Camera batch read unavailable - ESP paused");
         Sleep(100);
         continue;
       }
@@ -2765,7 +2888,7 @@ static void esp_worker(Ctx* ui) {
         ++camera_position_failures;
         ++camera_position_fail_streak;
         if (camera_position_fail_streak == 5)
-          set_runtime(ui, pid, false, "Camera position invalid - ESP paused", false);
+          set_paused(ui, "Camera position invalid - ESP paused");
         Sleep(100);
         continue;
       }
@@ -2779,7 +2902,7 @@ static void esp_worker(Ctx* ui) {
         ++camera_basis_failures;
         ++camera_basis_fail_streak;
         if (camera_basis_fail_streak == 5)
-          set_runtime(ui, pid, false, "Camera basis invalid - ESP paused", false);
+          set_paused(ui, "Camera basis invalid - ESP paused");
         Sleep(100);
         continue;
       }
@@ -2809,23 +2932,21 @@ static void esp_worker(Ctx* ui) {
       work.render.clear();
       size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
              culled_view = 0, culled_edge = 0;
-      const float bone_height[] = {work.off.aim_head_height_m,
-                                   work.off.aim_chest_height_m,
-                                   work.off.aim_pelvis_height_m};
-      int bone = std::clamp(work.aim_bone, 0, 2);
+      int bone = std::clamp(work.aim_bone, 0, 3);
       for (auto& p : players) {
         if (p.dead && !work.show_dead) { ++culled_dead; continue; }
         // The third-person camera rides ~1.5 m behind and 2 m above the local
         // character, so the owner's own body sits ~3 m from the camera and used
         // to be drawn as a screen-filling box with a giant distance label.
-        if (p.dist < 4.0f) { ++culled_self; continue; }
+        // 3 m: at 4 m somebody running past the local player crossed the
+        // line every other frame and the box blinked.
+        if (p.dist < 3.0f) { ++culled_self; continue; }
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
-        float fx, fy, fd, hx, hy, hd, ax, ay, ad;
-        nzl::Vec3f head{p.pos.x, p.pos.y + work.head_height_m, p.pos.z};
-        nzl::Vec3f aim_point{p.pos.x, p.pos.y + bone_height[bone], p.pos.z};
+        float fx, fy, fd, hx, hy, hd;
+        const float head_m = std::clamp(work.head_height_m, 1.2f, 2.4f);
+        nzl::Vec3f head{p.pos.x, p.pos.y + head_m, p.pos.z};
         if (!nzl::world_to_screen_loose(view, p.pos, fx, fy, fd) ||
-            !nzl::world_to_screen_loose(view, head, hx, hy, hd) ||
-            !nzl::world_to_screen_loose(view, aim_point, ax, ay, ad)) { ++culled_view; continue; }
+            !nzl::world_to_screen_loose(view, head, hx, hy, hd)) { ++culled_view; continue; }
         // A box is feet-to-head: for somebody close, one end is outside the
         // frame. Only drop the entity when both ends are far outside it.
         const float outside_margin = 1.6f;
@@ -2835,8 +2956,42 @@ static void esp_worker(Ctx* ui) {
         };
         if (far_outside(hx, hy) && far_outside(fx, fy)) { ++culled_view; continue; }
         if (work.visible_only && (hx < 0 || hx > view.width || hy < 0 || hy > view.height)) { ++culled_edge; continue; }
-        RenderEnt e; e.hx = hx; e.hy = hy; e.fx = fx; e.fy = fy; e.ax = ax; e.ay = ay;
+        RenderEnt e; e.hx = hx; e.hy = hy; e.fx = fx; e.fy = fy;
+        e.hh = head_m;
         e.pos = p.pos; e.id = p.id; e.dist = p.dist; e.dead = p.dead;
+        // Shoulder line in world space, laid out along the camera's horizontal
+        // right vector. The box is then the projection of that segment, so it
+        // hugs the body at any distance instead of drifting towards the middle
+        // of the screen the way a height-scaled rectangle centred on the head did.
+        const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
+        if (right_len > 0.2f) {
+          const float ux = cright.x / right_len, uz = cright.z / right_len;
+          const float half_shoulders = 0.36f;
+          const float chest_y = p.pos.y + head_m * 0.62f;
+          float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
+          if (nzl::world_to_screen_loose(view, {p.pos.x - ux * half_shoulders, chest_y, p.pos.z - uz * half_shoulders}, sl, st, sd) &&
+              nzl::world_to_screen_loose(view, {p.pos.x + ux * half_shoulders, chest_y, p.pos.z + uz * half_shoulders}, sr, sb, sdd)) {
+            e.lx = std::min(sl, sr);
+            e.rx = std::max(sl, sr);
+            e.box_valid = (e.rx - e.lx) >= 3.0f;
+          }
+        }
+        // Speed from the previous frame; a teleport (respawn, car entry) is
+        // dropped rather than turned into a 200 m/s lead.
+        {
+          TrackEnt& tr = track_of(p.id);
+          if (tr.t && now > tr.t) {
+            const float dt = static_cast<float>(now - tr.t) / 1000.0f;
+            if (dt > 0.004f && dt < 0.4f) {
+              nzl::Vec3f v{(p.pos.x - tr.pos.x) / dt, (p.pos.y - tr.pos.y) / dt,
+                           (p.pos.z - tr.pos.z) / dt};
+              const float speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+              if (speed > 0.05f && speed < 14.0f) e.vel = v;
+            }
+          }
+          tr.pos = p.pos;
+          tr.t = now;
+        }
         for (const auto& cached : player_cache.entries) {
           if (cached.character == p.addr) { e.nickname = cached.nickname; break; }
         }
@@ -2875,10 +3030,41 @@ static void esp_worker(Ctx* ui) {
         for (const auto& car : work.cars) {
           const float dx = e.pos.x - car.pos.x, dz = e.pos.z - car.pos.z;
           const float dy = e.pos.y - car.pos.y;
-          if (dx * dx + dz * dz <= 2.8f * 2.8f && std::fabs(dy) < 2.2f) {
+          if (dx * dx + dz * dz <= 1.8f * 1.8f && std::fabs(dy) < 1.5f) {
             e.in_vehicle = true;
             break;
           }
+        }
+      }
+      // Aim point, now that we know who sits in a car. Three things the owner
+      // reported are handled here:
+      //  * "целит выше головы" - the point is derived from the same head height
+      //    the box uses and clamped below the crown, instead of a separate table
+      //    that drifted above it;
+      //  * "за машиной целит вверх" - a target inside a vehicle is aimed at the
+      //    driver's chest through the glass, not at the roof-height head;
+      //  * "нужен предикт" - the point is led by the measured velocity.
+      const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
+      for (auto& e : work.render) {
+        int bone_index = bone;
+        if (bone >= 3) {
+          // "Random" bone: re-rolled every 400 ms so the pull point wanders over
+          // the body like a human hand rather than snapping to one joint.
+          const uint32_t spin = static_cast<uint32_t>(now / 400) * 2654435761u;
+          bone_index = static_cast<int>(((static_cast<uint32_t>(e.id) * 2246822519u) ^ spin) % 3u);
+        }
+        float bone_h = e.hh - 0.06f;
+        if (bone_index == 1) bone_h = e.hh - 0.42f;
+        else if (bone_index == 2) bone_h = e.hh - 0.82f;
+        if (e.in_vehicle) bone_h = std::min(bone_h, e.hh - 0.55f);
+        bone_h = std::clamp(bone_h, 0.3f, e.hh - 0.02f);
+        const nzl::Vec3f aim_world{e.pos.x + e.vel.x * lead_s,
+                                   e.pos.y + bone_h + e.vel.y * lead_s,
+                                   e.pos.z + e.vel.z * lead_s};
+        float aim_depth = 0;
+        if (!nzl::world_to_screen_loose(view, aim_world, e.ax, e.ay, aim_depth)) {
+          e.ax = e.hx;
+          e.ay = e.hy + 4.0f;
         }
       }
       int aim_key = kAimKeys[std::clamp(work.aim_key, 0, 3)];
@@ -3006,8 +3192,23 @@ static void esp_worker(Ctx* ui) {
         // stopped it, and REPOINT/TFAIL show whether transform pointers are
         // being repointed at runtime (the stale-pointer lag).
         const size_t used = std::strlen(status);
-        if (used + 96 < sizeof(status))
-          std::snprintf(status + used, sizeof(status) - used,
+        // Role histogram: every box came out purple, so the role value either is
+        // not 0..4 or the chain reads garbage. This line says which.
+        if (used + 120 < sizeof(status)) {
+          int unknown = 0, roles[5] = {0, 0, 0, 0, 0};
+          for (const auto& e : work.render) {
+            if (e.role >= 0 && e.role <= 4) ++roles[e.role];
+            else ++unknown;
+          }
+          const size_t at = std::strlen(status);
+          if (at + 120 < sizeof(status))
+            std::snprintf(status + at, sizeof(status) - at,
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d",
+                          unknown, roles[0], roles[1], roles[2], roles[3], roles[4]);
+        }
+        const size_t used2 = std::strlen(status);
+        if (used2 + 96 < sizeof(status))
+          std::snprintf(status + used2, sizeof(status) - used2,
                         "\nNAME %s slot+0x%X dict+0x%X | REPOINT %zu TFAIL %zu\n%s",
                         name_stage_text(player_cache.name_stage),
                         player_cache.name_slots_offset,
