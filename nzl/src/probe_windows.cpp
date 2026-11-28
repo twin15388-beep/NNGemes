@@ -957,6 +957,134 @@ int main(int argc, char** argv) {
             }
           }
         }
+        // ---- nicks: the documented slot chain, this time with the string.
+        // Every dump so far printed the wrapper pointer and nothing readable, so
+        // "нет ников" could not be told apart from "the wrong wrapper". Here the
+        // slot's NicknameData value is dereferenced as a System.String and
+        // printed next to its entity id.
+        {
+          uint64_t slots_model = 0;
+          const uint64_t slot_roots[2] = {live_chain.battle_entities, live_chain.battle_model};
+          const uint32_t slot_root_offsets[2] = {0x80, 0x248};
+          for (int r = 0; r < 2 && !slots_model; ++r) {
+            if (!nzl::plausible_ptr(slot_roots[r]) ||
+                slot_roots[r] > UINT64_MAX - slot_root_offsets[r])
+              continue;
+            const auto pointer = mem.ptr(slot_roots[r] + slot_root_offsets[r]);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            char name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*pointer, name, sizeof(name));
+            if (!std::strstr(name, "CharacterSlots")) continue;
+            slots_model = *pointer;
+            logf("[nicks] slots model 0x%llX via root[%d]+0x%X %s\n",
+                 static_cast<unsigned long long>(slots_model), r, slot_root_offsets[r], name);
+          }
+          uint64_t slot_dict = 0;
+          for (uint32_t field = 0x10; field <= 0x28 && !slot_dict; field += 8) {
+            if (!slots_model || slots_model > UINT64_MAX - field) continue;
+            const auto pointer = mem.ptr(slots_model + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            const auto header = nzl::read_dict(mem, *pointer, offsets);
+            if (!header || header->count <= 0) continue;
+            slot_dict = *pointer;
+            logf("[nicks] slot dictionary at slots+0x%X count=%d\n", field, header->count);
+          }
+          if (slot_dict) {
+            const auto header = nzl::read_dict(mem, slot_dict, offsets);
+            int shown = 0;
+            for (int index = 0;
+                 header && static_cast<uint32_t>(index) < header->array_length && shown < 10;
+                 ++index) {
+              const auto slot = nzl::dict_value_at(mem, *header, index, offsets);
+              if (!slot || !nzl::plausible_ptr(*slot)) continue;
+              const auto data = mem.ptr(*slot + 0x10);
+              if (!data || !nzl::plausible_ptr(*data)) continue;
+              const auto entity_id_wrapper = mem.ptr(*data + 0x20);
+              const auto nickname_wrapper = mem.ptr(*data + 0x30);
+              const auto clan_wrapper = mem.ptr(*data + 0x38);
+              int entity_id = -1;
+              if (entity_id_wrapper && nzl::plausible_ptr(*entity_id_wrapper)) {
+                const auto value = mem.i32(*entity_id_wrapper + offsets.primitive_value);
+                if (value) entity_id = *value;
+              }
+              logf("[nicks] slot[%d] entity_id=%d nickname_wrapper=0x%llX\n", index,
+                   entity_id,
+                   static_cast<unsigned long long>(
+                       nickname_wrapper && nzl::plausible_ptr(*nickname_wrapper)
+                           ? *nickname_wrapper
+                           : 0));
+              if (nickname_wrapper && nzl::plausible_ptr(*nickname_wrapper)) {
+                logf("[nicks]   nick value:");
+                peek_string(*nickname_wrapper);
+              }
+              if (clan_wrapper && nzl::plausible_ptr(*clan_wrapper)) {
+                logf("[nicks]   clan value:");
+                peek_string(*clan_wrapper);
+              }
+              ++shown;
+            }
+          }
+          logf("[nicks] done\n");
+        }
+        // ---- players: the documented identity and role/health chain.
+        // BattleEntitiesModel+0xD0 is PlayerEntityModel (id at +0x10, character at
+        // +0x20, public id at +0x28). Role: char+0x208 -> +0x10 -> +0x18 Index.
+        // Health: char+0x40 -> +0x28 -> +0x38 float; max health: char+0x48 -> +0x28.
+        {
+          int local_id = -1;
+          uint64_t local_character = 0;
+          int64_t local_public_id = 0;
+          if (nzl::plausible_ptr(live_chain.battle_entities)) {
+            const auto player = mem.ptr(live_chain.battle_entities + 0xD0);
+            if (player && nzl::plausible_ptr(*player)) {
+              const auto id = mem.i32(*player + 0x10);
+              const auto character = mem.ptr(*player + 0x20);
+              const auto public_id = mem.i64(*player + 0x28);
+              if (id) local_id = *id;
+              if (character && nzl::plausible_ptr(*character)) local_character = *character;
+              if (public_id) local_public_id = *public_id;
+            }
+          }
+          logf("[players] local id=%d character=0x%llX public=%lld\n", local_id,
+               static_cast<unsigned long long>(local_character),
+               static_cast<long long>(local_public_id));
+          if (live_chain.dict) {
+            const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+            for (int index = 0;
+                 roster && static_cast<uint32_t>(index) < roster->array_length; ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              const auto id = mem.i32(*entry + offsets.char_id);
+              const auto primitive = mem.ptr(*entry + 0x208);
+              uint64_t description = 0;
+              if (primitive && nzl::plausible_ptr(*primitive)) {
+                const auto unwrapped = mem.ptr(*primitive + 0x10);
+                if (unwrapped && nzl::plausible_ptr(*unwrapped)) description = *unwrapped;
+              }
+              const auto role = description ? mem.i32(description + 0x18) : std::nullopt;
+              const auto data = mem.ptr(*entry + 0x40);
+              uint64_t common = 0, private_data = 0;
+              if (data && nzl::plausible_ptr(*data)) {
+                const auto c = mem.ptr(*data + 0x20);
+                const auto p = mem.ptr(*data + 0x28);
+                if (c && nzl::plausible_ptr(*c)) common = *c;
+                if (p && nzl::plausible_ptr(*p)) private_data = *p;
+              }
+              const auto dead = common ? mem.u8(common + 0xE0) : std::nullopt;
+              const auto health = private_data ? mem.f32(private_data + 0x38) : std::nullopt;
+              const auto config = mem.ptr(*entry + 0x48);
+              const auto max_health =
+                  config && nzl::plausible_ptr(*config) ? mem.f32(*config + 0x28) : std::nullopt;
+              logf("[players] id=%d character=0x%llX role=%d dead=%d hp=%.1f max=%.1f%s\n",
+                   id ? *id : -1, static_cast<unsigned long long>(*entry),
+                   role ? *role : -99, dead ? static_cast<int>(*dead) : -1,
+                   health ? static_cast<double>(*health) : -1.0,
+                   max_health ? static_cast<double>(*max_health) : -1.0,
+                   (id && *id == local_id) ? " SELF" : "");
+            }
+          }
+          logf("[players] done\n");
+        }
         // Loot: the models hold no transform, so print each child object with
         // its class name and its first 20 floats - the position shows up there.
         const uint32_t loot_dictionaries[] = {offsets.loot_dictionary,
@@ -1371,6 +1499,37 @@ int main(int argc, char** argv) {
                          "%.2f %.2f %.2f\n",
                          m, trs[0], trs[1], trs[2], trs[3], trs[4], trs[5], trs[6], trs[7],
                          trs[8], trs[9], trs[10], trs[11]);
+                  }
+                  // Precision dump: two decimals cannot tell a unit quaternion
+                  // from an axis, so the layout decision needs the real digits.
+                  const auto parents = mem.ptr(*hierarchy + 0x20);
+                  logf("[rig] count=%d head_index=%d parents=0x%llX\n", *count,
+                       head_index ? *head_index : -1,
+                       static_cast<unsigned long long>(parents ? *parents : 0));
+                  if (parents && nzl::plausible_ptr(*parents)) {
+                    int32_t parent_values[20]{};
+                    if (mem.read(*parents, parent_values, sizeof(parent_values))) {
+                      logf("[rig] parents[0..19]:");
+                      for (int i = 0; i < 20; ++i) logf(" %d", parent_values[i]);
+                      logf("\n");
+                    }
+                  }
+                  for (int m = 0; m < std::min(*count, 12); ++m) {
+                    float trs[12]{};
+                    if (!mem.read(*matrices + static_cast<uint64_t>(m) * 48, trs, sizeof(trs)))
+                      break;
+                    logf("[rig] m48[%d] %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                         m, trs[0], trs[1], trs[2], trs[3], trs[4], trs[5], trs[6], trs[7],
+                         trs[8], trs[9], trs[10], trs[11]);
+                  }
+                  for (int m = 0; m < 4; ++m) {
+                    float m16[16]{};
+                    if (!mem.read(*matrices + static_cast<uint64_t>(m) * 64, m16, sizeof(m16)))
+                      break;
+                    logf("[rig] m64[%d] %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | "
+                         "%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n",
+                         m, m16[0], m16[1], m16[2], m16[3], m16[4], m16[5], m16[6], m16[7],
+                         m16[8], m16[9], m16[10], m16[11], m16[12], m16[13], m16[14], m16[15]);
                   }
                 }
                 ++dumped;
