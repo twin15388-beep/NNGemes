@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -124,13 +125,17 @@ static std::optional<std::wstring> read_string_data(
   constexpr uint32_t kIl2CppStringCharsOffset = 0x14;
   if (!offsets.nickname_offsets_configured || !offsets.primitive_value)
     return std::nullopt;
-  const bool is_string_data =
+  if (string_data > UINT64_MAX - offsets.primitive_value) return std::nullopt;
+  // The class name is a fast path, not a requirement. The documented nickname
+  // chain ends at a wrapper whose +0x18 holds the String, and the wrapper class
+  // differs between SDK dumps ("StringData", "NicknameData", ...), so the value
+  // below is validated as a real System.String either way.
+  const bool named_wrapper =
       object_klass_name_is(memory, string_data, offsets.il2cpp_class_name,
                            "StringData", class_name_cache) ||
       object_klass_name_is(memory, string_data, offsets.il2cpp_class_name,
                            "NicknameData", class_name_cache);
-  if (!is_string_data || string_data > UINT64_MAX - offsets.primitive_value)
-    return std::nullopt;
+  (void)named_wrapper;
 
   auto value = memory.ptr(string_data + offsets.primitive_value);
   if (!value) return std::nullopt;
@@ -246,6 +251,11 @@ struct Ctx {
   uint32_t dirty_frames = 0;
   std::vector<LootEnt> loot;
   std::vector<NpcEnt> npcs;
+  // World objects (loot, containers, houses, NPCs) do not move. Their resolved
+  // position is cached by object address for five seconds, which turns a dictionary
+  // walk from hundreds of driver reads per second into a handful per minute - the
+  // ESP started lagging exactly when those dictionaries were added.
+  std::unordered_map<uint64_t, std::pair<nzl::Vec3f, ULONGLONG>> pos_cache;
   std::vector<CarEnt> cars;
   std::unordered_map<uint64_t, std::string> class_name_cache;
   // One path per dictionary: ground items (RandomLootObjectModel) and crates /
@@ -347,13 +357,18 @@ inline constexpr AimBodyPoint kAimBodyPoints[7] = {
     {0.62f, 0.26f},   // 5 right elbow
     {0.26f, 0.00f},   // 6 knees
 };
+// PlayerRoleDescription Index, documented by zerubeus on unknowncheats
+// (2026-11-09) and read straight out of the model: -1 None, 0 Settler,
+// 1 Robber, 2 Cop, 3 Citizen, 4 Prisoner. The words used to be wrong because the
+// *value* was guessed from description text, not because this table was wrong;
+// role_from_text() is now only a last resort after the model read failed.
 static const char* kRoleNames[] = {"SETTLER", "ROBBER", "COP", "CITIZEN", "PRISONER"};
 // Role index -> palette slot. Robber and prisoner are the criminals the owner
 // asked to see in red; police blue, citizens green, settlers white.
 static int role_slot(int role) {
   switch (role) {
-    case 1: case 4: return 0;
-    case 2: return 1;
+    case 1: case 4: return 0;  // robber, prisoner: red
+    case 2: return 1;          // cop: blue
     case 3: return 2;
     case 0: return 3;
     default: return 4;
@@ -664,6 +679,7 @@ struct PlayerCache {
   std::vector<PlayerCacheEntry> entries;
   size_t transform_repoints = 0, transform_refresh_failures = 0;
   NameStage name_stage = NameStage::Disabled;
+  size_t name_class_misses = 0;      // slot data objects whose class name differed
   uint64_t name_slots_root = 0;      // resolved ClientCharacterSlotsModel route
   uint32_t name_slots_offset = 0, name_dict_offset = 0;
   uint32_t dictionary_count = 0, dictionary_capacity = 0;
@@ -674,6 +690,7 @@ struct PlayerCache {
   int32_t skeleton_bone_count = 0, skeleton_head1_index = -1;
   nzl::SkeletonReadStage skeleton_last_stage = nzl::SkeletonReadStage::ProfileDisabled;
   ULONGLONG last_roster_check = 0, last_record_refresh = 0, last_meta_refresh = 0;
+  ULONGLONG last_weapon_refresh = 0;
   ULONGLONG last_nickname_refresh = 0, last_skeleton_refresh = 0, last_name_scan = 0;
 };
 // Read up to 64 independent fields per driver command, preserving one
@@ -1120,6 +1137,157 @@ static void refresh_in_vehicle(Ctx& c, PlayerCache& cache) {
     e.in_vehicle = true;
   }
 }
+
+// --- documented field paths, read straight from the model -------------------
+// Everything in this block comes from the public ROB RUN reversal thread
+// (unknowncheats 779959, pages 2/4/5/8/10, November 2026) where several people
+// posted the same numbers, and every one of them agrees with the owner's own
+// dump. Up to now the overlay guessed these: role came from description text,
+// health from a chain that never resolved, and "myself" from the camera pointer.
+static constexpr uint32_t kRolePrimitiveOffset = 0x208;  // BattleCharacterModel
+static constexpr uint32_t kRoleUnwrapOffset = 0x10;     // PrimitiveModel._data
+static constexpr uint32_t kRoleIndexOffset = 0x18;      // EnumItem.Index
+static constexpr uint32_t kCharDataOffset = 0x40;       // BattleCharacterData*
+static constexpr uint32_t kCharConfigOffset = 0x48;     // BattleCharacterConfig*
+static constexpr uint32_t kDataCommonOffset = 0x20;     // BattleCharacterCommonData*
+static constexpr uint32_t kDataPrivateOffset = 0x28;    // BattleCharacterPrivateData*
+static constexpr uint32_t kCommonDeadOffset = 0xE0;     // bool
+static constexpr uint32_t kPrivateHealthOffset = 0x38;  // float
+static constexpr uint32_t kConfigMaxHealthOffset = 0x28;  // float
+static constexpr uint32_t kBattleEntitiesPlayerOffset = 0xD0;  // PlayerEntityModel*
+static constexpr uint32_t kPlayerEntityIdOffset = 0x10;        // int
+static constexpr uint32_t kPlayerEntityCharacterOffset = 0x20; // BattleCharacterModel*
+static constexpr uint32_t kPlayerEntityPublicIdOffset = 0x28;  // int64
+
+// Health, max health, role and the death flag from the documented character
+// data: +0x40 Data -> +0x20 CommonData (+0xE0 dead), +0x28 PrivateData (+0x38
+// health), +0x48 Config (+0x28 max health), and the role primitive at +0x208.
+// Three batched driver round trips for the whole lobby - the naive version cost
+// nine reads per player on a 250 ms beat, which is the kind of thing that made
+// the last build lag.
+static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
+  if (!c.mem || cache.entries.empty()) return;
+  const size_t count = cache.entries.size();
+
+  // Round 1: the three first-level pointers of every character.
+  std::vector<BatchField> level1;
+  level1.reserve(count * 3);
+  for (const auto& e : cache.entries) {
+    const bool ok = nzl::plausible_ptr(e.character);
+    level1.push_back({ok && e.character <= UINT64_MAX - kCharDataOffset
+                          ? e.character + kCharDataOffset
+                          : 0, 8});
+    level1.push_back({ok && e.character <= UINT64_MAX - kCharConfigOffset
+                          ? e.character + kCharConfigOffset
+                          : 0, 8});
+    level1.push_back({ok && e.character <= UINT64_MAX - kRolePrimitiveOffset
+                          ? e.character + kRolePrimitiveOffset
+                          : 0, 8});
+  }
+  const std::vector<uint64_t> l1 = batch_read_fields(c.pid, level1);
+
+  // Round 2: data -> common / private, primitive -> description.
+  std::vector<BatchField> level2;
+  level2.reserve(count * 3);
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t data = nzl::plausible_ptr(l1[i * 3]) ? l1[i * 3] : 0;
+    const uint64_t primitive = nzl::plausible_ptr(l1[i * 3 + 2]) ? l1[i * 3 + 2] : 0;
+    level2.push_back({data && data <= UINT64_MAX - kDataCommonOffset
+                          ? data + kDataCommonOffset
+                          : 0, 8});
+    level2.push_back({data && data <= UINT64_MAX - kDataPrivateOffset
+                          ? data + kDataPrivateOffset
+                          : 0, 8});
+    level2.push_back({primitive && primitive <= UINT64_MAX - kRoleUnwrapOffset
+                          ? primitive + kRoleUnwrapOffset
+                          : 0, 8});
+  }
+  const std::vector<uint64_t> l2 = batch_read_fields(c.pid, level2);
+
+  // Round 3: the leaf values.
+  std::vector<BatchField> level3;
+  level3.reserve(count * 6);
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t common = nzl::plausible_ptr(l2[i * 3]) ? l2[i * 3] : 0;
+    const uint64_t priv = nzl::plausible_ptr(l2[i * 3 + 1]) ? l2[i * 3 + 1] : 0;
+    const uint64_t config = nzl::plausible_ptr(l1[i * 3 + 1]) ? l1[i * 3 + 1] : 0;
+    const uint64_t primitive = nzl::plausible_ptr(l1[i * 3 + 2]) ? l1[i * 3 + 2] : 0;
+    const uint64_t description = nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
+    level3.push_back({common && common <= UINT64_MAX - kCommonDeadOffset
+                          ? common + kCommonDeadOffset
+                          : 0, 1});
+    level3.push_back({priv && priv <= UINT64_MAX - kPrivateHealthOffset
+                          ? priv + kPrivateHealthOffset
+                          : 0, 4});
+    level3.push_back({config && config <= UINT64_MAX - kConfigMaxHealthOffset
+                          ? config + kConfigMaxHealthOffset
+                          : 0, 4});
+    level3.push_back({description && description <= UINT64_MAX - kRoleIndexOffset
+                          ? description + kRoleIndexOffset
+                          : 0, 4});
+    // The no-replication primitive keeps the description inline.
+    level3.push_back({primitive && primitive <= UINT64_MAX - kRoleIndexOffset
+                          ? primitive + kRoleIndexOffset
+                          : 0, 4});
+    level3.push_back({0, 0});
+  }
+  const std::vector<uint64_t> l3 = batch_read_fields(c.pid, level3);
+
+  for (size_t i = 0; i < count; ++i) {
+    auto& e = cache.entries[i];
+    if (level3[i * 6].address) {
+      const uint8_t dead = static_cast<uint8_t>(l3[i * 6] & 0xFF);
+      if (dead <= 1) e.dead_flags = dead;
+    }
+    float hp = 0.0f, maxhp = 0.0f;
+    if (level3[i * 6 + 1].address) {
+      std::memcpy(&hp, &l3[i * 6 + 1], 4);
+      if (std::isfinite(hp) && hp >= 0.0f && hp <= 100000.0f)
+        e.hp = static_cast<int>(std::lround(hp));
+    }
+    if (level3[i * 6 + 2].address) {
+      std::memcpy(&maxhp, &l3[i * 6 + 2], 4);
+      if (std::isfinite(maxhp) && maxhp >= 1.0f && maxhp <= 100000.0f)
+        e.maxhp = static_cast<int>(std::lround(maxhp));
+    }
+    for (size_t slot : {size_t{3}, size_t{4}}) {
+      if (!level3[i * 6 + slot].address) continue;
+      const int32_t index = static_cast<int32_t>(l3[i * 6 + slot] & 0xFFFFFFFFu);
+      if (index < -1 || index > 4) continue;
+      if (index < 0) break;  // resolved as None: keep whatever was known
+      e.role = index;
+      break;
+    }
+  }
+}
+// The local player, straight from the battle model: BattleEntitiesModel+0xD0 is
+// PlayerEntityModel, which carries the entity id (+0x10), the character (+0x20)
+// and the public id (+0x28). This is identity, so it also holds while sitting in
+// a car - the camera heuristic never did, which is why "в машине сам себя
+// показывает" kept coming back.
+struct SelfPlayer {
+  bool ok = false;
+  int32_t id = -1;
+  uint64_t character = 0;
+  int64_t public_id = 0;
+};
+static SelfPlayer read_self_player(Ctx& c) {
+  SelfPlayer self_info;
+  if (!c.mem || !nzl::plausible_ptr(c.chain.battle_entities) ||
+      c.chain.battle_entities > UINT64_MAX - kBattleEntitiesPlayerOffset)
+    return self_info;
+  const auto player = c.mem->ptr(c.chain.battle_entities + kBattleEntitiesPlayerOffset);
+  if (!player || !nzl::plausible_ptr(*player)) return self_info;
+  const auto id = c.mem->i32(*player + kPlayerEntityIdOffset);
+  const auto character = c.mem->ptr(*player + kPlayerEntityCharacterOffset);
+  if (!id || *id < 0) return self_info;
+  self_info.ok = true;
+  self_info.id = *id;
+  if (character && nzl::plausible_ptr(*character)) self_info.character = *character;
+  const auto public_id = c.mem->i64(*player + kPlayerEntityPublicIdOffset);
+  if (public_id) self_info.public_id = *public_id;
+  return self_info;
+}
 static void refresh_role_text(Ctx& c, PlayerCache& cache) {
   if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
   for (auto& e : cache.entries) {
@@ -1317,24 +1485,38 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
       fail(NameStage::SlotData);
       continue;
     }
+    // The class name is not a gate: the public reversal documents the chain by
+    // offsets (slot +0x10 -> slot data, +0x30 nickname wrapper, wrapper +0x18
+    // value) and the SDK's own names differ between dumps. Requiring
+    // "BattleCharacterSlotData" by name is how nicknames stayed empty for weeks.
     if (!object_klass_name_is(*c.mem, *data, c.off.il2cpp_class_name,
                               "BattleCharacterSlotData", &c.class_name_cache)) {
-      fail(NameStage::DataClass);
-      continue;
+      ++cache.name_class_misses;
     }
+    // EntityId is an int wrapper in some builds and a plain int in others.
     auto entity_id_data = c.mem->ptr(*data + c.off.character_slot_entity_id);
-    if (!entity_id_data || !nzl::plausible_ptr(*entity_id_data) ||
-        *entity_id_data > UINT64_MAX - c.off.primitive_value) {
+    int32_t slot_entity_id = -1;
+    bool have_slot_id = false;
+    if (entity_id_data && nzl::plausible_ptr(*entity_id_data) &&
+        *entity_id_data <= UINT64_MAX - c.off.primitive_value) {
+      if (auto wrapped = c.mem->i32(*entity_id_data + c.off.primitive_value);
+          wrapped && *wrapped >= 0 && *wrapped < 1000000) {
+        slot_entity_id = *wrapped;
+        have_slot_id = true;
+      }
+    }
+    if (!have_slot_id) {
+      if (auto plain = c.mem->i32(*data + c.off.character_slot_entity_id);
+          plain && *plain >= 0 && *plain < 1000000) {
+        slot_entity_id = *plain;
+        have_slot_id = true;
+      }
+    }
+    if (!have_slot_id) {
       fail(NameStage::EntityId);
       continue;
     }
-    if (!object_klass_name_is(*c.mem, *entity_id_data, c.off.il2cpp_class_name,
-                              "IntData", &c.class_name_cache)) {
-      fail(NameStage::EntityId);
-      continue;
-    }
-    auto slot_entity_id = c.mem->i32(*entity_id_data + c.off.primitive_value);
-    if (!slot_entity_id || *slot_entity_id != player.id) {
+    if (slot_entity_id != player.id) {
       fail(NameStage::IdMismatch);
       continue;
     }
@@ -1523,8 +1705,10 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
   refresh_player_positions(c, cache);
   if (!cache.last_meta_refresh || now - cache.last_meta_refresh >= 250) {
     refresh_player_metadata(c, cache);
-    // Colours come from the description strings until the role enum is proven;
-    // the scan runs once per character and never repeats.
+    // The documented model read comes next and overwrites the chain guesses:
+    // role from BattleCharacterModel+0x208, health/max health/dead from the
+    // character data. The text scan below only fills what is still unknown.
+    refresh_core_stats(c, cache);
     refresh_role_text(c, cache);
     // The model scan costs on the order of a thousand driver reads for a full
     // lobby, so it runs on its own three-second timer, not on the 250 ms metadata
@@ -1538,7 +1722,12 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
         if (!e.nickname.empty()) e.name_scan_state = 2;
       }
     }
-    refresh_weapon_in_hands(c, cache);
+    // Weapon names change only on a swap; walking every child model of every
+    // character at 4 Hz was a big part of the "overlay laggy" report.
+    if (!cache.last_weapon_refresh || now - cache.last_weapon_refresh >= 1000) {
+      refresh_weapon_in_hands(c, cache);
+      cache.last_weapon_refresh = now;
+    }
     refresh_in_vehicle(c, cache);
     cache.last_meta_refresh = now;
   }
@@ -1665,10 +1854,20 @@ static std::optional<nzl::Vec3f> position_from_child_model(Ctx& c, uint64_t obje
                                                            const nzl::Vec3f& local,
                                                            uint32_t* field_out = nullptr) {
   if (!c.mem || !nzl::plausible_ptr(object)) return std::nullopt;
-  for (uint32_t field = 0x10; field <= 0x100; field += 8) {
-    if (object > UINT64_MAX - field) break;
-    const auto child = c.mem->ptr(object + field);
-    if (!child || !nzl::plausible_ptr(*child)) continue;
+  // One window read instead of one driver round trip per field. The old loop cost
+  // 31 reads per object, and a loot dictionary walks hundreds of objects every
+  // second: that is what made the ESP lag once the container and car-crate
+  // dictionaries were added.
+  std::vector<uint8_t> window(0xF8, 0);
+  if (object > UINT64_MAX - 0x10 - window.size()) return std::nullopt;
+  if (!c.mem->read(object + 0x10, window.data(), window.size())) return std::nullopt;
+  for (uint32_t offset = 0; offset + 8 <= window.size(); offset += 8) {
+    uint64_t raw = 0;
+    std::memcpy(&raw, window.data() + offset, sizeof(raw));
+    if (!nzl::plausible_ptr(raw)) continue;
+    const uint32_t field = 0x10 + offset;
+    const uint64_t child_ptr = raw;
+    const auto child = &child_ptr;
     if (!object_klass_name_is(*c.mem, *child, c.off.il2cpp_class_name, "PositionModel",
                               &c.class_name_cache))
       continue;
@@ -1682,7 +1881,19 @@ static std::optional<nzl::Vec3f> position_from_child_model(Ctx& c, uint64_t obje
   }
   return std::nullopt;
 }
-// Search once per session (and again if the path stops working): walk the two
+static std::optional<nzl::Vec3f> cached_position(Ctx& c, uint64_t object,
+                                                 const nzl::Vec3f& local) {
+  const ULONGLONG now = GetTickCount64();
+  const auto found = c.pos_cache.find(object);
+  if (found != c.pos_cache.end() && now - found->second.second < 5000)
+    return found->second.first;
+  const auto position = position_from_child_model(c, object, local);
+  if (!position) return std::nullopt;
+  if (c.pos_cache.size() > 4096) c.pos_cache.clear();
+  c.pos_cache[object] = {*position, now};
+  return position;
+}
+// Search once per session (and again when the path stops working): walk the two
 // field levels the loot models use and keep the first path whose vector passes
 // the same validation the runtime reader applies.
 static LootPath resolve_loot_path(Ctx& c, uint64_t object,
@@ -1743,7 +1954,7 @@ static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
   const auto objects = dict_values(c, *dict);
   for (uint64_t object : objects) {
     if (out.size() >= 64) break;
-    const auto position = position_from_child_model(c, object, local);
+    const auto position = cached_position(c, object, local);
     if (!position) continue;
     const float dx = position->x - local.x;
     const float dy = position->y - local.y;
@@ -1805,7 +2016,7 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
     size_t exact = 0;
     for (uint64_t object : objects) {
       if (exact >= 200) break;
-      const auto position = position_from_child_model(c, object, local);
+      const auto position = cached_position(c, object, local);
       if (!position) continue;
       add(*position, object);
       ++exact;
@@ -2033,7 +2244,7 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
     std::vector<uint64_t> remaining;
     for (uint64_t object : objects) {
       if (exact >= 200) break;
-      const auto position = position_from_child_model(c, object, local);
+      const auto position = cached_position(c, object, local);
       if (!position) { remaining.push_back(object); continue; }
       add_position(*position);
       ++exact;
@@ -2080,6 +2291,95 @@ static std::string settings_path() {
   std::string p = exe;
   size_t slash = p.find_last_of("\\/");
   return (slash == std::string::npos ? std::string("nzl_settings.ini") : p.substr(0, slash + 1) + "nzl_settings.ini");
+}
+// The overlay used to write only to stdout, so running nzl_overlay.exe by hand
+// left no log at all - the owner could not send one ("NZL_overlay.txt хз где
+// взять"). Everything worth keeping now also goes to nzl_overlay.txt next to the
+// executable, and F10 writes a BMP of the screen so the geometry log and a picture
+// always belong to the same frame.
+static FILE* g_overlay_log = nullptr;
+static std::string exe_folder() {
+  char exe[MAX_PATH] = {};
+  GetModuleFileNameA(nullptr, exe, MAX_PATH);
+  std::string path = exe;
+  const size_t slash = path.find_last_of("\\/");
+  return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+}
+static void open_overlay_log() {
+  const std::string path = exe_folder() + "nzl_overlay.txt";
+  g_overlay_log = std::fopen(path.c_str(), "w");
+  if (!g_overlay_log) g_overlay_log = std::fopen("nzl_overlay.txt", "w");
+  if (!g_overlay_log) return;
+  std::setvbuf(g_overlay_log, nullptr, _IOLBF, 0);
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+  std::fprintf(g_overlay_log,
+               "NZL overlay %04u-%02u-%02uT%02u:%02u:%02u build=%s\n",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+#ifdef NZL_BUILD_TAG
+               NZL_BUILD_TAG
+#else
+               "dev"
+#endif
+  );
+  std::fflush(g_overlay_log);
+}
+static void log_line(const char* fmt, ...) {
+  char buffer[1200];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(buffer, sizeof(buffer), fmt, args);
+  va_end(args);
+  std::fputs(buffer, stdout);
+  std::fflush(stdout);
+  if (g_overlay_log) {
+    std::fputs(buffer, g_overlay_log);
+    std::fflush(g_overlay_log);
+  }
+}
+static void save_screen_bmp() {
+  const int width = GetSystemMetrics(SM_CXSCREEN);
+  const int height = GetSystemMetrics(SM_CYSCREEN);
+  if (width <= 0 || height <= 0) return;
+  HDC screen = GetDC(nullptr);
+  if (!screen) return;
+  HDC memory = CreateCompatibleDC(screen);
+  HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
+  if (!memory || !bitmap) {
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return;
+  }
+  HGDIOBJ old = SelectObject(memory, bitmap);
+  BitBlt(memory, 0, 0, width, height, screen, 0, 0, SRCCOPY);
+  SelectObject(memory, old);
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height;  // top-down rows
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+  const int rows = GetDIBits(memory, bitmap, 0, static_cast<UINT>(height), pixels.data(),
+                             &info, DIB_RGB_COLORS);
+  DeleteObject(bitmap);
+  DeleteDC(memory);
+  ReleaseDC(nullptr, screen);
+  if (rows == 0) return;
+  const std::string path = exe_folder() + "nzl_shot.bmp";
+  FILE* file = std::fopen(path.c_str(), "wb");
+  if (!file) return;
+  BITMAPFILEHEADER header{};
+  header.bfType = 0x4D42;
+  header.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+  header.bfSize = header.bfOffBits + static_cast<DWORD>(pixels.size());
+  std::fwrite(&header, sizeof(header), 1, file);
+  std::fwrite(&info.bmiHeader, sizeof(BITMAPINFOHEADER), 1, file);
+  std::fwrite(pixels.data(), 1, pixels.size(), file);
+  std::fclose(file);
+  log_line("[shot] %dx%d -> nzl_shot.bmp\n", width, height);
 }
 static void save_settings(Ctx& c) {
   FILE* f = std::fopen(settings_path().c_str(), "w");
@@ -3251,8 +3551,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             char text[64];
             // The object's own id string ("LOCKPICK 1", "MEDKIT 2") beats a
             // generic "LOOT": that is what the owner kept asking for.
-            const char* label = loot.name[0] ? loot.name : kind_name[loot.kind < 4 ? loot.kind : 0];
-            std::snprintf(text, sizeof(text), "%s %.0fm", label, loot.dist);
+            std::snprintf(text, sizeof(text), "%s%s%s %.0fm",
+                          kind_name[loot.kind < 4 ? loot.kind : 0],
+                          loot.name[0] ? " " : "", loot.name, loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
@@ -3291,8 +3592,10 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           static const COLORREF struct_colour[6] = {RGB(214, 220, 236), RGB(255, 110, 110),
                                                     RGB(255, 172, 64), RGB(255, 232, 120),
                                                     RGB(255, 214, 128), RGB(120, 226, 255)};
-          static const char* struct_name[6] = {"HOUSE", "PANEL",  "ALARM",
-                                               "DETECT", "BAG", "CAR LOOT"};
+          // ContainerModel covers wardrobes, stash bags and crates alike, so the
+          // label is the model type; "BAG" was a lie on a wardrobe.
+          static const char* struct_name[6] = {"HOUSE", "PANEL",   "ALARM",
+                                               "DETECT", "CONTAINER", "CAR LOOT"};
           for (auto& structure : g_ctx->structures) {
             if (!structure.on || structure.behind) continue;
             const uint8_t kind = structure.kind < 6 ? structure.kind : 0;
@@ -3647,7 +3950,7 @@ static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& statu
     overlay = ui->overlay_wnd; menu = ui->menu_wnd;
   }
   if (menu_status_changed) {
-    std::printf("[NZL] %s\n", status.c_str());
+    log_line("[NZL] %s\n", status.c_str());
     std::fflush(stdout);
   }
   if (overlay) InvalidateRect(overlay, nullptr, FALSE);
@@ -3937,7 +4240,12 @@ static void esp_worker(Ctx* ui) {
       float cam_fov_cot = 0.0f;
       std::memcpy(&cam_fov_cot, camera_buf + 64, 4);
       float camera_fov_deg = 0.0f;
-      const bool camera_fov_valid = nzl::camera_fov_deg_from_cot(cam_fov_cot, camera_fov_deg);
+      // A field of view outside 60..110 degrees is not a lens this game can be
+      // running: the value is either a different field or a zoom factor, and using
+      // it throws every box away from the crosshair. Reject and keep the setting.
+      bool camera_fov_valid = nzl::camera_fov_deg_from_cot(cam_fov_cot, camera_fov_deg);
+      if (camera_fov_valid && (camera_fov_deg < 60.0f || camera_fov_deg > 110.0f))
+        camera_fov_valid = false;
       nzl::Vec3f cpos{cpos_raw[0], cpos_raw[1], cpos_raw[2]}, cfwd{}, cright{}, cup{};
       if (!std::isfinite(cpos.x) || !std::isfinite(cpos.y) || !std::isfinite(cpos.z)) {
         ++camera_position_failures;
@@ -4074,7 +4382,9 @@ static void esp_worker(Ctx* ui) {
       if (work.show_loot) {
         // Loot is mostly static; refresh the collection once per second and
         // reproject its cached positions every player frame.
-        if (!last_loot_refresh || now - last_loot_refresh >= 1000) {
+        // Loot and structures do not move, and their positions are cached by
+        // address for five seconds, so these lanes only re-walk the dictionaries.
+        if (!last_loot_refresh || now - last_loot_refresh >= 2000) {
           work.loot = snapshot_loot(work, cpos);
           last_loot_refresh = now;
         }
@@ -4109,7 +4419,7 @@ static void esp_worker(Ctx* ui) {
       } else { work.npcs.clear(); last_npc_refresh = 0; }
       if (work.show_buildings || work.show_security || work.show_loot) {
         // Houses do not move; two seconds is plenty and keeps the driver idle.
-        if (!last_struct_refresh || now - last_struct_refresh >= 2000) {
+        if (!last_struct_refresh || now - last_struct_refresh >= 3000) {
           work.structures = snapshot_structures(work, cpos);
           last_struct_refresh = now;
         }
@@ -4134,26 +4444,42 @@ static void esp_worker(Ctx* ui) {
       // the box, the aim and the radar marker all respect it.
       {
         static uint64_t self_addr = 0;
+        static int32_t self_id = -1;
         static uint32_t self_field = 0;
         static ULONGLONG self_checked = 0;
         bool known = false;
         for (const auto& e : work.render)
-          if (self_addr && e.addr == self_addr) { known = true; break; }
+          if ((self_addr && e.addr == self_addr) || (self_id >= 0 && e.id == self_id)) {
+            known = true;
+            break;
+          }
         if (!known && (!self_checked || now - self_checked >= 2000)) {
           self_checked = now;
-          uint32_t field = 0;
-          const uint64_t found = self_from_camera(work, players, field);
-          if (found) {
-            self_addr = found;
-            self_field = field;
-            std::printf("[self] camera+0x%X holds own character 0x%llX\n", self_field,
-                        static_cast<unsigned long long>(found));
+          // Documented path first: it is identity, so it still resolves when the
+          // owner is sitting in a car, which the camera heuristic never managed.
+          const SelfPlayer me = read_self_player(work);
+          if (me.ok) {
+            self_id = me.id;
+            if (me.character) self_addr = me.character;
+            log_line("[self] PlayerEntityModel id=%d character=0x%llX public=%lld\n", me.id,
+                     static_cast<unsigned long long>(me.character),
+                     static_cast<long long>(me.public_id));
+          }
+          if (!me.ok) {
+            uint32_t field = 0;
+            const uint64_t found = self_from_camera(work, players, field);
+            if (found) {
+              self_addr = found;
+              self_field = field;
+              log_line("[self] fallback camera+0x%X holds own character 0x%llX\n", self_field,
+                       static_cast<unsigned long long>(found));
+            }
           }
         }
         bool marked = false;
-        if (self_addr) {
+        if (self_addr || self_id >= 0) {
           for (auto& e : work.render) {
-            if (e.addr != self_addr) continue;
+            if (e.addr != self_addr && !(self_id >= 0 && e.id == self_id)) continue;
             e.self_player = true;
             marked = true;
             break;
@@ -4172,15 +4498,30 @@ static void esp_worker(Ctx* ui) {
           if (nearest) nearest->self_player = true;
         }
       }
+      // F10: freeze the current frame into the log and write a BMP of the screen,
+      // so the numbers and the picture always describe the same moment.
+      static bool shot_key_down = false;
+      const bool f10_down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+      const bool want_shot = f10_down && !shot_key_down;
+      shot_key_down = f10_down;
       // Geometry log. Every two seconds, the nearest few entities with both ends
       // of the box in screen space. A screenshot taken next to this line pins the
       // field of view and the vertical anchor exactly: the projected box can be
       // compared against the character in the picture, which no amount of
       // guessing inside the overlay can replace.
-      if (work.diag_log && (!last_diag || now - last_diag >= 2000)) {
+      if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 2000))) {
         last_diag = now;
-        std::printf("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
-                    "head_h=%.2f foot_off=%.2f entities=%zu\n",
+        size_t role_hist[6] = {};
+        for (const auto& e : work.render) {
+          const int slot = (e.role >= 0 && e.role <= 4) ? e.role : 5;
+          ++role_hist[slot];
+        }
+        log_line("[roles] settler=%zu robber=%zu cop=%zu citizen=%zu prisoner=%zu unknown=%zu "
+                 "(tell us how many cops and robbers the match really had)\n",
+                 role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
+                 role_hist[5]);
+        log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
+                 "head_h=%.2f foot_off=%.2f entities=%zu\n",
                     view.width, view.height, view.fov_deg,
                     projection ? "matrix" : "assumed", cpos.x, cpos.y, cpos.z,
                     cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
@@ -4190,14 +4531,15 @@ static void esp_worker(Ctx* ui) {
           // The nickname and the weapon go in as well: "не показывает ник" and
           // "оружие в руках не видел" are otherwise impossible to tell apart from
           // "the model has no string at that offset".
-          std::printf("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
-                      "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                      "armor=%d nick=\"%ls\" weapon=\"%ls\"\n",
+          log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
+                   "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
+                   "armor=%d nick=\"%ls\" weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
                       e.nickname.c_str(), e.weapon.c_str());
         }
+        if (want_shot) save_screen_bmp();
       }
       // Single geometry pass: who sits in a car, where the box is, where the aim
       // point is. All three use the same feet point, so they can never disagree -
@@ -4483,6 +4825,9 @@ static void esp_worker(Ctx* ui) {
         // stopped it, and REPOINT/TFAIL show whether transform pointers are
         // being repointed at runtime (the stale-pointer lag).
         const size_t used = std::strlen(status);
+        size_t named_count = 0;
+        for (const auto& e : player_cache.entries)
+          if (!e.nickname.empty()) ++named_count;
         // Role histogram: every box came out purple, so the role value either is
         // not 0..4 or the chain reads garbage. This line says which.
         if (used + 320 < sizeof(status)) {
@@ -4512,10 +4857,11 @@ static void esp_worker(Ctx* ui) {
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))
           std::snprintf(status + used2, sizeof(status) - used2,
-                        "\nNAME %s slot+0x%X dict+0x%X | REPOINT %zu TFAIL %zu\n%s",
+                        "\nNAME %s slot+0x%X dict+0x%X NAMED %zu CLSMISS %zu | REPOINT %zu TFAIL %zu\n%s",
                         name_stage_text(player_cache.name_stage),
                         player_cache.name_slots_offset,
-                        player_cache.name_dict_offset,
+                        player_cache.name_dict_offset, named_count,
+                        player_cache.name_class_misses,
                         player_cache.transform_repoints,
                         player_cache.transform_refresh_failures,
                         projection_detail);
@@ -4612,6 +4958,7 @@ static void enable_dpi_awareness() {
 }
 int main() {
   enable_dpi_awareness();
+  open_overlay_log();
   std::printf("[NZL Studio] persistent menu + background ESP reconnect. INSERT=menu, END=exit.\n");
   Ctx ctx; load_settings(ctx); g_ctx = &ctx;
   HINSTANCE instance = GetModuleHandleW(nullptr);

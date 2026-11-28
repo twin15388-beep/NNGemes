@@ -307,7 +307,15 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
               offset(0x3C, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x48, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x54, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
-              offset(0x60, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample 2026-11-28; 1.9538 and 1.9558 in two separate matches = cot(vFov/2) -> 54.2 deg vertical, which matches the measured screen error (boxes landed at 52% of the correct distance from the screen centre)")};
+              // 0x58, not 0x60. Both look like cotangents: +0x58 reads 0.971 / 0.997
+              // across three matches (90.2 .. 91.7 degrees vertical), while +0x60
+              // reads 1.95 .. 2.04 (52 degrees). The owner's live report settles it:
+              // at 52 degrees the boxes only appear near the crosshair and land on the
+              // floor, which is what a focal length that is too long does - every
+              // point is pushed away from the screen centre. 90 matches the default,
+              // the vertical extent of a correctly sized box, and the wider field the
+              // game actually renders.
+              offset(0x58, Evidence::OwnerFingerprint, "owner live BattleCameraModel samples 2026-11-28, three matches: 0.97092 / 0.99679 -> 90.2..91.7 deg vertical; +0x60 reads 1.95..2.04 and is NOT the field of view (owner report: ESP only near the crosshair, boxes on the floor)")};
 
   p.optional_features = {
       offset(0x10, Evidence::SingleSource, "owner SDK dump, build 26866884; HP/armor/role chains not live-verified"),

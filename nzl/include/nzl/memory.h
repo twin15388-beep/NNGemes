@@ -17,6 +17,7 @@ struct IMemory {
   std::optional<float> f32(uint64_t addr) const { return read_t<float>(addr); }
   std::optional<int32_t> i32(uint64_t addr) const { return read_t<int32_t>(addr); }
   std::optional<uint8_t> u8(uint64_t addr) const { return read_t<uint8_t>(addr); }
+  std::optional<int64_t> i64(uint64_t addr) const { return read_t<int64_t>(addr); }
 };
 struct FakeMemory final : IMemory {
   std::unordered_map<uint64_t, std::vector<uint8_t>> bytes;
