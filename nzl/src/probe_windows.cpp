@@ -527,6 +527,45 @@ int main(int argc, char** argv) {
           logf("    cam+0x%X = %.5f  -> fov %.1f\n", field, *value, fov);
           ++candidates;
         }
+        // The box lines up only when the player is centred, which is the
+        // signature of a wrong field of view. Dump what the camera model
+        // actually holds: floats near the front, the tail the projection scan
+        // nearly matched, and the class name behind every pointer. One of these
+        // is the number the game renders with.
+        const auto cam_float = [&](uint32_t offset) {
+          const auto value = mem.f32(live_chain.camera_model + offset);
+          return value ? *value : 0.0f;
+        };
+        const auto dump_row = [&](uint32_t base) {
+          logf("  +0x%03X: %.3f %.3f %.3f %.3f   %.3f %.3f %.3f %.3f\n", base,
+               cam_float(base), cam_float(base + 4), cam_float(base + 8),
+               cam_float(base + 12), cam_float(base + 16), cam_float(base + 20),
+               cam_float(base + 24), cam_float(base + 28));
+        };
+        logf("[camfields] BattleCameraModel=0x%llX\n",
+             static_cast<unsigned long long>(live_chain.camera_model));
+        for (uint32_t base = 0; base < 0x100; base += 0x20) dump_row(base);
+        for (uint32_t base = 0x340; base < 0x3C0; base += 0x20) dump_row(base);
+        const auto cam_read = [](void* ctx, NA_U64 va, void* out,
+                                 NA_U32 size) -> int {
+          return static_cast<decltype(mem)*>(ctx)->read(va, out, size) ? 1 : 0;
+        };
+        void* cam_ctx = const_cast<void*>(static_cast<const void*>(&mem));
+        for (uint32_t field = 0; field < 0x400; field += 8) {
+          if (live_chain.camera_model > UINT64_MAX - field) break;
+          const auto pointer = mem.ptr(live_chain.camera_model + field);
+          if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+          const auto klass_pointer = mem.ptr(*pointer);
+          if (!klass_pointer) continue;
+          char class_name[NA_KLASS_MAX_NAME_BYTES]{};
+          if (!na_klass_read_name(cam_read, cam_ctx, *klass_pointer,
+                                  static_cast<NA_U32>(offsets.il2cpp_class_name),
+                                  class_name, sizeof(class_name)))
+            continue;
+          logf("  +0x%03X -> 0x%llX %s\n", field,
+               static_cast<unsigned long long>(*pointer), class_name);
+        }
+        logf("[camfields] done\n");
       }
       const auto draws = nzl::build_draw_list(view, players, 500.0f);
       size_t drawn_players = 0;
