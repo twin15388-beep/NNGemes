@@ -2396,6 +2396,22 @@ static void open_overlay_log() {
   std::fprintf(g_overlay_log, "[log] %s\n", path.c_str());
   std::fflush(g_overlay_log);
 }
+static void log_line(const char* fmt, ...);
+// A crash used to leave nothing behind but a missing file. These two handlers
+// put the reason in the log: the exception code and address for an access
+// violation, the message for an uncaught C++ exception.
+static LONG WINAPI overlay_crash_filter(EXCEPTION_POINTERS* info) {
+  const auto* record = info ? info->ExceptionRecord : nullptr;
+  log_line("[fatal] unhandled exception code=0x%08lX address=%p\n",
+           record ? record->ExceptionCode : 0ul, record ? record->ExceptionAddress : nullptr);
+  if (g_overlay_log) std::fflush(g_overlay_log);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+static void overlay_terminate_handler() {
+  log_line("[fatal] std::terminate - an exception escaped the overlay\n");
+  if (g_overlay_log) std::fflush(g_overlay_log);
+  std::abort();
+}
 static void log_line(const char* fmt, ...) {
   char buffer[1200];
   va_list args;
@@ -5061,8 +5077,20 @@ static void enable_dpi_awareness() {
 int main() {
   enable_dpi_awareness();
   open_overlay_log();
-  std::printf("[NZL Studio] persistent menu + background ESP reconnect. INSERT=menu, END=exit.\n");
-  Ctx ctx; load_settings(ctx); g_ctx = &ctx;
+  SetUnhandledExceptionFilter(overlay_crash_filter);
+  std::set_terminate(overlay_terminate_handler);
+  // Unbuffered stdout: a crash must not swallow the console lines that say how
+  // far the overlay got (PowerShell captures native output through a pipe, so a
+  // buffered line is lost exactly when it matters).
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  log_line("[start] INSERT=menu, END=exit\n");
+  Ctx ctx;
+  log_line("[start] loading settings\n");
+  load_settings(ctx);
+  g_ctx = &ctx;
+  log_line("[start] settings loaded: fov=%.1f auto_fov=%d max_dist=%.0f boxes=%d labels=%d\n",
+           static_cast<double>(ctx.fov), ctx.auto_fov ? 1 : 0, static_cast<double>(ctx.max_dist),
+           ctx.show_boxes ? 1 : 0, ctx.show_text ? 1 : 0);
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSW overlayClass{}; overlayClass.lpfnWndProc = overlay_wnd_proc; overlayClass.hInstance = instance; overlayClass.lpszClassName = L"NZLStudioEspOverlay";
   overlayClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); RegisterClassW(&overlayClass);
@@ -5072,7 +5100,12 @@ int main() {
     overlayClass.lpszClassName, L"NZL ESP", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
   ctx.menu_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
     menuClass.lpszClassName, L"NZL Studio", WS_POPUP, ctx.menu_x, ctx.menu_y, kMenuWidth, kMenuHeight, nullptr, nullptr, instance, nullptr);
-  if (!ctx.overlay_wnd || !ctx.menu_wnd) { std::printf("[NZL] UI window creation failed.\n"); return 10; }
+  if (!ctx.overlay_wnd || !ctx.menu_wnd) {
+    log_line("[fatal] UI window creation failed (overlay=%p menu=%p), exiting\n",
+             static_cast<void*>(ctx.overlay_wnd), static_cast<void*>(ctx.menu_wnd));
+    return 10;
+  }
+  log_line("[start] overlay and menu windows created\n");
   SetLayeredWindowAttributes(ctx.overlay_wnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
   ShowWindow(ctx.overlay_wnd, SW_HIDE);
   // Show the menu at startup. An overlay that runs with no visible window is
@@ -5082,11 +5115,11 @@ int main() {
   // window exists.
   ShowWindow(ctx.menu_wnd, SW_SHOW);
   set_menu_visible(true);
-  std::printf("[NZL] menu window is open. INSERT toggles it, END exits.\n"
-              "[NZL] ESP draws only when ROB RUN.exe is running in Windowed or "
-              "Borderless mode; until then this menu just waits.\n");
-  std::fflush(stdout);
+  log_line("[start] menu window is open; INSERT toggles it, END exits\n"
+           "[start] ESP draws only when ROB RUN.exe runs in Windowed or Borderless "
+           "mode; until then this menu just waits\n");
   std::thread worker(esp_worker, &ctx);
+  log_line("[start] worker thread running\n");
   ULONGLONG last_window_check = 0;
   DWORD window_pid = 0;
   HWND positioned_game = nullptr;
