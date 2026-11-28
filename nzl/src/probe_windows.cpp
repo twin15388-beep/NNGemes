@@ -71,6 +71,9 @@ class ProbeMemory final : public nzl::IMemory {
 int main(int argc, char** argv) {
   g_log = std::fopen("nzl_probe.txt", "w");
   logf("[NZL Studio probe] transport check, no offsets used\n");
+  // Version marker: separate a new dump from the three-line ones that proved
+  // nothing. If this line is missing, the exe was not rebuilt.
+  logf("[probe] dump build: deep-1 (strings, roles, weapons, world classes)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -956,6 +959,142 @@ int main(int argc, char** argv) {
               logf("\n");
             }
             break;
+          }
+        }
+        // ---- deep dump -------------------------------------------------
+        // One run has to answer everything the overlay still guesses at:
+        // nicknames, roles, weapons in hand, loot names/prices/rarity, vehicle
+        // names and which model types exist in the world at all. Every string
+        // field of every model is printed, so the day a dump lands there is no
+        // second round trip.
+        auto raw_string = [&](uint64_t object, char* out, size_t out_size) -> bool {
+          if (!out || out_size < 2) return false;
+          out[0] = 0;
+          char klass_name[NA_KLASS_MAX_NAME_BYTES]{};
+          if (!class_of(object, klass_name, sizeof(klass_name))) return false;
+          if (std::strcmp(klass_name, "String") != 0) return false;
+          const auto length = mem.i32(object + 0x10);
+          if (!length || *length <= 0 || *length > 64) return false;
+          uint16_t chars[68]{};
+          if (!mem.read(object + 0x14, chars,
+                        static_cast<size_t>(*length) * sizeof(uint16_t)))
+            return false;
+          size_t written = 0;
+          for (int i = 0; i < *length && written + 1 < out_size; ++i) {
+            const uint16_t ch = chars[i];
+            out[written++] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?';
+          }
+          out[written] = 0;
+          return written > 0;
+        };
+        // A string is either a bare System.String field or wrapped in the game's
+        // StringData/NicknameData (value pointer at primitive_value).
+        auto dump_strings = [&](const char* label, uint64_t object, uint32_t end) {
+          for (uint32_t field = 0x10; field < end; field += 8) {
+            if (object > UINT64_MAX - field) break;
+            const auto pointer = mem.ptr(object + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            char text[68]{};
+            if (raw_string(*pointer, text, sizeof(text))) {
+              logf("[deep] %s+0x%02X string \"%s\"\n", label, field, text);
+              continue;
+            }
+            if (!offsets.primitive_value || *pointer > UINT64_MAX - offsets.primitive_value)
+              continue;
+            const auto inner = mem.ptr(*pointer + offsets.primitive_value);
+            if (inner && nzl::plausible_ptr(*inner) &&
+                raw_string(*inner, text, sizeof(text)))
+              logf("[deep] %s+0x%02X StringData \"%s\"\n", label, field, text);
+          }
+        };
+        auto dump_ints = [&](const char* label, uint64_t object, uint32_t end) {
+          for (uint32_t field = 0x10; field + 4 <= end; field += 4) {
+            if (object > UINT64_MAX - field) break;
+            const auto value = mem.i32(object + field);
+            if (!value || *value == 0) continue;
+            logf("[deep] %s+0x%02X int %d\n", label, field, *value);
+          }
+        };
+        // 1) players: nickname, role text, weapon objects one level down
+        if (live_chain.dict) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          int shown_chars = 0;
+          if (roster) {
+            for (int index = 0;
+                 static_cast<uint32_t>(index) < roster->array_length && shown_chars < 4;
+                 ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (!entry) continue;
+              char entry_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*entry, entry_name, sizeof(entry_name));
+              if (!std::strstr(entry_name, "BattleCharacterModel")) continue;
+              logf("[deep] character[%d] 0x%llX\n", shown_chars,
+                   static_cast<unsigned long long>(*entry));
+              dump_strings("char", *entry, 0x200);
+              dump_ints("char", *entry, 0x180);
+              // children: inventory, weapon, health, private model...
+              for (uint32_t field = 0x10; field < 0x200; field += 8) {
+                if (*entry > UINT64_MAX - field) break;
+                const auto child = mem.ptr(*entry + field);
+                if (!child || !nzl::plausible_ptr(*child)) continue;
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                logf("[deep] child+0x%02X 0x%llX %s\n", field,
+                     static_cast<unsigned long long>(*child),
+                     child_name[0] ? child_name : "<no-class>");
+                dump_strings("child", *child, 0x100);
+                if (std::strstr(child_name, "Weapon") ||
+                    std::strstr(child_name, "Inventor") ||
+                    std::strstr(child_name, "Item")) {
+                  dump_ints("child", *child, 0x100);
+                  // one more level: a weapon model usually keeps its data here
+                  for (uint32_t inner = 0x10; inner < 0x100; inner += 8) {
+                    if (*child > UINT64_MAX - inner) break;
+                    const auto leaf = mem.ptr(*child + inner);
+                    if (!leaf || !nzl::plausible_ptr(*leaf)) continue;
+                    char leaf_name[NA_KLASS_MAX_NAME_BYTES]{};
+                    class_of(*leaf, leaf_name, sizeof(leaf_name));
+                    logf("[deep]   weapon+0x%02X 0x%llX %s\n", inner,
+                         static_cast<unsigned long long>(*leaf),
+                         leaf_name[0] ? leaf_name : "<no-class>");
+                    dump_strings("   weapon", *leaf, 0x80);
+                    dump_ints("   weapon", *leaf, 0x80);
+                  }
+                }
+              }
+              ++shown_chars;
+            }
+          }
+        }
+        // 2) every world dictionary: what lives there and what it says. This is
+        //    where vehicles, loot nodes, dropped bags and hiding places appear.
+        if (nzl::plausible_ptr(live_chain.world_entities)) {
+          for (uint32_t field = 0x0; field <= 0x200; field += 8) {
+            if (live_chain.world_entities > UINT64_MAX - field) break;
+            const auto pointer = mem.ptr(live_chain.world_entities + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            char dict_name[NA_KLASS_MAX_NAME_BYTES]{};
+            class_of(*pointer, dict_name, sizeof(dict_name));
+            if (!std::strstr(dict_name, "Dictionary")) continue;
+            const auto header = nzl::read_dict(mem, *pointer, offsets);
+            if (!header) continue;
+            logf("[deep] world+0x%03X %s count=%d cap=%u\n", field, dict_name,
+                 header->count, header->array_length);
+            int shown = 0;
+            for (int index = 0;
+                 static_cast<uint32_t>(index) < header->array_length && shown < 3;
+                 ++index) {
+              const auto value = nzl::dict_value_at(mem, *header, index, offsets);
+              if (!value) continue;
+              char value_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*value, value_name, sizeof(value_name));
+              logf("[deep]   +0x%03X[%d] 0x%llX %s\n", field, index,
+                   static_cast<unsigned long long>(*value),
+                   value_name[0] ? value_name : "<no-class>");
+              dump_strings("   world", *value, 0x100);
+              dump_ints("   world", *value, 0x100);
+              ++shown;
+            }
           }
         }
         logf("[slots] done\n");
