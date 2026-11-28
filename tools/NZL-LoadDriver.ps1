@@ -130,9 +130,11 @@ if (-not $props.Key -or -not $props.Shm) {
     exit 7
 }
 Write-Nzl "TRANSPORT_LOADED: sharedmem-драйвер жив, ключ опубликован."
-Write-Nzl "Дальше: 1) запусти игру через Steam, зайди в матч; 2) выполни:"
-Write-Nzl '  "D:\NZL Rob run\build-nzl\Release\nzl_probe.exe"'
-Write-Nzl "3) пришли файл nzl_probe.txt оттуда, где запускал probe."
+Write-Nzl "Дальше: 1) запусти игру через Steam и зайди в матч;"
+Write-Nzl "2) cd `"$root`"; .\NZL.bat overlay    (INSERT = меню, END = выход)"
+Write-Nzl "3) .\NZL.bat probe   - он сам проверит драйвер и напечатает nzl_probe.txt"
+Write-Nzl "4) пришли мне nzl_probe.txt"
+Write-Nzl "Запускать nzl_probe.exe напрямую не нужно: без проверки драйвера получится файл из трёх строк."
 Write-Nzl "Повторный запуск overlay не требует перезагрузки: драйвер останется загруженным."
 Write-Nzl "Перезагружай Windows только если нужно заменить/снять этот driver.sys или транспорт завис."
 exit 0

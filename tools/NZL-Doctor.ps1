@@ -38,7 +38,11 @@ if (-not (Test-Path $reg)) {
     Write-Bad "драйвер не отображён в ЭТОЙ сессии Windows (нет HKLM\SYSTEM\NaCoreFilter)"
     Write-Info "manual-map (kdmapper) не выживает перезагрузку - это ожидаемо после ребута"
     $fatal = 1
-    $next += "Закрой игру, потом: .\NZL.bat load  (потом заново запусти игру)"
+    if ($game) {
+        $next += "Закрой игру, потом: .\NZL.bat load  (потом заново запусти игру)"
+    } else {
+        $next += ".\NZL.bat load   (игра закрыта - можно грузить, потом запусти её)"
+    }
 } else {
     $loaded = Get-ItemProperty $reg -ErrorAction SilentlyContinue
     if ($loaded.Key -and -not [string]::IsNullOrWhiteSpace([string]$loaded.Shm)) {
