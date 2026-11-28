@@ -4221,6 +4221,10 @@ static void esp_worker(Ctx* ui) {
         {chain.camera_model + off.cam_right, 40, 12},
         {chain.camera_model + off.cam_up, 52, 12},
         {chain.camera_model + off.cam_fov, 64, 4},
+        // The neighbouring dword, read only so the log can show both candidates:
+        // +0x58 reads ~1.0 (90 degrees) and +0x60 reads ~2.0 (52 degrees) and we
+        // want to see them side by side in the next report.
+        {chain.camera_model + off.cam_fov + 8, 68, 4},
       };
       uint8_t camera_buf[72]{};
       if (!NaBatchRead(pid, camera_items, (uint32_t)std::size(camera_items), camera_buf, sizeof(camera_buf))) {
@@ -4238,12 +4242,15 @@ static void esp_worker(Ctx* ui) {
       std::memcpy(forward_raw, camera_buf + 28, 12);
       std::memcpy(right_raw, camera_buf + 40, 12);
       std::memcpy(up_raw, camera_buf + 52, 12);
-      // The lens lives next to the basis, as cot(vFov/2). Using 90 degrees while
-      // the game renders 54 puts every player at 52% of their true distance
-      // from the screen centre - which is why the boxes only ever lined up
-      // while the crosshair was on top of somebody.
+      // The lens lives next to the basis as cot(vFov/2). +0x58 is the vertical
+      // field this game renders (0.971 / 0.997 over three matches = 90..92
+      // degrees); +0x60 next to it reads 1.95..2.04, and using that as the lens
+      // pushed every point 2x away from the screen centre, so the boxes only
+      // lined up while the crosshair was on top of somebody.
       float cam_fov_cot = 0.0f;
       std::memcpy(&cam_fov_cot, camera_buf + 64, 4);
+      float cam_fov_neighbour = 0.0f;
+      std::memcpy(&cam_fov_neighbour, camera_buf + 68, 4);
       float camera_fov_deg = 0.0f;
       // A field of view outside 60..110 degrees is not a lens this game can be
       // running: the value is either a different field or a zoom factor, and using
@@ -4525,6 +4532,9 @@ static void esp_worker(Ctx* ui) {
                  "(tell us how many cops and robbers the match really had)\n",
                  role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
                  role_hist[5]);
+        log_line("[lens] cot at cam+0x58=%.5f -> %.2f deg (used=%d) | cam+0x60=%.5f\n",
+                 static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
+                 fov_from_camera ? 1 : 0, static_cast<double>(cam_fov_neighbour));
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
                  "head_h=%.2f foot_off=%.2f entities=%zu\n",
                     view.width, view.height, view.fov_deg,
