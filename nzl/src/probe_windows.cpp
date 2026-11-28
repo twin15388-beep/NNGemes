@@ -1219,6 +1219,129 @@ int main(int argc, char** argv) {
           }
         }
         logf("[deep2] done\n");
+        // ---- containers: one sample per dictionary cannot tell a wardrobe from
+        // a stash bag or the bag a player drops on death, which is exactly the
+        // "шкафы как BAG" report. Dump several objects and everything they say.
+        if (nzl::plausible_ptr(live_chain.world_entities)) {
+          const uint32_t container_dictionaries[] = {0x20};
+          for (uint32_t dict_field : container_dictionaries) {
+            if (live_chain.world_entities > UINT64_MAX - dict_field) continue;
+            const auto pointer = mem.ptr(live_chain.world_entities + dict_field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            const auto header = nzl::read_dict(mem, *pointer, offsets);
+            if (!header || header->count <= 0) continue;
+            int dumped = 0;
+            for (int index = 0;
+                 static_cast<uint32_t>(index) < header->array_length && dumped < 8; ++index) {
+              const auto value = nzl::dict_value_at(mem, *header, index, offsets);
+              if (!value || !nzl::plausible_ptr(*value)) continue;
+              char sample_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*value, sample_name, sizeof(sample_name));
+              logf("[containers] #%d 0x%llX %s\n", dumped,
+                   static_cast<unsigned long long>(*value),
+                   sample_name[0] ? sample_name : "<no-class>");
+              dump_strings("  self", *value, 0x180);
+              for (uint32_t inner = 0x18; inner <= 0x80; inner += 8) {
+                if (*value > UINT64_MAX - inner) break;
+                const auto child = mem.ptr(*value + inner);
+                if (!child || !nzl::plausible_ptr(*child)) continue;
+                char child_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*child, child_name, sizeof(child_name));
+                if (!child_name[0] || !std::strstr(child_name, "Description")) continue;
+                logf("[containers]   +0x%02X %s\n", inner, child_name);
+                dump_strings("    desc", *child, 0x60);
+                dump_ints_short("    desc", *child);
+              }
+              ++dumped;
+            }
+          }
+        }
+        logf("[containers] done\n");
+        // ---- views: the real Transform hierarchy, the data a real skeleton needs.
+        // Chain documented on the same thread (unknowncheats 779959, page 10,
+        // "live verified"): Game+0x20 active updater list -> +0x10 array ->
+        // element +0x50 -> +0x18 -> +0x90 updater -> +0x110 view dictionary.
+        // From a BattleCharacterEntityView: +0xE8 head Transform -> +0x10 native
+        // -> +0x28 hierarchy { +0x18 matrices, +0x20 parents, +0x30 pointers,
+        // +0x38 count }. Nothing is drawn from this yet: the block exists so the
+        // next round builds forward kinematics on measured data, not a guess.
+        if (nzl::plausible_ptr(live_chain.game)) {
+          const auto list = mem.ptr(live_chain.game + 0x20);
+          const bool list_ok = list && nzl::plausible_ptr(*list);
+          const auto array = list_ok ? mem.ptr(*list + 0x10) : std::nullopt;
+          const auto list_count = list_ok ? mem.i32(*list + 0x18) : std::nullopt;
+          logf("[views] list=0x%llX array=0x%llX count=%d\n",
+               static_cast<unsigned long long>(list_ok ? *list : 0),
+               static_cast<unsigned long long>(array ? *array : 0),
+               list_count ? *list_count : -1);
+          if (array && nzl::plausible_ptr(*array) && list_count && *list_count > 0 &&
+              *list_count <= 64) {
+            for (int i = 0; i < *list_count; ++i) {
+              const uint64_t element_address = *array + 0x20 + static_cast<uint64_t>(i) * 8;
+              const auto element = element_address > UINT64_MAX - 8
+                                       ? std::nullopt
+                                       : mem.ptr(element_address);
+              if (!element || !nzl::plausible_ptr(*element)) continue;
+              const auto a = mem.ptr(*element + 0x50);
+              if (!a || !nzl::plausible_ptr(*a)) continue;
+              const auto b = mem.ptr(*a + 0x18);
+              if (!b || !nzl::plausible_ptr(*b)) continue;
+              const auto updater = mem.ptr(*b + 0x90);
+              if (!updater || !nzl::plausible_ptr(*updater)) continue;
+              char updater_name[NA_KLASS_MAX_NAME_BYTES]{};
+              class_of(*updater, updater_name, sizeof(updater_name));
+              const auto battle = live_chain.battle_model ? mem.ptr(*updater + 0x70)
+                                                          : std::nullopt;
+              const bool battle_match = battle && *battle == live_chain.battle_model;
+              logf("[views] #%d updater 0x%llX %s battle_match=%d\n", i,
+                   static_cast<unsigned long long>(*updater),
+                   updater_name[0] ? updater_name : "<no-class>", battle_match ? 1 : 0);
+              if (!battle_match) continue;
+              const auto dict = mem.ptr(*updater + 0x110);
+              if (!dict || !nzl::plausible_ptr(*dict)) continue;
+              const auto header = nzl::read_dict(mem, *dict, offsets);
+              if (!header || header->count <= 0) continue;
+              logf("[views]   view dictionary count=%d\n", header->count);
+              int dumped = 0;
+              for (int index = 0;
+                   static_cast<uint32_t>(index) < header->array_length && dumped < 3; ++index) {
+                const auto view = nzl::dict_value_at(mem, *header, index, offsets);
+                if (!view || !nzl::plausible_ptr(*view)) continue;
+                char view_name[NA_KLASS_MAX_NAME_BYTES]{};
+                class_of(*view, view_name, sizeof(view_name));
+                logf("[views]   view 0x%llX %s\n", static_cast<unsigned long long>(*view),
+                     view_name[0] ? view_name : "<no-class>");
+                const auto head = mem.ptr(*view + 0xE8);
+                if (!head || !nzl::plausible_ptr(*head)) continue;
+                const auto native = mem.ptr(*head + 0x10);
+                if (!native || !nzl::plausible_ptr(*native)) continue;
+                const auto hierarchy = mem.ptr(*native + 0x28);
+                if (!hierarchy || !nzl::plausible_ptr(*hierarchy)) continue;
+                const auto count = mem.i32(*hierarchy + 0x38);
+                const auto head_index = mem.i32(*native + 0x30);
+                const auto matrices = mem.ptr(*hierarchy + 0x18);
+                logf("[views]     hierarchy count=%d head_index=%d matrices=0x%llX\n",
+                     count ? *count : -1, head_index ? *head_index : -1,
+                     static_cast<unsigned long long>(matrices ? *matrices : 0));
+                if (count && *count > 0 && *count <= 2048 && matrices &&
+                    nzl::plausible_ptr(*matrices)) {
+                  const int shown = std::min(*count, 6);
+                  for (int m = 0; m < shown; ++m) {
+                    float trs[12]{};
+                    if (!mem.read(*matrices + static_cast<uint64_t>(m) * 48, trs, sizeof(trs)))
+                      break;
+                    logf("[views]       [%d] %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | "
+                         "%.2f %.2f %.2f\n",
+                         m, trs[0], trs[1], trs[2], trs[3], trs[4], trs[5], trs[6], trs[7],
+                         trs[8], trs[9], trs[10], trs[11]);
+                  }
+                }
+                ++dumped;
+              }
+            }
+          }
+        }
+        logf("[views] done\n");
         logf("[slots] done\n");
       }
 

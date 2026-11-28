@@ -209,6 +209,10 @@ struct RenderEnt {
   // of pulling to a fixed height above it.
   float point_x[7]{}, point_y[7]{};
   uint8_t point_count = 0;
+  // Which of the seven points the aim actually uses. Kept between frames so the
+  // reticle does not hop from the chest to an elbow and back on consecutive
+  // frames, which is what "аим легко срывается" feels like in practice.
+  int8_t point_pick = -1;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
@@ -4054,6 +4058,7 @@ static void esp_worker(Ctx* ui) {
   // current drift, across frames.
   struct AimState {
     int target = 0;
+    int point = -1;  // body point currently held on the target
     ULONGLONG acquired = 0, jitter_at = 0;
     float jitter_x = 0, jitter_y = 0;
   } aim_state{};
@@ -4615,7 +4620,17 @@ static void esp_worker(Ctx* ui) {
             best_d2 = d2;
             chosen = static_cast<int>(i);
           }
+          // While the reticle is on this target, stay on the same body point
+          // unless another point is clearly (30% radius) closer.
+          if (aim_state.target == e.id && aim_state.point >= 0 &&
+              aim_state.point < static_cast<int>(e.point_count)) {
+            const float px = e.point_x[aim_state.point] - cross_x;
+            const float py = e.point_y[aim_state.point] - cross_y;
+            const float held_d2 = px * px + py * py;
+            if (held_d2 <= best_d2 * 1.69f) chosen = aim_state.point;
+          }
         }
+        e.point_pick = static_cast<int8_t>(chosen);
         if (chosen >= 0) {
           e.ax = e.point_x[chosen];
           e.ay = e.point_y[chosen];
@@ -4727,6 +4742,7 @@ static void esp_worker(Ctx* ui) {
             aim_state.target = target->id;
             aim_state.acquired = aim_now;
           }
+          if (target->point_pick >= 0) aim_state.point = target->point_pick;
           // Reaction delay: a human does not move the crosshair on the first
           // frame a head appears.
           const bool locked =
@@ -4746,8 +4762,15 @@ static void esp_worker(Ctx* ui) {
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_MOVE;
             const float smooth = std::max(work.aim_smooth, 1.0f);
-            in.mi.dx = (LONG)((target->ax + jitter_x - cx) / smooth);
-            in.mi.dy = (LONG)((target->ay + jitter_y - cy) / smooth);
+            // A target that jumps (respawn, a dropped frame, a car seat) used to
+            // produce one gigantic mouse move and the reticle flew past. Cap the
+            // per-frame step so the worst case is a fast, but controlled, sweep.
+            auto limited_move = [smooth](float delta) {
+              const float limited = std::clamp(delta, -240.0f, 240.0f);
+              return static_cast<LONG>(limited / smooth);
+            };
+            in.mi.dx = limited_move(target->ax + jitter_x - cx);
+            in.mi.dy = limited_move(target->ay + jitter_y - cy);
             if (in.mi.dx || in.mi.dy) SendInput(1, &in, sizeof(INPUT));
           }
         }
