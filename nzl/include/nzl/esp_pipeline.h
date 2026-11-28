@@ -38,6 +38,10 @@ struct PlayerSnap {
   int32_t maxhp = 0;
   bool armor = false; // HasArmor primitive (unverified layout, live check)
   int32_t role = -2;  // Settler0 Robber1 Cop2 Citizen3 Prisoner4 via description Index (unverified)
+  // True when the character has an InVehicleModel child (BattleCharacterModel
+  // +0x1C8 in the owner's 2026-11-28 dump). That is the game's own answer, so
+  // the aim does not have to guess from car distances.
+  bool in_vehicle = false;
 };
 struct DrawCmd {
   enum Kind { Line, Rect, Text } kind = Line;

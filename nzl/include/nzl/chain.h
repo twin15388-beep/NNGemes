@@ -115,6 +115,7 @@ struct Offsets {
   // pointer read.
   uint32_t plot_container_dictionary = 0;
   uint32_t plot_dictionary = 0;
+  uint32_t vigilant_npc_dictionary = 0;
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
@@ -236,6 +237,7 @@ struct Offsets {
         metal_detector_dictionary(profile_offset32(p.optional_features.metal_detector_dictionary)),
         plot_container_dictionary(profile_offset32(p.optional_features.plot_container_dictionary)),
         plot_dictionary(profile_offset32(p.optional_features.plot_dictionary)),
+        vigilant_npc_dictionary(profile_offset32(p.optional_features.vigilant_npc_dictionary)),
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),

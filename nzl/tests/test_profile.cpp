@@ -63,6 +63,17 @@ int main() {
             offsets.plot_dictionary != offsets.plot_container_dictionary &&
             offsets.plot_dictionary != offsets.building_dictionary,
         "the three house dictionaries are distinct");
+  // Town NPCs: VigilantNpcModel is what the owner called the white civilians, and
+  // it has to stay out of the loot / house families so nobody draws an NPC as a box.
+  check(offsets.vigilant_npc_dictionary == 0x120,
+        "town NPCs come from WorldEntitiesModel+0x120 VigilantNpcModel (owner deep-2 dump)");
+  check(offsets.vigilant_npc_dictionary != offsets.loot_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.loot_node_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.static_loot_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.hide_object_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.building_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.plot_dictionary,
+        "the NPC dictionary is separate from loot and houses");
   // A house must not be read as loot: the six world dictionaries share one
   // enumeration, so every new offset has to stay distinct from the older ones.
   check(offsets.building_dictionary != offsets.loot_dictionary &&

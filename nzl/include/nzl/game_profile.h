@@ -170,6 +170,11 @@ struct OptionalFeatureOffsets {
   // sets are walked; an empty dictionary simply yields nothing.
   OffsetValue plot_container_dictionary{};
   OffsetValue plot_dictionary{};
+  // Town NPCs (guards, clerks). They are the "white civilians" on the game's own
+  // map: WorldEntitiesModel+0x120 VigilantNpcModel, 9 objects in the owner's
+  // 2026-11-28 dump. They are not BattleCharacterModel, so the player roster
+  // never contained them.
+  OffsetValue vigilant_npc_dictionary{};
   // Nested features stay disabled until checked in a live match. Vehicle
   // fields have an exact-build SDK source and use runtime model-class gates;
   // this support flag does not claim that their live coordinates were tested.
@@ -326,6 +331,7 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x90, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x90 -> MetalDetectorModel, 2 objects"),
       offset(0x140, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x140 -> PlotContainerModel, 8 objects; PlotContainerModel+0x38 is a PositionModel whose +0x10 vec3 is the plot location"),
       offset(0x150, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x150 -> PlotModel, 2 objects"),
+      offset(0x120, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x120 -> VigilantNpcModel (town NPCs), 9 objects"),
       false, false, false, false, true};
 
   p.head_height_m = 1.80f;

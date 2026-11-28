@@ -193,10 +193,24 @@ struct RenderEnt {
   // True when the nickname is in the friend list: the box turns green and the
   // aim assist refuses the target, so a teammate can never be locked by accident.
   bool friend_of_mine = false;
+  // True for the owner's own body. It is kept in the snapshot (the radar needs
+  // the distance) but never drawn as a box and never aimed at.
+  bool self_player = false;
+  // Seven body points projected every frame - head, neck, chest, pelvis, both
+  // elbows and the knees. "Nearest" aim picks whichever sits closest to the
+  // crosshair, so the reticle lands on an arm that is poking out of cover instead
+  // of pulling to a fixed height above it.
+  float point_x[7]{}, point_y[7]{};
+  uint8_t point_count = 0;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
-struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; uint8_t kind = 0; };
+struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
+                 uint8_t kind = 0; char name[20]{}; };
+// Town NPC: "white civilians". They come from a different dictionary than the
+// players, so they need their own snapshot and their own box style.
+struct NpcEnt { nzl::Vec3f pos{}; float dist = 0; float hx = 0, hy = 0, fx = 0, fy = 0;
+                bool on_screen = false; bool box_valid = false; bool from_dictionary = false; };
 // 0 house, 1 security panel, 2 alarm module, 3 metal detector. Houses are big
 // static objects; the other three are the protection modules standing on them,
 // which is what the owner asked to see ("дома и модули на них").
@@ -228,6 +242,7 @@ struct Ctx {
   bool dirty_valid = false;
   uint32_t dirty_frames = 0;
   std::vector<LootEnt> loot;
+  std::vector<NpcEnt> npcs;
   std::vector<CarEnt> cars;
   std::unordered_map<uint64_t, std::string> class_name_cache;
   // One path per dictionary: ground items (RandomLootObjectModel) and crates /
@@ -289,12 +304,23 @@ struct Ctx {
   bool show_dead = false, show_boxes = true, show_skeleton = false,
        show_text = true, show_hp = true, show_armor = true,
        show_loot = false, show_radar = true, aim = false, basis_quat = true;
+  // Town NPCs and the radar filter. The owner asked for the radar to show
+  // players only, so everything else on it is optional now.
+  bool show_npcs = true;
+  bool radar_players_only = true;
+  // Writes [geom] lines with world and screen coordinates; a screenshot next to
+  // them is how the projection gets calibrated instead of guessed.
+  bool diag_log = true;
   bool show_roles = true, show_cars = false, tracers = false, visible_only = false;
   // Houses, their protection modules and green teammates: all three were asked
   // for by name, so they start switched on.
   bool show_buildings = true, show_security = true, friend_colors = true;
+  // The owner kept seeing his own body framed as a target ("все еще меня же
+  // показывает"). Self is found by camera distance, so it can be hidden while
+  // still feeding the radar.
+  bool hide_self = true;
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
-  int aim_bone = 0;   // 0 Head 1 Chest 2 Pelvis
+  int aim_bone = 3;   // 0 Head 1 Chest 2 Pelvis 3 nearest body point
   int aim_key = 0;    // index into kAimKeys
   int menu_key = 0;   // index into kMenuKeys
 };
@@ -302,7 +328,19 @@ static const int kAimKeys[] = {VK_RBUTTON, VK_LBUTTON, VK_MENU, VK_SHIFT};
 static const char* kAimKeyNames[] = {"RMB", "LMB", "ALT", "SHIFT"};
 static const int kMenuKeys[] = {VK_INSERT, VK_DELETE, VK_HOME, VK_F9};
 static const char* kMenuKeyNames[] = {"INSERT", "DELETE", "HOME", "F9"};
-static const char* kBoneNames[] = {"Head", "Chest", "Pelvis", "Random"};
+static const char* kBoneNames[] = {"Head", "Chest", "Pelvis", "Nearest"};
+// Body points for the aim: fraction of the box height, metres to the side. Elbow
+// and knee points matter because a target behind cover often shows only a limb.
+struct AimBodyPoint { float up; float side; };
+inline constexpr AimBodyPoint kAimBodyPoints[7] = {
+    {0.94f, 0.00f},   // 0 head
+    {0.84f, 0.00f},   // 1 neck
+    {0.70f, 0.00f},   // 2 chest
+    {0.50f, 0.00f},   // 3 pelvis
+    {0.62f, -0.26f},  // 4 left elbow
+    {0.62f, 0.26f},   // 5 right elbow
+    {0.26f, 0.00f},   // 6 knees
+};
 static const char* kRoleNames[] = {"SETTLER", "ROBBER", "COP", "CITIZEN", "PRISONER"};
 // Role index -> palette slot. Robber and prisoner are the criminals the owner
 // asked to see in red; police blue, citizens green, settlers white.
@@ -605,6 +643,8 @@ struct PlayerCacheEntry {
   int32_t role_text = -2;
   std::wstring weapon;          // what the ItemInHandsModel says, if anything
   uint8_t weapon_state = 0;
+  bool in_vehicle = false;      // InVehicleModel child present
+  uint8_t in_vehicle_state = 0;  // 0 = not read yet, 1 = read
   uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
   std::wstring nickname;
   nzl::SkeletonSnapshot skeleton;
@@ -931,21 +971,56 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
     if (!object_klass_name_is(*c.mem, *hands, c.off.il2cpp_class_name,
                               "ItemInHandsModel", &c.class_name_cache))
       continue;
+    // ItemInHandsModel holds pointers to the item, not the name: one level down
+    // is where a weapon's own model lives, and two levels down is the config that
+    // carries the id string. Both levels are searched, and the class names met on
+    // the way are logged once so the next dump can confirm the layout.
     std::wstring best;
-    for (uint32_t field = 0x10; field < 0x100; field += 8) {
+    auto consider = [&](uint64_t object) {
+      for (uint32_t field = 0x10; field < 0x100; field += 8) {
+        if (object > UINT64_MAX - field) break;
+        const auto pointer = c.mem->ptr(object + field);
+        if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+        const auto text = read_system_string(*c.mem, *pointer, c.off);
+        if (!text) continue;
+        // Item names are words; ids are all digits, so only alphabetic strings win.
+        bool alphabetic = false;
+        for (wchar_t ch : *text)
+          if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')) { alphabetic = true; break; }
+        if (!alphabetic || text->size() < 2 || text->size() > 20) continue;
+        // Skip the nickname/role strings a character model also carries.
+        if (text->find(L' ') != std::wstring::npos && text->size() > 14) continue;
+        if (text->size() >= best.size()) best = *text;
+      }
+    };
+    consider(*hands);
+    for (uint32_t field = 0x10; field < 0x100 && best.empty(); field += 8) {
       if (*hands > UINT64_MAX - field) break;
-      const auto pointer = c.mem->ptr(*hands + field);
-      if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
-      const auto text = read_system_string(*c.mem, *pointer, c.off);
-      if (!text) continue;
-      // Item names are words; ids are all digits, so only alphabetic strings win.
-      bool alphabetic = false;
-      for (wchar_t ch : *text)
-        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')) { alphabetic = true; break; }
-      if (!alphabetic || text->size() < 2 || text->size() > 16) continue;
-      if (text->size() >= best.size()) best = *text;
+      const auto child = c.mem->ptr(*hands + field);
+      if (!child || !nzl::plausible_ptr(*child)) continue;
+      consider(*child);
     }
     e.weapon = best;
+  }
+}
+// BattleCharacterModel+0x1C8 is InVehicleModel in the owner's dump. The child
+// object exists for every character; what changes is that it is only linked
+// while the player sits in a vehicle, so the pointer test IS the seat test. The
+// car-radius guess that came before missed everybody in a moving car, which is
+// why "машины не игнорирует" survived several rounds.
+static constexpr uint32_t kInVehicleOffset = 0x1C8;
+static void refresh_in_vehicle(Ctx& c, PlayerCache& cache) {
+  if (!c.mem || !c.off.profile_configured) return;
+  for (auto& e : cache.entries) {
+    if (!nzl::plausible_ptr(e.character)) continue;
+    e.in_vehicle = false;
+    if (e.character > UINT64_MAX - kInVehicleOffset) continue;
+    const auto model = c.mem->ptr(e.character + kInVehicleOffset);
+    if (!model || !nzl::plausible_ptr(*model)) continue;
+    if (!object_klass_name_is(*c.mem, *model, c.off.il2cpp_class_name, "InVehicleModel",
+                              &c.class_name_cache))
+      continue;
+    e.in_vehicle = true;
   }
 }
 static void refresh_role_text(Ctx& c, PlayerCache& cache) {
@@ -1336,6 +1411,7 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     // the scan runs once per character and never repeats.
     refresh_role_text(c, cache);
     refresh_weapon_in_hands(c, cache);
+    refresh_in_vehicle(c, cache);
     cache.last_meta_refresh = now;
   }
   if (c.show_skeleton &&
@@ -1352,6 +1428,7 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     float dx = p.x - local.x, dy = p.y - local.y, dz = p.z - local.z;
     s.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
     s.hp = e.hp; s.maxhp = e.maxhp; s.armor = e.armor; s.role = e.role;
+    s.in_vehicle = e.in_vehicle;
     out.push_back(s);
   }
   return out;
@@ -1454,11 +1531,73 @@ static LootPath resolve_loot_path(Ctx& c, uint64_t object,
   }
   return path;
 }
+// A loot object names itself: the model keeps a short id string like
+// "lockpick_1" or "longhorn_van_3" (the owner's deep dumps), which is what the
+// game shows as the item. Anything that looks like a path, a GUID or a sentence
+// is rejected, so a wrong offset yields an empty name instead of a wall of text.
+static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
+  out[0] = '\0';
+  if (!c.mem || !nzl::plausible_ptr(object)) return;
+  for (uint32_t field = 0x10; field <= 0x60; field += 8) {
+    if (object > UINT64_MAX - field) continue;
+    const auto child = c.mem->ptr(object + field);
+    if (!child || !nzl::plausible_ptr(*child)) continue;
+    const auto text = read_system_string(*c.mem, *child, c.off);
+    if (!text) continue;
+    const std::wstring& value = *text;
+    if (value.size() < 3 || value.size() > 18) continue;
+    if (value[0] < L'A' || (value[0] > L'Z' && value[0] < L'a') || value[0] > L'z') continue;
+    bool clean = true;
+    for (wchar_t ch : value) {
+      const bool letter = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+      const bool digit = ch >= L'0' && ch <= L'9';
+      if (!letter && !digit && ch != L'_' && ch != L' ') { clean = false; break; }
+    }
+    if (!clean) continue;
+    size_t written = 0;
+    for (wchar_t ch : value) {
+      if (written + 1 >= sizeof(out)) break;
+      if (ch == L'_') { out[written++] = ' '; continue; }
+      const wchar_t upper = (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
+      out[written++] = static_cast<char>(upper < 128 ? upper : '?');
+    }
+    out[written] = '\0';
+    return;
+  }
+}
+// Town NPCs live in their own dictionary and are not BattleCharacterModel, so
+// the player roster never contained them ("белых гражданских не показывает").
+// Their boxes are drawn hollow and white so they cannot be mistaken for players.
+static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
+  std::vector<NpcEnt> out;
+  const uint32_t offset = c.chain.vigilant_npc_dictionary;
+  if (!c.mem || !offset || !nzl::plausible_ptr(c.chain.world_entities)) return out;
+  if (c.chain.world_entities > UINT64_MAX - offset) return out;
+  const auto dict = c.mem->ptr(c.chain.world_entities + offset);
+  if (!dict || !nzl::plausible_ptr(*dict)) return out;
+  const auto objects = dict_values(c, *dict);
+  for (uint64_t object : objects) {
+    if (out.size() >= 64) break;
+    const auto position = position_from_child_model(c, object, local);
+    if (!position) continue;
+    const float dx = position->x - local.x;
+    const float dy = position->y - local.y;
+    const float dz = position->z - local.z;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 1.0f) continue;
+    NpcEnt npc;
+    npc.pos = *position;
+    npc.dist = dist;
+    npc.from_dictionary = true;
+    out.push_back(npc);
+  }
+  return out;
+}
 static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
   std::vector<LootEnt> out;
   if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
-  // Four kinds, four dictionaries, four layout searches. They were all found in
-  // the owner's deep dump of 2026-11-28:
+  // Four kinds, four dictionaries. They were all found in the owner's deep dump
+  // of 2026-11-28:
   //   +0xA0 RandomLootObjectModel (ground items), +0xB0 LootNodeModel,
   //   +0x98 StaticLootObjectModel (crates, boxes), +0x1B0 HideObjectModel.
   struct Source { uint32_t offset; uint8_t kind; };
@@ -1474,10 +1613,41 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
     if (!offset || c.chain.world_entities > UINT64_MAX - offset) continue;
     const auto dict = c.mem->ptr(c.chain.world_entities + offset);
     if (!dict || !nzl::plausible_ptr(*dict)) continue;
-    std::vector<uint64_t> objects;
-    for (uint64_t object : dict_values(c, *dict)) objects.push_back(object);
+    const auto objects = dict_values(c, *dict);
     c.loot_dict_objects[slot] = static_cast<uint32_t>(objects.size());
     if (objects.empty()) continue;
+
+    auto add = [&](const nzl::Vec3f& position, uint64_t object) {
+      const float dx = position.x - local.x;
+      const float dy = position.y - local.y;
+      const float dz = position.z - local.z;
+      const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      // The old filter started at zero, so a marker could sit inside the owner's
+      // own feet; nothing real is that close.
+      if (dist < 1.5f) return;
+      LootEnt entity;
+      entity.pos = position;
+      entity.dist = dist;
+      entity.kind = sources[slot].kind;
+      loot_name_from(c, object, entity.name);
+      out.push_back(entity);
+    };
+
+    // Exact path first: the PositionModel child. That is where the "лут там, где
+    // его нет" markers came from - the float-triple search can lock onto a
+    // constant field shared by every object, and then all of them collapse onto
+    // one point.
+    size_t exact = 0;
+    for (uint64_t object : objects) {
+      if (exact >= 200) break;
+      const auto position = position_from_child_model(c, object, local);
+      if (!position) continue;
+      add(*position, object);
+      ++exact;
+    }
+    if (exact >= 2) continue;  // the model answered for the whole dictionary
+
+    // Fallback: the layout search, kept for models that store the vector inline.
     if (!c.loot_paths[slot].valid && c.loot_path_attempts[slot] >= 4) continue;
     if (!c.loot_paths[slot].valid) {
       for (uint64_t object : objects) {
@@ -1485,26 +1655,35 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
         if (c.loot_paths[slot].valid) break;
       }
       c.loot_path_attempts[slot] = c.loot_paths[slot].valid ? 0 : c.loot_path_attempts[slot] + 1;
-      if (!c.loot_paths[slot].valid && c.loot_path_attempts[slot] > 3)
-        c.loot_path_attempts[slot] = 4;
     }
     if (!c.loot_paths[slot].valid) continue;
+    const size_t out_before = out.size();
     size_t failures = 0, resolved = 0;
     for (uint64_t object : objects) {
-      // A handful of samples is enough: one marker per object, and the radius
-      // filter below drops most of them anyway.
       if (resolved >= 200) break;
       const auto position = loot_position_from(c, object, local, c.loot_paths[slot]);
       if (!position) { ++failures; continue; }
-      const float dx = position->x - local.x;
-      const float dy = position->y - local.y;
-      const float dz = position->z - local.z;
-      LootEnt entity;
-      entity.pos = *position;
-      entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-      entity.kind = sources[slot].kind;
-      out.push_back(entity);
-      ++resolved;
+      const size_t size_before = out.size();
+      add(*position, object);
+      if (out.size() != size_before) ++resolved;
+    }
+    // A path that puts three or more objects on the same spot is reading a
+    // constant, not a position: throw those markers away and forget the path.
+    {
+      size_t dropped = 0;
+      for (size_t i = out_before; i < out.size(); ++i) {
+        size_t same = 0;
+        for (size_t j = out_before; j < out.size(); ++j) {
+          const float dx = out[i].pos.x - out[j].pos.x;
+          const float dz = out[i].pos.z - out[j].pos.z;
+          if (dx * dx + dz * dz <= 0.25f) ++same;
+        }
+        if (same >= 3) ++dropped;
+      }
+      if (dropped >= 3) {
+        out.resize(out_before);
+        c.loot_paths[slot] = {};
+      }
     }
     if (failures > resolved) c.loot_paths[slot] = {};
   }
@@ -1669,25 +1848,43 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
         objects.push_back(object);
     }
     if (objects.empty()) continue;
+    // PositionModel first, for every object, and only then the layout search.
+    // This used to be gated on a valid layout path, so a dictionary whose objects
+    // all carry PositionModel (the plots on player bases do) was skipped whole:
+    // that is why houses outside town never appeared.
+    auto add_position = [&](const nzl::Vec3f& position) {
+      const float dx = position.x - local.x;
+      const float dy = position.y - local.y;
+      const float dz = position.z - local.z;
+      StructEnt entity;
+      entity.pos = position;
+      entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      entity.kind = sources[slot].kind;
+      out.push_back(entity);
+    };
+    size_t exact = 0;
+    std::vector<uint64_t> remaining;
+    for (uint64_t object : objects) {
+      if (exact >= 200) break;
+      const auto position = position_from_child_model(c, object, local);
+      if (!position) { remaining.push_back(object); continue; }
+      add_position(*position);
+      ++exact;
+    }
+    if (remaining.empty()) continue;
     if (!c.struct_paths[slot].valid && c.struct_attempts[slot] < 6) {
-      for (uint64_t object : objects) {
+      for (uint64_t object : remaining) {
         c.struct_paths[slot] = resolve_loot_path(c, object, local);
         if (c.struct_paths[slot].valid) break;
       }
       c.struct_attempts[slot] = c.struct_paths[slot].valid ? 0 : c.struct_attempts[slot] + 1;
     }
     if (!c.struct_paths[slot].valid) continue;
-    size_t resolved = 0, attempts = 0, position_models = 0;
-    for (uint64_t object : objects) {
+    size_t resolved = 0, attempts = 0, position_models = exact;
+    for (uint64_t object : remaining) {
       if (resolved >= 200 || attempts >= 400) break;
       ++attempts;
-      // Exact path first: the PositionModel child. The layout search is only
-      // used for the objects that do not have one.
-      auto position = position_from_child_model(c, object, local);
-      if (position)
-        ++position_models;
-      else
-        position = loot_position_from(c, object, local, c.struct_paths[slot]);
+      const auto position = loot_position_from(c, object, local, c.struct_paths[slot]);
       if (!position) continue;
       const float dx = position->x - local.x;
       const float dy = position->y - local.y;
@@ -1729,8 +1926,11 @@ static void save_settings(Ctx& c) {
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
                c.basis_quat, c.visible_only, c.aim_bone, c.aim_key, c.menu_key);
-  std::fprintf(f, "buildings=%d\nsecurity=%d\nfriend_colors=%d\n",
-               c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0);
+  std::fprintf(f, "buildings=%d\nsecurity=%d\nfriend_colors=%d\nhide_self=%d\n",
+               c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0,
+               c.hide_self ? 1 : 0);
+  std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\n",
+               c.show_npcs ? 1 : 0, c.radar_players_only ? 1 : 0, c.diag_log ? 1 : 0);
   // One line per friend: the list is a nickname list, so it cannot go into the
   // numeric block above.
   for (const auto& name : c.friends) std::fprintf(f, "friend=%s\n", name.c_str());
@@ -1788,11 +1988,15 @@ static void load_settings(Ctx& c) {
     else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
     else if (k == "aim_visible_only") c.aim_visible_only = val != 0;
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
-    else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 2); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
+    else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 3); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
     else if (k == "buildings") c.show_buildings = val != 0;
     else if (k == "security") c.show_security = val != 0;
     else if (k == "friend_colors") c.friend_colors = val != 0;
+    else if (k == "hide_self") c.hide_self = val != 0;
+    else if (k == "npcs") c.show_npcs = val != 0;
+    else if (k == "radar_players_only") c.radar_players_only = val != 0;
+    else if (k == "diag_log") c.diag_log = val != 0;
   }
   c.fov = std::clamp(c.fov, 30.0f, 140.0f);
   c.max_dist = std::clamp(c.max_dist, 25.0f, 1500.0f);
@@ -1883,7 +2087,8 @@ enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead, AimVisibleOnly,
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
-  Buildings, Protection, FriendColors, FriendMark, FriendClear
+  Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
+  Npcs, RadarPlayers, DiagLog
 };
 // Action rows run once per click (mark / clear) instead of holding a state; the
 // click path already calls activate_option for anything that is not a slider.
@@ -1928,6 +2133,12 @@ static const MenuOption kVisualOptions[] = {
    "draw only the four corners", "PLAYERS"},
   {OptionId::Skeleton, "Skeleton", OptionKind::Toggle, 0, 0, 0, "",
    "stick figure inside the box", "PLAYERS"},
+  {OptionId::HideSelf, "Hide myself", OptionKind::Toggle, 0, 0, 0, "",
+   "no box on your own body; the radar still knows where you are", "PLAYERS"},
+  {OptionId::Npcs, "Town civils", OptionKind::Toggle, 0, 0, 0, "",
+   "white hollow boxes on VigilantNpcModel: guards, clerks, passers-by", "PLAYERS"},
+  {OptionId::DiagLog, "Geometry log", OptionKind::Toggle, 0, 0, 0, "",
+   "[geom] lines in the console log: world + screen coords for calibration", "DIAGNOSTICS"},
   {OptionId::Labels, "Names", OptionKind::Toggle, 0, 0, 0, "",
    "nickname and distance above the box", "PLAYERS"},
   {OptionId::Hp, "Health bar", OptionKind::Toggle, 0, 0, 0, "",
@@ -1976,6 +2187,8 @@ static const MenuOption kTeamOptions[] = {
    "same as F8 - forgets every marked name", "TEAM"},
 };
 static const MenuOption kRadarOptions[] = {
+  {OptionId::RadarPlayers, "Players only", OptionKind::Toggle, 0, 0, 0, "",
+   "radar without houses, cars and modules - players and teammates at a glance", "RADAR"},
   {OptionId::Radar, "Radar", OptionKind::Toggle, 0, 0, 0, "",
    "round radar in the top right corner", "RADAR"},
   {OptionId::RadarRange, "Radar range", OptionKind::Slider, 30, 500, 10, " m",
@@ -2013,6 +2226,10 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
   dst.show_buildings = src.show_buildings; dst.show_security = src.show_security;
   dst.friend_colors = src.friend_colors;
+  dst.hide_self = src.hide_self;
+  dst.show_npcs = src.show_npcs;
+  dst.diag_log = src.diag_log;
+  dst.radar_players_only = src.radar_players_only;
   // The worker owns the list and publishes it back every frame, so copying it in
   // here only carries a menu-side change; the two click counters are compared,
   // never reset, so every click is seen exactly once.
@@ -2042,10 +2259,18 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::CornerBox: return c.box_corners;
     case OptionId::AimRandom: return c.aim_random;
     case OptionId::AimSkipVehicle: return c.aim_skip_vehicle;
+    // Missing from this switch, the toggle was drawn off forever: the state did
+    // change on click, but the switch never showed it, which is exactly the
+    // owner's "only visible не включается".
+    case OptionId::AimVisibleOnly: return c.aim_visible_only;
     case OptionId::BasisQuat: return c.basis_quat;
     case OptionId::Buildings: return c.show_buildings;
     case OptionId::Protection: return c.show_security;
     case OptionId::FriendColors: return c.friend_colors;
+    case OptionId::HideSelf: return c.hide_self;
+    case OptionId::Npcs: return c.show_npcs;
+    case OptionId::DiagLog: return c.diag_log;
+    case OptionId::RadarPlayers: return c.radar_players_only;
     default: return false;
   }
 }
@@ -2124,6 +2349,10 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::Buildings: c.show_buildings = !c.show_buildings; break;
     case OptionId::Protection: c.show_security = !c.show_security; break;
     case OptionId::FriendColors: c.friend_colors = !c.friend_colors; break;
+    case OptionId::HideSelf: c.hide_self = !c.hide_self; break;
+    case OptionId::Npcs: c.show_npcs = !c.show_npcs; break;
+    case OptionId::DiagLog: c.diag_log = !c.diag_log; break;
+    case OptionId::RadarPlayers: c.radar_players_only = !c.radar_players_only; break;
     // One-shot requests: the worker owns the player list, so the menu only asks.
     case OptionId::FriendMark: ++c.friend_mark_seq; break;
     case OptionId::FriendClear: ++c.friend_clear_seq; break;
@@ -2604,6 +2833,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(120, 70, 160));
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
+          if (e.self_player && g_ctx->hide_self) continue;
           if (e.dead) {
             // The owner asked for the opposite of a corpse box: nothing on the
             // body, a marker on the bag it dropped.
@@ -2646,6 +2876,21 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             wid = static_cast<float>(right - left);
             if (wid < 3.0f) { wid = 3.0f; right = left + 3; }
           }
+          // A shoulder line with one unreliable endpoint comes out far too wide or
+          // far too narrow - that is the box the owner saw "next to him instead of
+          // on him". Anything outside human proportions is pulled back to a
+          // plausible width centred on the head, which projects first and worst.
+          {
+            // The shoulder line only supplies the *width*; the box is always
+            // centred on the head projection, which is the one point that never
+            // drifts sideways. A shoulder endpoint landing on the wrong edge used
+            // to push the whole box off the body ("прямоугольник рядом с ним").
+            const float span = static_cast<float>(right - left);
+            const float want = std::clamp(span, hgt * 0.22f, hgt * 0.55f);
+            left = static_cast<int>(e.hx - want * 0.5f);
+            right = static_cast<int>(e.hx + want * 0.5f);
+            wid = static_cast<float>(right - left);
+          }
           const float cx = (left + right) * 0.5f;
           SetTextColor(dc, col);
           if (g_ctx->tracers) {
@@ -2681,6 +2926,21 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
               }
             }
             SelectObject(dc, oldbrush);
+          }
+          if (g_ctx->show_armor && e.armor) {
+            // A steel shield on the shoulder reads faster than the word "ARM" did
+            // at the end of a long label, and needs no room in the text.
+            const int shield_x = right + 5, shield_y = top;
+            POINT shield[5] = {{shield_x, shield_y},
+                               {shield_x + 9, shield_y},
+                               {shield_x + 9, shield_y + 7},
+                               {shield_x + 4, shield_y + 12},
+                               {shield_x, shield_y + 7}};
+            HBRUSH plate = CreateSolidBrush(RGB(122, 178, 236));
+            HGDIOBJ old_brush = SelectObject(dc, plate);
+            Polygon(dc, shield, 5);
+            SelectObject(dc, old_brush);
+            DeleteObject(plate);
           }
           if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
@@ -2807,9 +3067,37 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             MoveToEx(dc, x, y - 5, nullptr); LineTo(dc, x + 5, y);
             LineTo(dc, x, y + 5); LineTo(dc, x - 5, y); LineTo(dc, x, y - 5);
             char text[64];
-            std::snprintf(text, sizeof(text), "%s %.0fm",
-                          kind_name[loot.kind < 4 ? loot.kind : 0], loot.dist);
+            // The object's own id string ("LOCKPICK 1", "MEDKIT 2") beats a
+            // generic "LOOT": that is what the owner kept asking for.
+            const char* label = loot.name[0] ? loot.name : kind_name[loot.kind < 4 ? loot.kind : 0];
+            std::snprintf(text, sizeof(text), "%s %.0fm", label, loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
+          }
+          SelectObject(dc, oldbrush);
+        }
+        if (g_ctx->show_npcs && !g_ctx->npcs.empty()) {
+          // White hollow box, no HP bar: a civilian is not a target.
+          SelectObject(dc, thin);
+          HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          SetTextColor(dc, RGB(244, 246, 250));
+          for (auto& npc : g_ctx->npcs) {
+            if (!npc.on_screen) continue;
+            const int half = 8;
+            const int x = static_cast<int>(npc.hx), y = static_cast<int>(npc.hy);
+            int top = y - half;
+            int bottom = y + half;
+            if (npc.box_valid && npc.fy < npc.hy) {
+              top = static_cast<int>(npc.fy);
+              bottom = y;
+            }
+            MoveToEx(dc, x - half, top, nullptr);
+            LineTo(dc, x + half, top);
+            LineTo(dc, x + half, bottom);
+            LineTo(dc, x - half, bottom);
+            LineTo(dc, x - half, top);
+            char text[48];
+            std::snprintf(text, sizeof(text), "NPC %.0fm", npc.dist);
+            TextOutA(dc, x + half + 4, top - 2, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
         }
@@ -2881,13 +3169,33 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
             const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
                              : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
-            HBRUSH dot = CreateSolidBrush(role_slot_color(slot));
-            RECT blip{static_cast<int>(px) - 3, static_cast<int>(py) - 3,
-                      static_cast<int>(px) + 3, static_cast<int>(py) + 3};
-            FillRect(dc, &blip, dot);
-            DeleteObject(dot);
+            const int bx = static_cast<int>(px), by = static_cast<int>(py);
+            // Shape carries meaning as well as colour, which is what makes the
+            // radar readable at a glance instead of "однотипный": teammates are
+            // triangles, the dead are crosses, everyone else a square.
+            if (slot == 6) {
+              POINT tri[3] = {POINT{bx, by - 5}, POINT{bx + 5, by + 4}, POINT{bx - 5, by + 4}};
+              HBRUSH brush = CreateSolidBrush(role_slot_color(slot));
+              HGDIOBJ old = SelectObject(dc, brush);
+              Polygon(dc, tri, 3);
+              SelectObject(dc, old);
+              DeleteObject(brush);
+            } else if (slot == 5) {
+              HPEN cross = CreatePen(PS_SOLID, 2, role_slot_color(slot));
+              HGDIOBJ old = SelectObject(dc, cross);
+              MoveToEx(dc, bx - 4, by - 4, nullptr); LineTo(dc, bx + 4, by + 4);
+              MoveToEx(dc, bx + 4, by - 4, nullptr); LineTo(dc, bx - 4, by + 4);
+              SelectObject(dc, old);
+              DeleteObject(cross);
+            } else {
+              HBRUSH dot = CreateSolidBrush(role_slot_color(slot));
+              RECT blip{bx - 3, by - 3, bx + 3, by + 3};
+              FillRect(dc, &blip, dot);
+              DeleteObject(dot);
+            }
           }
           for (auto& structure : g_ctx->structures) {
+            if (g_ctx->radar_players_only) break;  // players only, as asked
             if (!structure.on) continue;
             float px = 0, py = 0;
             plot(structure.pos.x, structure.pos.z, px, py);
@@ -2902,6 +3210,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             DeleteObject(dot);
           }
           for (auto& car : g_ctx->cars) {
+            if (g_ctx->radar_players_only) break;
             if (!car.on) continue;
             float px = 0, py = 0;
             plot(car.pos.x, car.pos.z, px, py);
@@ -3364,7 +3673,8 @@ static void esp_worker(Ctx* ui) {
     work.chain = chain; work.player_class = klass[6];
     set_runtime(ui, pid, true, "ESP connected - syncing validated players", false);
     ULONGLONG last_chain_check = 0, last_pid_check = 0;
-    ULONGLONG last_car_refresh = 0, last_loot_refresh = 0;
+    ULONGLONG last_car_refresh = 0, last_loot_refresh = 0, last_npc_refresh = 0;
+    ULONGLONG last_diag = 0;
     ULONGLONG last_struct_refresh = 0;
     bool friend_key_down = false, clear_key_down = false;
     uint32_t seen_mark_seq = 0, seen_clear_seq = 0;
@@ -3559,6 +3869,7 @@ static void esp_worker(Ctx* ui) {
           break;
         }
         e.hp = p.hp; e.maxhp = p.maxhp; e.armor = p.armor; e.role = p.role;
+        e.in_vehicle = p.in_vehicle;
         work.render.push_back(e);
       }
       if (work.show_cars) {
@@ -3592,6 +3903,26 @@ static void esp_worker(Ctx* ui) {
           loot.on = loot.dist <= work.loot_range_m;
         }
       } else { work.loot.clear(); last_loot_refresh = 0; }
+      if (work.show_npcs) {
+        // NPCs stand still; a two-second walk keeps the driver quiet.
+        if (!last_npc_refresh || now - last_npc_refresh >= 2000) {
+          work.npcs = snapshot_npcs(work, cpos);
+          last_npc_refresh = now;
+        }
+        for (auto& npc : work.npcs) {
+          const float dx = npc.pos.x - cpos.x, dy = npc.pos.y - cpos.y, dz = npc.pos.z - cpos.z;
+          npc.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          float depth = 0;
+          const bool ok = nzl::world_to_screen_loose(view, npc.pos, npc.hx, npc.hy, depth);
+          npc.on_screen = ok;
+          if (!ok) continue;
+          nzl::Vec3f top{npc.pos.x, npc.pos.y + 1.8f, npc.pos.z};
+          float fx = 0, fy = 0, fdepth = 0;
+          npc.box_valid = nzl::world_to_screen_loose(view, top, fx, fy, fdepth);
+          npc.fx = fx;
+          npc.fy = fy;
+        }
+      } else { work.npcs.clear(); last_npc_refresh = 0; }
       if (work.show_buildings || work.show_security) {
         // Houses do not move; two seconds is plenty and keeps the driver idle.
         if (!last_struct_refresh || now - last_struct_refresh >= 2000) {
@@ -3613,6 +3944,45 @@ static void esp_worker(Ctx* ui) {
         work.structures.clear();
         last_struct_refresh = 0;
       }
+      // Self: a third-person camera sits two to four metres behind the owner's
+      // body, so the roster entry closest to the camera is the owner. Marking it
+      // here (instead of a fixed world-space distance) survives the camera moving
+      // out for a car or a helicopter, which is when the old "closer than 3 m"
+      // test let the owner's own box back onto the screen.
+      {
+        RenderEnt* nearest = nullptr;
+        float nearest_d = 6.0f;
+        for (auto& e : work.render) {
+          const float dx = e.pos.x - cpos.x, dy = e.pos.y - cpos.y, dz = e.pos.z - cpos.z;
+          const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (d >= nearest_d) continue;
+          nearest_d = d;
+          nearest = &e;
+        }
+        if (nearest) nearest->self_player = true;
+      }
+      // Geometry log. Every two seconds, the nearest few entities with both ends
+      // of the box in screen space. A screenshot taken next to this line pins the
+      // field of view and the vertical anchor exactly: the projected box can be
+      // compared against the character in the picture, which no amount of
+      // guessing inside the overlay can replace.
+      if (work.diag_log && (!last_diag || now - last_diag >= 2000)) {
+        last_diag = now;
+        std::printf("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
+                    "head_h=%.2f foot_off=%.2f entities=%zu\n",
+                    view.width, view.height, view.fov_deg,
+                    projection ? "matrix" : "assumed", cpos.x, cpos.y, cpos.z,
+                    cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
+                    work.render.size());
+        for (const auto& e : work.render) {
+          if (!e.on_screen) continue;
+          std::printf("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
+                      "head=(%.1f,%.1f) width=%.1f self=%d veh=%d\n",
+                      e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
+                      e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
+                      e.in_vehicle ? 1 : 0);
+        }
+      }
       // Single geometry pass: who sits in a car, where the box is, where the aim
       // point is. All three use the same feet point, so they can never disagree -
       // which is what "бокс поднят" was.
@@ -3620,7 +3990,8 @@ static void esp_worker(Ctx* ui) {
       const float right_len = std::sqrt(cright.x * cright.x + cright.z * cright.z);
       const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
       for (auto& e : work.render) {
-        e.in_vehicle = false;
+        // InVehicleModel is authoritative; the car radius stays as a fallback for
+        // when that model has not been read for this character yet.
         for (const auto& car : work.cars) {
           const float dx = e.pos.x - car.pos.x, dz = e.pos.z - car.pos.z;
           const float dy = e.pos.y - car.pos.y;
@@ -3655,25 +4026,42 @@ static void esp_worker(Ctx* ui) {
             e.box_valid = (e.rx - e.lx) >= 3.0f;
           }
         }
-        int bone_index = bone;
-        if (bone >= 3) {
-          // "Random" bone: re-rolled every 400 ms so the pull point wanders over
-          // the body like a human hand rather than snapping to one joint.
-          const uint32_t spin = static_cast<uint32_t>(now / 400) * 2654435761u;
-          bone_index = static_cast<int>(((static_cast<uint32_t>(e.id) * 2246822519u) ^ spin) % 3u);
+        const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
+        const float ux = right_len > 0.2f ? cright.x / right_len : 0.0f;
+        const float uz = right_len > 0.2f ? cright.z / right_len : 0.0f;
+        e.point_count = 0;
+        for (const AimBodyPoint& body_point : kAimBodyPoints) {
+          // The lead is applied in world space, then projected, so the point stays
+          // correct while the camera is turning.
+          const nzl::Vec3f aim_world{
+              e.pos.x + ux * body_point.side + e.vel.x * lead_s,
+              feet_m + height * body_point.up + e.vel.y * lead_s,
+              e.pos.z + uz * body_point.side + e.vel.z * lead_s};
+          float sx = 0, sy = 0, depth = 0;
+          if (!nzl::world_to_screen_loose(view, aim_world, sx, sy, depth)) continue;
+          e.point_x[e.point_count] = sx;
+          e.point_y[e.point_count] = sy;
+          ++e.point_count;
         }
-        float bone_h = height - 0.06f;
-        if (bone_index == 1) bone_h = height - 0.42f;
-        else if (bone_index == 2) bone_h = height - 0.82f;
-        if (e.in_vehicle) bone_h = std::min(bone_h, height - 0.30f);
-        bone_h = std::clamp(bone_h, 0.25f, height - 0.02f);
-        // The lead is applied in world space, then projected, so the point is
-        // correct even while the camera is turning.
-        const nzl::Vec3f aim_world{e.pos.x + e.vel.x * lead_s,
-                                   feet_m + bone_h + e.vel.y * lead_s,
-                                   e.pos.z + e.vel.z * lead_s};
-        float aim_depth = 0;
-        if (!nzl::world_to_screen_loose(view, aim_world, e.ax, e.ay, aim_depth)) {
+        int chosen = -1;
+        if (bone == 0 && e.point_count > 0) chosen = 0;              // head
+        else if (bone == 1 && e.point_count > 2) chosen = 2;         // chest
+        else if (bone == 2 && e.point_count > 3) chosen = 3;         // pelvis
+        if (chosen < 0) {
+          // Nearest: whatever the crosshair is already closest to.
+          float best_d2 = 1.0e18f;
+          for (uint8_t i = 0; i < e.point_count; ++i) {
+            const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 >= best_d2) continue;
+            best_d2 = d2;
+            chosen = static_cast<int>(i);
+          }
+        }
+        if (chosen >= 0) {
+          e.ax = e.point_x[chosen];
+          e.ay = e.point_y[chosen];
+        } else {
           e.ax = e.hx;
           e.ay = e.hy + 4.0f;
         }
@@ -3737,6 +4125,7 @@ static void esp_worker(Ctx* ui) {
           if (e.dead) continue;                      // corpses are not aim targets
           if (!e.on_screen) continue;                // nothing behind the camera
           if (e.dist < 3.0f) continue;               // the owner's own body
+          if (e.self_player) continue;                 // the owner is not a target
           if (e.friend_of_mine) continue;              // teammates are never targets
           if (work.aim_skip_vehicle && e.in_vehicle) continue;
           if (work.aim_visible_only &&
@@ -3746,11 +4135,15 @@ static void esp_worker(Ctx* ui) {
           if (d < best) { best = d; target = &e; }
           if (e.id == aim_state.target) { current = d; held = &e; }
         }
-        if (held && current <= std::max(best * 1.25f, 1.0f)) target = held;
+        // Never drop a target the crosshair already owns: 80% advantage on
+        // distance-to-crosshair plus a 500 ms grace after acquiring, so two people
+        // crossing each other cannot steal the lock.
+        const ULONGLONG aim_now = GetTickCount64();
+        const bool grace = held && aim_state.acquired && aim_now - aim_state.acquired < 500;
+        if (held && (grace || current <= std::max(best * 1.8f, 8.0f))) target = held;
         if (!target) {
           aim_state = {};
         } else {
-          const ULONGLONG aim_now = GetTickCount64();
           if (aim_state.target != target->id) {
             aim_state = {};
             aim_state.target = target->id;
@@ -3865,7 +4258,7 @@ static void esp_worker(Ctx* ui) {
           const size_t at = std::strlen(status);
           if (at + 320 < sizeof(status))
             std::snprintf(status + at, sizeof(status) - at,
-                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (items %u nodes %u box %u hide %u)\nBUILD %zu (house %u panel %u alarm %u detect %u) FRIENDS %zu (F7 mark / F8 clear)%s",
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (items %u nodes %u box %u hide %u)\nBUILD %zu (house %u panel %u alarm %u detect %u) NPC %zu FRIENDS %zu (F7 mark / F8 clear)%s",
                           unknown, roles[0], roles[1], roles[2], roles[3], roles[4],
                           player_cache.entries.empty() ? -1 : player_cache.entries.front().role_raw,
                           work.foot_offset_m, work.cars.size(), work.loot.size(),
@@ -3875,7 +4268,7 @@ static void esp_worker(Ctx* ui) {
                           work.struct_dict_objects[0] + work.struct_dict_objects[1] +
                               work.struct_dict_objects[2],
                           work.struct_dict_objects[3], work.struct_dict_objects[4],
-                          work.struct_dict_objects[5], work.friends.size(),
+                          work.struct_dict_objects[5], work.npcs.size(), work.friends.size(),
                           work.friend_tag.empty() ? "" : " + tag"); 
         }
         const size_t used2 = std::strlen(status);
