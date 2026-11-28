@@ -53,6 +53,22 @@ int main() {
             offsets.cars_profile_supported && offsets.cars_dictionary == 0x60 &&
             offsets.car_transform == 0xC0 && offsets.car_position == 0x38,
         "unverified nested features stay disabled; car fields use exact-build profile gates");
+  check(offsets.building_dictionary == 0x190 && offsets.security_panel_dictionary == 0xB8 &&
+            offsets.security_alarm_dictionary == 0x30 &&
+            offsets.metal_detector_dictionary == 0x90,
+        "houses and their protection modules use the WorldEntitiesModel offsets of the owner deep-2 dump");
+  // A house must not be read as loot: the six world dictionaries share one
+  // enumeration, so every new offset has to stay distinct from the older ones.
+  check(offsets.building_dictionary != offsets.loot_dictionary &&
+            offsets.building_dictionary != offsets.loot_node_dictionary &&
+            offsets.building_dictionary != offsets.static_loot_dictionary &&
+            offsets.building_dictionary != offsets.hide_object_dictionary &&
+            offsets.building_dictionary != offsets.cars_dictionary &&
+            offsets.security_panel_dictionary != offsets.security_alarm_dictionary &&
+            offsets.security_panel_dictionary != offsets.metal_detector_dictionary &&
+            offsets.security_alarm_dictionary != offsets.metal_detector_dictionary &&
+            offsets.security_panel_dictionary != offsets.cars_dictionary,
+        "structure dictionaries do not collide with loot or vehicle dictionaries");
   GameProfile missing_nickname_value = profile;
   missing_nickname_value.optional_features.primitive_value = {};
   check(!nzl::Offsets(missing_nickname_value).nickname_offsets_configured,

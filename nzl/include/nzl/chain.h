@@ -104,6 +104,12 @@ struct Offsets {
   uint32_t cars_dictionary = 0;
   uint32_t car_transform = 0;
   uint32_t car_position = 0;
+  // Houses and their protection modules: dictionary offsets only, the position
+  // comes from the layout search (no documented transform on these models).
+  uint32_t building_dictionary = 0;
+  uint32_t security_panel_dictionary = 0;
+  uint32_t security_alarm_dictionary = 0;
+  uint32_t metal_detector_dictionary = 0;
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
@@ -219,6 +225,10 @@ struct Offsets {
         cars_dictionary(profile_offset32(p.optional_features.cars_dictionary)),
         car_transform(profile_offset32(p.optional_features.car_transform)),
         car_position(profile_offset32(p.optional_features.car_position)),
+        building_dictionary(profile_offset32(p.optional_features.building_dictionary)),
+        security_panel_dictionary(profile_offset32(p.optional_features.security_panel_dictionary)),
+        security_alarm_dictionary(profile_offset32(p.optional_features.security_alarm_dictionary)),
+        metal_detector_dictionary(profile_offset32(p.optional_features.metal_detector_dictionary)),
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),

@@ -154,6 +154,16 @@ struct OptionalFeatureOffsets {
   OffsetValue cars_dictionary{};
   OffsetValue car_transform{};
   OffsetValue car_position{};
+  // Houses and the protection modules standing on them. All four are positions
+  // in the WorldEntitiesModel sweep of the owner's deep-2 dump, 2026-11-28:
+  // +0x190 BuildingModel (7), +0x0B8 SecurityPanelModel (4), +0x030
+  // SecurityAlarmModel (7), +0x090 MetalDetectorModel (2). The models carry no
+  // documented transform, so the same float-triple layout search that placed the
+  // loot places them; the offsets only say which dictionary to walk.
+  OffsetValue building_dictionary{};
+  OffsetValue security_panel_dictionary{};
+  OffsetValue security_alarm_dictionary{};
+  OffsetValue metal_detector_dictionary{};
   // Nested features stay disabled until checked in a live match. Vehicle
   // fields have an exact-build SDK source and use runtime model-class gates;
   // this support flag does not claim that their live coordinates were tested.
@@ -304,6 +314,10 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x60, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; WorldEntitiesModel._cars"),
       offset(0xC0, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; CarModel.Transform"),
       offset(0x38, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; VehicleTransformModel center-of-mass position; runtime class/plausibility gates"),
+      offset(0x190, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x190 -> BuildingModel (houses), 7 objects in that match"),
+      offset(0xB8, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0xB8 -> SecurityPanelModel (house protection panel), 4 objects"),
+      offset(0x30, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x30 -> SecurityAlarmModel (alarm module), 7 objects"),
+      offset(0x90, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x90 -> MetalDetectorModel, 2 objects"),
       false, false, false, false, true};
 
   p.head_height_m = 1.80f;

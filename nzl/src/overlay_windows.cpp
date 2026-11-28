@@ -190,10 +190,17 @@ struct RenderEnt {
   // True when the player stands inside a vehicle, i.e. behind its glass. The
   // aim assist skips those and the label says so.
   bool in_vehicle = false;
+  // True when the nickname is in the friend list: the box turns green and the
+  // aim assist refuses the target, so a teammate can never be locked by accident.
+  bool friend_of_mine = false;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
 struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; uint8_t kind = 0; };
+// 0 house, 1 security panel, 2 alarm module, 3 metal detector. Houses are big
+// static objects; the other three are the protection modules standing on them,
+// which is what the owner asked to see ("дома и модули на них").
+struct StructEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; uint8_t kind = 0; };
 // Loot. The two live dictionaries are WorldEntitiesModel+0xA0
 // (RandomLootObjectModel, 19 in the owner's run) and +0xB0 (LootNodeModel, 59).
 // Neither model carries the transform directly - the probe found BoolData,
@@ -227,6 +234,25 @@ struct Ctx {
   uint32_t loot_dict_objects[4] = {0, 0, 0, 0};
   LootPath car_scan_path{};
   uint32_t car_scan_attempts = 0;
+  // Houses and protection modules: one dictionary each, one layout search each,
+  // exactly like the loot above. They are large and static, so they are collected
+  // on a slow timer.
+  std::vector<StructEnt> structures;
+  LootPath struct_paths[4]{};
+  uint32_t struct_attempts[4] = {0, 0, 0, 0};
+  uint32_t struct_dict_objects[4] = {0, 0, 0, 0};
+  // Friend list = the owner's team. Stored lowercase. The worker owns the list,
+  // publishes it for the menu and reads the two request flags the menu sets.
+  std::vector<std::string> friends;
+  // Optional clan tag: every nickname containing it counts as a teammate, so a
+  // clan that puts its tag in the name needs no marking at all. Read from the
+  // ini (`friend_tag=...`), lowercase, no brackets needed.
+  std::string friend_tag;
+  // Monotonic click counters instead of booleans: the worker copies this struct
+  // every frame and publishes it back, so a flag could be cleared before the
+  // worker ever saw it. A counter only grows, so no click is ever lost.
+  uint32_t friend_mark_seq = 0;
+  uint32_t friend_clear_seq = 0;
   nzl::Vec3f cam_fwd{0, 0, 1}, cam_right{1, 0, 0}, radar_cam{};
   float fov = nzl::game_profile::kOwnerProfile26866884.assumed_vertical_fov_deg;
   int width = 1920, height = 1080;
@@ -260,6 +286,9 @@ struct Ctx {
        show_text = true, show_hp = true, show_armor = true,
        show_loot = false, show_radar = true, aim = false, basis_quat = true;
   bool show_roles = true, show_cars = false, tracers = false, visible_only = false;
+  // Houses, their protection modules and green teammates: all three were asked
+  // for by name, so they start switched on.
+  bool show_buildings = true, show_security = true, friend_colors = true;
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
   int aim_bone = 0;   // 0 Head 1 Chest 2 Pelvis
   int aim_key = 0;    // index into kAimKeys
@@ -289,8 +318,66 @@ static COLORREF role_slot_color(int slot) {
     case 2: return RGB(120, 235, 150);
     case 3: return RGB(228, 228, 228);
     case 5: return RGB(130, 130, 130);
+    // Friends: a green that cannot be confused with the citizen green above.
+    case 6: return RGB(0, 232, 128);
     default: return RGB(216, 160, 255);
   }
+}
+// ---- friends / team ---------------------------------------------------------
+// The nickname is the only per-player string this build gives us, so that is the
+// key. Names are stored lowercase and compared case-insensitively; a player
+// whose name could not be read is keyed by "#id", which is what the label shows
+// anyway, so marking still works.
+static std::string ascii_lower(std::string text) {
+  for (char& ch : text)
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  return text;
+}
+static std::string friend_key(const std::wstring& nickname, int id) {
+  std::string key;
+  if (!nickname.empty()) {
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, nickname.c_str(),
+                                           static_cast<int>(nickname.size()),
+                                           nullptr, 0, nullptr, nullptr);
+    if (needed > 0) {
+      key.resize(static_cast<size_t>(needed));
+      WideCharToMultiByte(CP_UTF8, 0, nickname.c_str(), static_cast<int>(nickname.size()),
+                          key.data(), needed, nullptr, nullptr);
+    }
+  }
+  if (key.empty()) key = "#" + std::to_string(id);
+  return ascii_lower(key);
+}
+static bool is_friend(const Ctx& c, const std::wstring& nickname, int id) {
+  if (c.friends.empty() && c.friend_tag.empty()) return false;
+  const std::string key = friend_key(nickname, id);
+  for (const auto& name : c.friends)
+    if (name == key) return true;
+  // A clan tag is a weaker key than an exact nickname, so it only applies to a
+  // nickname we actually read - never to the "#id" placeholder.
+  if (!c.friend_tag.empty() && !key.empty() && key[0] != '#' &&
+      key.find(c.friend_tag) != std::string::npos)
+    return true;
+  return false;
+}
+// Returns true when the list actually changed, so the caller can persist it.
+static bool add_friend(Ctx& c, const std::wstring& nickname, int id) {
+  const std::string key = friend_key(nickname, id);
+  if (key.empty() || key == "#0") return false;
+  for (const auto& name : c.friends)
+    if (name == key) return false;
+  if (c.friends.size() >= 32) c.friends.erase(c.friends.begin());
+  c.friends.push_back(key);
+  return true;
+}
+static bool remove_friend(Ctx& c, const std::wstring& nickname, int id) {
+  const std::string key = friend_key(nickname, id);
+  for (size_t i = 0; i < c.friends.size(); ++i) {
+    if (c.friends[i] != key) continue;
+    c.friends.erase(c.friends.begin() + static_cast<long>(i));
+    return true;
+  }
+  return false;
 }
 // Aim humanization: a locked, perfectly centred snap is the one thing that makes
 // an assist obvious. The offset is re-rolled every ~90 ms and the first shot
@@ -1504,6 +1591,65 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
   }
   return out;
 }
+// Houses and the protection modules on them. Deep-2 gave four dictionaries that
+// hold exactly these classes, but none of the models documents a transform, so
+// the position is found the same way the loot finds it: a recognised float
+// triple inside a child object, resolved once per dictionary and reused.
+static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& local) {
+  std::vector<StructEnt> out;
+  if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
+  struct Source { uint32_t offset; uint8_t kind; const char* klass; bool want; };
+  const Source sources[4] = {
+      {c.off.building_dictionary, 0, "BuildingModel", c.show_buildings},
+      {c.off.security_panel_dictionary, 1, "SecurityPanelModel", c.show_security},
+      {c.off.security_alarm_dictionary, 2, "SecurityAlarmModel", c.show_security},
+      {c.off.metal_detector_dictionary, 3, "MetalDetectorModel", c.show_security},
+  };
+  for (int slot = 0; slot < 4; ++slot) {
+    c.struct_dict_objects[slot] = 0;
+    if (!sources[slot].offset || !sources[slot].want) continue;
+    if (c.chain.world_entities > UINT64_MAX - sources[slot].offset) continue;
+    const auto dict = c.mem->ptr(c.chain.world_entities + sources[slot].offset);
+    if (!dict || !nzl::plausible_ptr(*dict)) continue;
+    const auto values = dict_values(c, *dict);
+    c.struct_dict_objects[slot] = static_cast<uint32_t>(values.size());
+    std::vector<uint64_t> objects;
+    for (uint64_t object : values) {
+      if (object_klass_name_is(*c.mem, object, c.off.il2cpp_class_name, sources[slot].klass,
+                               &c.class_name_cache))
+        objects.push_back(object);
+    }
+    if (objects.empty()) continue;
+    if (!c.struct_paths[slot].valid && c.struct_attempts[slot] < 6) {
+      for (uint64_t object : objects) {
+        c.struct_paths[slot] = resolve_loot_path(c, object, local);
+        if (c.struct_paths[slot].valid) break;
+      }
+      c.struct_attempts[slot] = c.struct_paths[slot].valid ? 0 : c.struct_attempts[slot] + 1;
+    }
+    if (!c.struct_paths[slot].valid) continue;
+    size_t resolved = 0, attempts = 0;
+    for (uint64_t object : objects) {
+      if (resolved >= 200 || attempts >= 400) break;
+      ++attempts;
+      const auto position = loot_position_from(c, object, local, c.struct_paths[slot]);
+      if (!position) continue;
+      const float dx = position->x - local.x;
+      const float dy = position->y - local.y;
+      const float dz = position->z - local.z;
+      StructEnt entity;
+      entity.pos = *position;
+      entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      entity.kind = sources[slot].kind;
+      out.push_back(entity);
+      ++resolved;
+    }
+    // If nothing resolves any more the layout moved; drop the path and find it
+    // again on the next pass instead of drawing ghosts.
+    if (resolved == 0) c.struct_paths[slot] = {};
+  }
+  return out;
+}
 // Settings persistence: nzl_settings.ini next to the exe, written on
 // every menu change, read at startup.
 static std::string settings_path() {
@@ -1525,6 +1671,12 @@ static void save_settings(Ctx& c) {
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
                c.basis_quat, c.visible_only, c.aim_bone, c.aim_key, c.menu_key);
+  std::fprintf(f, "buildings=%d\nsecurity=%d\nfriend_colors=%d\n",
+               c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0);
+  // One line per friend: the list is a nickname list, so it cannot go into the
+  // numeric block above.
+  for (const auto& name : c.friends) std::fprintf(f, "friend=%s\n", name.c_str());
+  if (!c.friend_tag.empty()) std::fprintf(f, "friend_tag=%s\n", c.friend_tag.c_str());
   std::fclose(f);
 }
 static void load_settings(Ctx& c) {
@@ -1532,6 +1684,27 @@ static void load_settings(Ctx& c) {
   if (!f) return;
   char line[128];
   while (std::fgets(line, sizeof(line), f)) {
+    // Friend lines are names, not numbers, so they are read before sscanf gets
+    // a chance to reject them.
+    if (std::strncmp(line, "friend_tag=", 11) == 0) {
+      std::string tag = line + 11;
+      while (!tag.empty() && (tag.back() == '\n' || tag.back() == '\r' || tag.back() == ' '))
+        tag.pop_back();
+      c.friend_tag = ascii_lower(tag);
+      continue;
+    }
+    if (std::strncmp(line, "friend=", 7) == 0) {
+      std::string name = line + 7;
+      while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' '))
+        name.pop_back();
+      if (name.empty() || c.friends.size() >= 32) continue;
+      name = ascii_lower(name);
+      bool duplicate = false;
+      for (const auto& existing : c.friends)
+        if (existing == name) duplicate = true;
+      if (!duplicate) c.friends.push_back(name);
+      continue;
+    }
     char key[64]; double val;
     if (std::sscanf(line, "%63[^=]=%lf", key, &val) != 2) continue;
     std::string k = key;
@@ -1559,6 +1732,9 @@ static void load_settings(Ctx& c) {
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
     else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 2); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
+    else if (k == "buildings") c.show_buildings = val != 0;
+    else if (k == "security") c.show_security = val != 0;
+    else if (k == "friend_colors") c.friend_colors = val != 0;
   }
   c.fov = std::clamp(c.fov, 30.0f, 140.0f);
   c.max_dist = std::clamp(c.max_dist, 25.0f, 1500.0f);
@@ -1620,6 +1796,8 @@ static const MenuPage kPages[] = {
      "Ground items and cars around the player."},
     {3, "WORLD", "Radar", "NAVIGATION", "Radar", "04",
      "Round radar, north label, camera arrow."},
+    {5, "WORLD", "Team", "TEAM", "Friend list", "06",
+     "Teammates are green and never become aim targets."},
     {4, "PREFERENCES", "Config", "PREFERENCES", "Settings", "05",
      "Basis cross-check, hotkeys and persistence."},
 };
@@ -1646,9 +1824,12 @@ static int nav_index_of(int tab) {
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead, AimVisibleOnly,
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
-  Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey
+  Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
+  Buildings, Protection, FriendColors, FriendMark, FriendClear
 };
-enum class OptionKind { Toggle, Slider, Cycle };
+// Action rows run once per click (mark / clear) instead of holding a state; the
+// click path already calls activate_option for anything that is not a slider.
+enum class OptionKind { Toggle, Slider, Cycle, Action };
 struct MenuOption {
   OptionId id;
   const char* label;
@@ -1723,6 +1904,18 @@ static const MenuOption kLootOptions[] = {
    "cars around the player", "WORLD"},
   {OptionId::LootRange, "Loot range", OptionKind::Slider, 25, 600, 25, " m",
    "items and cars: preloaded around you so a quick turn is instant", "WORLD"},
+  {OptionId::Buildings, "Houses", OptionKind::Toggle, 0, 0, 0, "",
+   "BuildingModel: every house in range gets a frame and a distance", "STRUCTURES"},
+  {OptionId::Protection, "Protection modules", OptionKind::Toggle, 0, 0, 0, "",
+   "security panels, alarms and metal detectors on those houses", "STRUCTURES"},
+};
+static const MenuOption kTeamOptions[] = {
+  {OptionId::FriendColors, "Teammates in green", OptionKind::Toggle, 0, 0, 0, "",
+   "green + no aim; tag matching via friend_tag= in nzl_settings.ini", "TEAM"},
+  {OptionId::FriendMark, "Mark player under crosshair", OptionKind::Action, 0, 0, 0, "",
+   "same as F7 - adds the nearest player on screen to the friend list", "TEAM"},
+  {OptionId::FriendClear, "Clear friend list", OptionKind::Action, 0, 0, 0, "",
+   "same as F8 - forgets every marked name", "TEAM"},
 };
 static const MenuOption kRadarOptions[] = {
   {OptionId::Radar, "Radar", OptionKind::Toggle, 0, 0, 0, "",
@@ -1742,6 +1935,7 @@ static const MenuOption* page_options(int tab, size_t& count) {
     case 1: count = sizeof(kVisualOptions) / sizeof(kVisualOptions[0]); return kVisualOptions;
     case 2: count = sizeof(kLootOptions) / sizeof(kLootOptions[0]); return kLootOptions;
     case 3: count = sizeof(kRadarOptions) / sizeof(kRadarOptions[0]); return kRadarOptions;
+    case 5: count = sizeof(kTeamOptions) / sizeof(kTeamOptions[0]); return kTeamOptions;
     default: count = sizeof(kMiscOptions) / sizeof(kMiscOptions[0]); return kMiscOptions;
   }
 }
@@ -1759,6 +1953,15 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.aim_visible_only = src.aim_visible_only;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
+  dst.show_buildings = src.show_buildings; dst.show_security = src.show_security;
+  dst.friend_colors = src.friend_colors;
+  // The worker owns the list and publishes it back every frame, so copying it in
+  // here only carries a menu-side change; the two click counters are compared,
+  // never reset, so every click is seen exactly once.
+  dst.friends = src.friends;
+  dst.friend_tag = src.friend_tag;
+  dst.friend_mark_seq = src.friend_mark_seq;
+  dst.friend_clear_seq = src.friend_clear_seq;
   dst.width = src.width; dst.height = src.height; dst.menu = src.menu;
 }
 static bool option_value(const Ctx& c, OptionId id) {
@@ -1782,6 +1985,9 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::AimRandom: return c.aim_random;
     case OptionId::AimSkipVehicle: return c.aim_skip_vehicle;
     case OptionId::BasisQuat: return c.basis_quat;
+    case OptionId::Buildings: return c.show_buildings;
+    case OptionId::Protection: return c.show_security;
+    case OptionId::FriendColors: return c.friend_colors;
     default: return false;
   }
 }
@@ -1857,6 +2063,12 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::AimSkipVehicle: c.aim_skip_vehicle = !c.aim_skip_vehicle; break;
     case OptionId::AimVisibleOnly: c.aim_visible_only = !c.aim_visible_only; break;
     case OptionId::BasisQuat: c.basis_quat = !c.basis_quat; break;
+    case OptionId::Buildings: c.show_buildings = !c.show_buildings; break;
+    case OptionId::Protection: c.show_security = !c.show_security; break;
+    case OptionId::FriendColors: c.friend_colors = !c.friend_colors; break;
+    // One-shot requests: the worker owns the player list, so the menu only asks.
+    case OptionId::FriendMark: ++c.friend_mark_seq; break;
+    case OptionId::FriendClear: ++c.friend_clear_seq; break;
     case OptionId::AimKey: case OptionId::AimBone: case OptionId::MenuKey: cycle_option(c, id); break;
     default: break;
   }
@@ -2006,6 +2218,13 @@ static void draw_menu_option(HDC dc, const Ctx& c, const MenuOption& item,
     SelectObject(dc, old_pen);
     DeleteObject(knob);
     DeleteObject(knob_pen);
+  } else if (item.kind == OptionKind::Action) {
+    RECT button{r.right - 96, r.top + 12, r.right - 6, r.top + 34};
+    fill_round_rect(dc, button, hovered ? RGB(18, 64, 74) : RGB(15, 42, 50),
+                    kUiAccentDim, 8);
+    SelectObject(dc, value_font);
+    draw_fit_text(dc, button, "RUN  \xBB", kUiAccent,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   } else {
     if (item.id == OptionId::AimKey)
       std::snprintf(value, sizeof(value), "%s", kAimKeyNames[std::clamp(c.aim_key, 0, 3)]);
@@ -2299,7 +2518,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (g_ctx) {
       if (!g_ctx->esp_ready) {
         SetTextColor(dc, RGB(232, 192, 132));
-        RECT status_rect{12, 12, std::max(static_cast<int>(rc.right) - 12, 13), 68};
+        RECT status_rect{12, 12, std::max(static_cast<int>(rc.right) - 12, 13), 92};
         DrawTextA(dc, g_ctx->status.c_str(), -1, &status_rect,
                   DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK | DT_END_ELLIPSIS);
       } else {
@@ -2314,13 +2533,14 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // Palette: one pen per role so a hundred boxes do not cost a hundred
         // GDI objects per frame. Criminals are red, police blue, citizens green,
         // settlers white, unknown purple, corpses grey.
-        HPEN role_pens[6] = {
+        HPEN role_pens[7] = {
             CreatePen(PS_SOLID, 2, RGB(255, 74, 74)),   // 0 criminal
             CreatePen(PS_SOLID, 2, RGB(86, 156, 255)),  // 1 police
             CreatePen(PS_SOLID, 2, RGB(120, 235, 150)), // 2 citizen
             CreatePen(PS_SOLID, 2, RGB(228, 228, 228)), // 3 settler
             CreatePen(PS_SOLID, 2, RGB(216, 160, 255)), // 4 unknown
             CreatePen(PS_SOLID, 2, RGB(130, 130, 130)), // 5 dead
+            CreatePen(PS_SOLID, 2, RGB(0, 232, 128)),   // 6 friend / teammate
         };
         HPEN outline_pen = CreatePen(PS_SOLID, 4, RGB(12, 6, 16));
         HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(120, 70, 160));
@@ -2349,7 +2569,10 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           }
           const float hgt = std::fabs(e.fy - e.hy);
           if (hgt < 2.0f) continue;
-          const int slot = e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4);
+          // A teammate is green whatever the role is: role colour is a guess from
+          // an unverified enum, the friend list is the owner's own answer.
+          const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
+                           : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
           const COLORREF col = role_slot_color(slot);
           const int top = static_cast<int>(e.hy);
           const int bottom = static_cast<int>(e.fy);
@@ -2482,6 +2705,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_ctx->show_armor && e.armor) text += L" ARM";
             if (g_ctx->show_hp && e.hp >= 0) text += L" HP" + std::to_wstring(e.hp);
             if (!e.weapon.empty()) { text += L" ["; text += e.weapon; text += L"]"; }
+            if (e.friend_of_mine && g_ctx->friend_colors) text += L" TEAM";
             if (e.in_vehicle) text += L" [car]";
             SIZE text_size{};
             GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &text_size);
@@ -2500,6 +2724,20 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
           SetTextColor(dc, RGB(255, 190, 90));
+          for (auto& structure : g_ctx->structures) {
+            if (!structure.on) continue;
+            float px = 0, py = 0;
+            plot(structure.pos.x, structure.pos.z, px, py);
+            const float ox = px - cx, oy = py - cy;
+            if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
+            HBRUSH dot = CreateSolidBrush(structure.kind == 0 ? RGB(200, 206, 222)
+                                                             : RGB(255, 120, 120));
+            const int size = structure.kind == 0 ? 3 : 2;
+            RECT blip{static_cast<int>(px) - size, static_cast<int>(py) - size,
+                      static_cast<int>(px) + size, static_cast<int>(py) + size};
+            FillRect(dc, &blip, dot);
+            DeleteObject(dot);
+          }
           for (auto& car : g_ctx->cars) {
             if (!car.on || car.behind) continue;
             const int x = static_cast<int>(car.sx), y = static_cast<int>(car.sy);
@@ -2528,6 +2766,31 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             std::snprintf(text, sizeof(text), "%s %.0fm",
                           kind_name[loot.kind < 4 ? loot.kind : 0], loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
+          }
+          SelectObject(dc, oldbrush);
+        }
+        if (!g_ctx->structures.empty()) {
+          // Houses are big, protection modules are small; both are static, so a
+          // frame plus a name is all they need.
+          SelectObject(dc, thin);
+          HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          static const COLORREF struct_colour[4] = {RGB(214, 220, 236), RGB(255, 110, 110),
+                                                    RGB(255, 172, 64), RGB(255, 232, 120)};
+          static const char* struct_name[4] = {"HOUSE", "PANEL", "ALARM", "DETECT"};
+          for (auto& structure : g_ctx->structures) {
+            if (!structure.on || structure.behind) continue;
+            const uint8_t kind = structure.kind < 4 ? structure.kind : 0;
+            SetTextColor(dc, struct_colour[kind]);
+            const int x = static_cast<int>(structure.sx), y = static_cast<int>(structure.sy);
+            const int half = kind == 0 ? 9 : 5;
+            MoveToEx(dc, x - half, y - half, nullptr);
+            LineTo(dc, x + half, y - half);
+            LineTo(dc, x + half, y + half);
+            LineTo(dc, x - half, y + half);
+            LineTo(dc, x - half, y - half);
+            char text[48];
+            std::snprintf(text, sizeof(text), "%s %.0fm", struct_name[kind], structure.dist);
+            TextOutA(dc, x + half + 4, y - 6, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
         }
@@ -2572,7 +2835,8 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             plot(e.pos.x, e.pos.z, px, py);
             const float ox = px - cx, oy = py - cy;
             if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
-            const int slot = e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4);
+            const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
+                             : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
             HBRUSH dot = CreateSolidBrush(role_slot_color(slot));
             RECT blip{static_cast<int>(px) - 3, static_cast<int>(py) - 3,
                       static_cast<int>(px) + 3, static_cast<int>(py) + 3};
@@ -3043,6 +3307,9 @@ static void esp_worker(Ctx* ui) {
     set_runtime(ui, pid, true, "ESP connected - syncing validated players", false);
     ULONGLONG last_chain_check = 0, last_pid_check = 0;
     ULONGLONG last_car_refresh = 0, last_loot_refresh = 0;
+    ULONGLONG last_struct_refresh = 0;
+    bool friend_key_down = false, clear_key_down = false;
+    uint32_t seen_mark_seq = 0, seen_clear_seq = 0;
     ULONGLONG last_menu_status_invalidate = 0;
     ULONGLONG perf_window_start = GetTickCount64();
     ULONGLONG last_work_ms = 0;
@@ -3077,8 +3344,10 @@ static void esp_worker(Ctx* ui) {
         }
         if (fresh.dict != chain.dict || fresh.world_entities != chain.world_entities) {
           player_cache = {};
-          work.cars.clear(); work.loot.clear();
-          last_car_refresh = last_loot_refresh = 0;
+          work.cars.clear(); work.loot.clear(); work.structures.clear();
+          last_car_refresh = last_loot_refresh = last_struct_refresh = 0;
+          for (auto& path : work.struct_paths) path = {};
+          for (auto& attempts : work.struct_attempts) attempts = 0;
         }
         chain = fresh; work.chain = fresh;
       }
@@ -3227,6 +3496,7 @@ static void esp_worker(Ctx* ui) {
           if (cached.character != p.addr) continue;
           e.nickname = cached.nickname;
           e.weapon = cached.weapon;
+          e.friend_of_mine = is_friend(work, cached.nickname, e.id);
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
         }
@@ -3264,6 +3534,27 @@ static void esp_worker(Ctx* ui) {
           loot.on = loot.dist <= work.loot_range_m;
         }
       } else { work.loot.clear(); last_loot_refresh = 0; }
+      if (work.show_buildings || work.show_security) {
+        // Houses do not move; two seconds is plenty and keeps the driver idle.
+        if (!last_struct_refresh || now - last_struct_refresh >= 2000) {
+          work.structures = snapshot_structures(work, cpos);
+          last_struct_refresh = now;
+        }
+        for (auto& structure : work.structures) {
+          const float dx = structure.pos.x - cpos.x;
+          const float dy = structure.pos.y - cpos.y;
+          const float dz = structure.pos.z - cpos.z;
+          structure.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          float depth = 0;
+          const bool ok = nzl::world_to_screen_loose(view, structure.pos, structure.sx,
+                                                     structure.sy, depth);
+          structure.behind = !ok;
+          structure.on = structure.dist <= work.loot_range_m;
+        }
+      } else {
+        work.structures.clear();
+        last_struct_refresh = 0;
+      }
       // Single geometry pass: who sits in a car, where the box is, where the aim
       // point is. All three use the same feet point, so they can never disagree -
       // which is what "бокс поднят" was.
@@ -3329,6 +3620,45 @@ static void esp_worker(Ctx* ui) {
           e.ay = e.hy + 4.0f;
         }
       }
+      // Friend list: F7 marks the player nearest the crosshair, F8 clears. The
+      // menu rows raise the same two requests, so both paths are one code path.
+      const bool f7_down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+      const bool f8_down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+      const bool menu_mark = work.friend_mark_seq != seen_mark_seq;
+      const bool menu_clear = work.friend_clear_seq != seen_clear_seq;
+      seen_mark_seq = work.friend_mark_seq;
+      seen_clear_seq = work.friend_clear_seq;
+      const bool want_mark = menu_mark || (f7_down && !friend_key_down);
+      const bool want_clear = menu_clear || (f8_down && !clear_key_down);
+      friend_key_down = f7_down;
+      clear_key_down = f8_down;
+      if (want_clear && !work.friends.empty()) {
+        work.friends.clear();
+        save_settings(work);
+      }
+      if (want_mark) {
+        const float mark_cx = work.width * 0.5f, mark_cy = work.height * 0.5f;
+        const RenderEnt* nearest = nullptr;
+        float nearest_d2 = 1.0e18f;
+        for (const auto& e : work.render) {
+          if (!e.on_screen || e.dist < 3.0f) continue;
+          const float dx = e.hx - mark_cx, dy = e.hy - mark_cy;
+          const float d2 = dx * dx + dy * dy;
+          if (d2 >= nearest_d2) continue;
+          nearest_d2 = d2;
+          nearest = &e;
+        }
+        // Shift+F7 is the undo: a wrong mark is otherwise only removable by
+        // editing the ini, since the overlay cannot click through the game.
+        const bool unmark = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool changed = nearest && (unmark ? remove_friend(work, nearest->nickname, nearest->id)
+                                                : add_friend(work, nearest->nickname, nearest->id));
+        if (changed) {
+          save_settings(work);
+          // Apply at once so the box is green (or normal again) on this frame.
+          for (auto& e : work.render) e.friend_of_mine = is_friend(work, e.nickname, e.id);
+        }
+      }
       int aim_key = kAimKeys[std::clamp(work.aim_key, 0, 3)];
       HWND foreground = GetForegroundWindow(); DWORD foreground_pid = 0;
       if (foreground) GetWindowThreadProcessId(foreground, &foreground_pid);
@@ -3349,6 +3679,7 @@ static void esp_worker(Ctx* ui) {
           if (e.dead) continue;                      // corpses are not aim targets
           if (!e.on_screen) continue;                // nothing behind the camera
           if (e.dist < 3.0f) continue;               // the owner's own body
+          if (e.friend_of_mine) continue;              // teammates are never targets
           if (work.aim_skip_vehicle && e.in_vehicle) continue;
           if (work.aim_visible_only &&
               (e.hx < 0 || e.hx > view.width || e.hy < 0 || e.hy > view.height)) continue;
@@ -3434,7 +3765,7 @@ static void esp_worker(Ctx* ui) {
                       basis.quaternion_axis_alignment);
       else
         std::snprintf(basis_status, sizeof(basis_status), "BASIS %s QA n/a", basis_source);
-      char status[1024];
+      char status[1280];
       if (measured_fps > 0.0)
         std::snprintf(status, sizeof(status),
                       "DATA %.1f/s | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/self/far/proj/edge %zu/%zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.1f%s VIEW %dx%d %s",
@@ -3467,21 +3798,25 @@ static void esp_worker(Ctx* ui) {
         const size_t used = std::strlen(status);
         // Role histogram: every box came out purple, so the role value either is
         // not 0..4 or the chain reads garbage. This line says which.
-        if (used + 160 < sizeof(status)) {
+        if (used + 320 < sizeof(status)) {
           int unknown = 0, roles[5] = {0, 0, 0, 0, 0};
           for (const auto& e : work.render) {
             if (e.role >= 0 && e.role <= 4) ++roles[e.role];
             else ++unknown;
           }
           const size_t at = std::strlen(status);
-          if (at + 160 < sizeof(status))
+          if (at + 320 < sizeof(status))
             std::snprintf(status + at, sizeof(status) - at,
-                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (items %u nodes %u box %u hide %u)",
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (items %u nodes %u box %u hide %u)\nBUILD %zu (house %u panel %u alarm %u detect %u) FRIENDS %zu (F7 mark / F8 clear)%s",
                           unknown, roles[0], roles[1], roles[2], roles[3], roles[4],
                           player_cache.entries.empty() ? -1 : player_cache.entries.front().role_raw,
                           work.foot_offset_m, work.cars.size(), work.loot.size(),
                           work.loot_dict_objects[0], work.loot_dict_objects[1],
-                          work.loot_dict_objects[2], work.loot_dict_objects[3]);
+                          work.loot_dict_objects[2], work.loot_dict_objects[3],
+                          work.structures.size(), work.struct_dict_objects[0],
+                          work.struct_dict_objects[1], work.struct_dict_objects[2],
+                          work.struct_dict_objects[3], work.friends.size(),
+                          work.friend_tag.empty() ? "" : " + tag"); 
         }
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))
@@ -3532,6 +3867,12 @@ static void esp_worker(Ctx* ui) {
       {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         ui->render = work.render; ui->loot = work.loot; ui->cars = work.cars;
+        ui->structures = work.structures;
+        // The friend list and the click counters are the worker's copy; the menu
+        // only reads them.
+        ui->friends = work.friends;
+        ui->friend_mark_seq = work.friend_mark_seq;
+        ui->friend_clear_seq = work.friend_clear_seq;
         ui->cam_fwd = work.cam_fwd; ui->cam_right = work.cam_right; ui->radar_cam = work.radar_cam;
         ui->attached_pid = pid; ui->esp_ready = true; ui->status = status;
         if (ui->dirty_valid && has_frame_bounds) {
