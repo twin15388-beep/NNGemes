@@ -94,6 +94,8 @@ struct Offsets {
   uint32_t role_index = 0;
   uint32_t loot_dictionary = 0;
   uint32_t loot_node_dictionary = 0;
+  uint32_t static_loot_dictionary = 0;
+  uint32_t hide_object_dictionary = 0;
   uint32_t loot_transform = 0;
   uint32_t loot_position_x = 0;
   uint32_t loot_position_y = 0;
@@ -205,6 +207,8 @@ struct Offsets {
         role_index(profile_offset32(p.optional_features.role_index)),
         loot_dictionary(profile_offset32(p.optional_features.loot_dictionary)),
         loot_node_dictionary(profile_offset32(p.optional_features.loot_node_dictionary)),
+        static_loot_dictionary(profile_offset32(p.optional_features.static_loot_dictionary)),
+        hide_object_dictionary(profile_offset32(p.optional_features.hide_object_dictionary)),
         loot_transform(profile_offset32(p.optional_features.loot_transform)),
         loot_position_x(profile_offset32(p.optional_features.loot_position_x)),
         loot_position_y(profile_offset32(p.optional_features.loot_position_y)),

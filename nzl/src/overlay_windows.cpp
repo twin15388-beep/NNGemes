@@ -148,6 +148,7 @@ static std::optional<std::wstring> read_string_data(
     return std::nullopt;
 
   std::wstring nickname;
+  std::wstring weapon;
   nickname.reserve(static_cast<size_t>(*length));
   if (*length == 0) return nickname;
   const size_t chars_bytes = static_cast<size_t>(*length) * sizeof(uint16_t);
@@ -188,7 +189,8 @@ struct RenderEnt {
   bool in_vehicle = false;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
-struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
+// 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
+struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; uint8_t kind = 0; };
 // Loot. The two live dictionaries are WorldEntitiesModel+0xA0
 // (RandomLootObjectModel, 19 in the owner's run) and +0xB0 (LootNodeModel, 59).
 // Neither model carries the transform directly - the probe found BoolData,
@@ -217,9 +219,11 @@ struct Ctx {
   // One path per dictionary: ground items (RandomLootObjectModel) and crates /
   // containers (LootNodeModel) do not share a layout, and one path resolved on
   // an item used to starve every container.
-  LootPath loot_paths[2]{};
-  uint32_t loot_path_attempts[2] = {0, 0};
-  uint32_t loot_dict_objects[2] = {0, 0};
+  LootPath loot_paths[4]{};
+  uint32_t loot_path_attempts[4] = {0, 0, 0, 0};
+  uint32_t loot_dict_objects[4] = {0, 0, 0, 0};
+  LootPath car_scan_path{};
+  uint32_t car_scan_attempts = 0;
   nzl::Vec3f cam_fwd{0, 0, 1}, cam_right{1, 0, 0}, radar_cam{};
   float fov = nzl::game_profile::kOwnerProfile26866884.assumed_vertical_fov_deg;
   int width = 1920, height = 1080;
@@ -505,6 +509,8 @@ struct PlayerCacheEntry {
   int32_t role_raw = -1;  // the unvalidated integer behind role, for reporting
   uint8_t role_text_state = 0;  // 0 = not scanned, 1 = scanned, 2 = hit
   int32_t role_text = -2;
+  std::wstring weapon;          // what the ItemInHandsModel says, if anything
+  uint8_t weapon_state = 0;
   uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
   std::wstring nickname;
   nzl::SkeletonSnapshot skeleton;
@@ -814,6 +820,39 @@ static bool looks_like_nickname(const std::wstring& text) {
     if (!letter && !digit && ch != L'_' && ch != L'-' && ch != L'.') return false;
   }
   return has_letter;
+}
+// ItemInHandsModel hangs off BattleCharacterModel at +0x170 in the owner's build
+// and carries the held item's strings. Confirmed for four characters in the
+// 2026-11-28 dump; the class name is checked before a single field is read, so a
+// moved offset costs nothing.
+static constexpr uint32_t kItemInHandsOffset = 0x170;
+static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
+  if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
+  for (auto& e : cache.entries) {
+    if (e.weapon_state || !nzl::plausible_ptr(e.character)) continue;
+    e.weapon_state = 1;
+    if (e.character > UINT64_MAX - kItemInHandsOffset) continue;
+    const auto hands = c.mem->ptr(e.character + kItemInHandsOffset);
+    if (!hands || !nzl::plausible_ptr(*hands)) continue;
+    if (!object_klass_name_is(*c.mem, *hands, c.off.il2cpp_class_name,
+                              "ItemInHandsModel", &c.class_name_cache))
+      continue;
+    std::wstring best;
+    for (uint32_t field = 0x10; field < 0x100; field += 8) {
+      if (*hands > UINT64_MAX - field) break;
+      const auto pointer = c.mem->ptr(*hands + field);
+      if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+      const auto text = read_system_string(*c.mem, *pointer, c.off);
+      if (!text) continue;
+      // Item names are words; ids are all digits, so only alphabetic strings win.
+      bool alphabetic = false;
+      for (wchar_t ch : *text)
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z')) { alphabetic = true; break; }
+      if (!alphabetic || text->size() < 2 || text->size() > 16) continue;
+      if (text->size() >= best.size()) best = *text;
+    }
+    e.weapon = best;
+  }
 }
 static void refresh_role_text(Ctx& c, PlayerCache& cache) {
   if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
@@ -1202,6 +1241,7 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     // Colours come from the description strings until the role enum is proven;
     // the scan runs once per character and never repeats.
     refresh_role_text(c, cache);
+    refresh_weapon_in_hands(c, cache);
     cache.last_meta_refresh = now;
   }
   if (c.show_skeleton &&
@@ -1295,13 +1335,21 @@ static LootPath resolve_loot_path(Ctx& c, uint64_t object,
 }
 static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
   std::vector<LootEnt> out;
-  if (!c.mem || !c.off.loot_dictionary ||
-      !nzl::plausible_ptr(c.chain.world_entities))
-    return out;
-  const uint32_t dictionaries[2] = {c.off.loot_dictionary, c.off.loot_node_dictionary};
-  for (int slot = 0; slot < 2; ++slot) {
+  if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
+  // Four kinds, four dictionaries, four layout searches. They were all found in
+  // the owner's deep dump of 2026-11-28:
+  //   +0xA0 RandomLootObjectModel (ground items), +0xB0 LootNodeModel,
+  //   +0x98 StaticLootObjectModel (crates, boxes), +0x1B0 HideObjectModel.
+  struct Source { uint32_t offset; uint8_t kind; };
+  const Source sources[4] = {
+      {c.off.loot_dictionary, 0},
+      {c.off.loot_node_dictionary, 1},
+      {c.off.static_loot_dictionary, 2},
+      {c.off.hide_object_dictionary, 3},
+  };
+  for (int slot = 0; slot < 4; ++slot) {
     c.loot_dict_objects[slot] = 0;
-    const uint32_t offset = dictionaries[slot];
+    const uint32_t offset = sources[slot].offset;
     if (!offset || c.chain.world_entities > UINT64_MAX - offset) continue;
     const auto dict = c.mem->ptr(c.chain.world_entities + offset);
     if (!dict || !nzl::plausible_ptr(*dict)) continue;
@@ -1322,6 +1370,9 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
     if (!c.loot_paths[slot].valid) continue;
     size_t failures = 0, resolved = 0;
     for (uint64_t object : objects) {
+      // A handful of samples is enough: one marker per object, and the radius
+      // filter below drops most of them anyway.
+      if (resolved >= 200) break;
       const auto position = loot_position_from(c, object, local, c.loot_paths[slot]);
       if (!position) { ++failures; continue; }
       const float dx = position->x - local.x;
@@ -1330,11 +1381,10 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
       LootEnt entity;
       entity.pos = *position;
       entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      entity.kind = sources[slot].kind;
       out.push_back(entity);
       ++resolved;
     }
-    // If most objects stopped resolving, the layout moved; drop this path so the
-    // next refresh finds it again.
     if (failures > resolved) c.loot_paths[slot] = {};
   }
   return out;
@@ -1421,6 +1471,33 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
     entity.pos = position;
     entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
     out.push_back(entity);
+  }
+  // The SDK transform chain (CarModel+0xC0 -> VehicleTransformModel, +0x38) is
+  // from a public dump and produced nothing in the owner's matches, so fall back
+  // to the same layout search the loot uses: project nothing, find the triple of
+  // floats that is a real place in this scene. Cars then work without that chain.
+  if (out.empty()) {
+    if (!c.car_scan_path.valid && c.car_scan_attempts < 4) {
+      for (uint64_t object : objects) {
+        c.car_scan_path = resolve_loot_path(c, object, local);
+        if (c.car_scan_path.valid) break;
+      }
+      c.car_scan_attempts = c.car_scan_path.valid ? 0 : c.car_scan_attempts + 1;
+    }
+    if (c.car_scan_path.valid) {
+      for (uint64_t object : objects) {
+        const auto position = loot_position_from(c, object, local, c.car_scan_path);
+        if (!position) continue;
+        const float dx = position->x - local.x;
+        const float dy = position->y - local.y;
+        const float dz = position->z - local.z;
+        CarEnt entity;
+        entity.pos = *position;
+        entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        out.push_back(entity);
+        if (out.size() >= 200) break;
+      }
+    }
   }
   return out;
 }
@@ -2401,6 +2478,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (g_ctx->show_armor && e.armor) text += L" ARM";
             if (g_ctx->show_hp && e.hp >= 0) text += L" HP" + std::to_wstring(e.hp);
+            if (!e.weapon.empty()) { text += L" ["; text += e.weapon; text += L"]"; }
             if (e.in_vehicle) text += L" [car]";
             SIZE text_size{};
             GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &text_size);
@@ -2432,15 +2510,20 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_ctx->show_loot) {
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-          SetTextColor(dc, RGB(255, 226, 130));
           for (auto& loot : g_ctx->loot) {
             if (!loot.on || loot.behind) continue;
+            // Kinds: 0 loot, 1 node/container, 2 crate/box, 3 hiding place.
+            static const COLORREF kind_colour[4] = {RGB(255, 226, 130), RGB(150, 220, 255),
+                                                    RGB(255, 170, 90), RGB(180, 255, 200)};
+            static const char* kind_name[4] = {"LOOT", "NODE", "BOX", "HIDE"};
+            SetTextColor(dc, kind_colour[loot.kind < 4 ? loot.kind : 0]);
             const int x = static_cast<int>(loot.sx), y = static_cast<int>(loot.sy);
             // Diamond, like a ground item marker rather than another box.
             MoveToEx(dc, x, y - 5, nullptr); LineTo(dc, x + 5, y);
             LineTo(dc, x, y + 5); LineTo(dc, x - 5, y); LineTo(dc, x, y - 5);
             char text[64];
-            std::snprintf(text, sizeof(text), "%.0fm", loot.dist);
+            std::snprintf(text, sizeof(text), "%s %.0fm",
+                          kind_name[loot.kind < 4 ? loot.kind : 0], loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
@@ -3140,6 +3223,7 @@ static void esp_worker(Ctx* ui) {
         for (const auto& cached : player_cache.entries) {
           if (cached.character != p.addr) continue;
           e.nickname = cached.nickname;
+          e.weapon = cached.weapon;
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
         }
@@ -3347,7 +3431,7 @@ static void esp_worker(Ctx* ui) {
                       basis.quaternion_axis_alignment);
       else
         std::snprintf(basis_status, sizeof(basis_status), "BASIS %s QA n/a", basis_source);
-      char status[768];
+      char status[1024];
       if (measured_fps > 0.0)
         std::snprintf(status, sizeof(status),
                       "DATA %.1f/s | PAINT %.1f/s | WORK %llums\n%s | ROSTER %zu POS %zu DRAW %zu | SKEL %s\nCULLED dead/self/far/proj/edge %zu/%zu/%zu/%zu/%zu | RD-FAIL %zu | CAM-FAIL %llu/%llu/%llu | FOV %.1f%s VIEW %dx%d %s",
@@ -3380,20 +3464,21 @@ static void esp_worker(Ctx* ui) {
         const size_t used = std::strlen(status);
         // Role histogram: every box came out purple, so the role value either is
         // not 0..4 or the chain reads garbage. This line says which.
-        if (used + 120 < sizeof(status)) {
+        if (used + 160 < sizeof(status)) {
           int unknown = 0, roles[5] = {0, 0, 0, 0, 0};
           for (const auto& e : work.render) {
             if (e.role >= 0 && e.role <= 4) ++roles[e.role];
             else ++unknown;
           }
           const size_t at = std::strlen(status);
-          if (at + 120 < sizeof(status))
+          if (at + 160 < sizeof(status))
             std::snprintf(status + at, sizeof(status) - at,
-                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (%u/%u)",
+                          "\nROLES unknown %d settler %d robber %d cop %d citizen %d prisoner %d | raw %d | FEET %.2f m | CARS %zu LOOT %zu (items %u nodes %u box %u hide %u)",
                           unknown, roles[0], roles[1], roles[2], roles[3], roles[4],
                           player_cache.entries.empty() ? -1 : player_cache.entries.front().role_raw,
                           work.foot_offset_m, work.cars.size(), work.loot.size(),
-                          work.loot_dict_objects[0], work.loot_dict_objects[1]);
+                          work.loot_dict_objects[0], work.loot_dict_objects[1],
+                          work.loot_dict_objects[2], work.loot_dict_objects[3]);
         }
         const size_t used2 = std::strlen(status);
         if (used2 + 96 < sizeof(status))

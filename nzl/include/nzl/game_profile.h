@@ -141,6 +141,12 @@ struct OptionalFeatureOffsets {
   OffsetValue role_index{};
   OffsetValue loot_dictionary{};
   OffsetValue loot_node_dictionary{};
+  // Crates and boxes, and the world objects a player can hide inside (trash
+  // bin, wardrobe, toilet). Both were found in the owner's deep dump of
+  // 2026-11-28: WorldEntitiesModel+0x098 StaticLootObjectModel and +0x1B0
+  // HideObjectModel, 5 and 130 objects in that match.
+  OffsetValue static_loot_dictionary{};
+  OffsetValue hide_object_dictionary{};
   OffsetValue loot_transform{};
   OffsetValue loot_position_x{};
   OffsetValue loot_position_y{};
@@ -291,6 +297,8 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x18, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
       offset(0xA0, Evidence::OwnerFingerprint, "owner live WorldEntitiesModel sweep: +0xA0 holds a 19-entry dictionary of RandomLootObjectModel; the SDK's 0x38 is an empty dictionary in this build"),
       offset(0xB0, Evidence::OwnerFingerprint, "owner live WorldEntitiesModel sweep: +0xB0 holds a 59-entry dictionary of LootNodeModel"),
+      offset(0x98, Evidence::OwnerFingerprint, "owner deep dump 2026-11-28: WorldEntitiesModel+0x98 -> StaticLootObjectModel (crates/boxes), 5 objects in that match"),
+      offset(0x1B0, Evidence::OwnerFingerprint, "owner deep dump 2026-11-28: WorldEntitiesModel+0x1B0 -> HideObjectModel (hiding places), 130 objects in that match"),
       offset(0x20, Evidence::SingleSource, "owner SDK dump, build 26866884; loot transform not live-verified"),
       {}, {}, {},  // loot coordinate members are unknown; leave the feature gated off
       offset(0x60, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; WorldEntitiesModel._cars"),
