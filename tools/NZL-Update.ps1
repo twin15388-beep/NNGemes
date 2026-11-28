@@ -72,4 +72,4 @@ if ($LASTEXITCODE -ne 0) {
 }
 $newHead = (& git rev-parse --short HEAD 2>&1)
 Write-Nzl "Готово: $head -> $newHead"
-Write-Nzl "Дальше: .\NZL.bat build, перезагрузка, .\NZL.bat load, игра, .\NZL.bat overlay"
+Write-Nzl "Дальше: .\NZL.bat build, потом .\NZL.bat doctor - он скажет, нужен ли load"

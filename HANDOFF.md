@@ -1723,3 +1723,18 @@ Windows-чекауте, а LF-блоб здесь ни на что не влия
 
 Макет проверен отрисовкой в PNG (`docs/menu-layout-preview.png`), потому что
 GDI-код в песочнице не собрать.
+
+## C2672 в `set_slider_from_x` и линт на LONG/int (2026-11-28)
+
+Сборка у владельца упала: `std::max(row.right - 4 - row.left, 1)` — на Linux
+`LONG` это `int`, на Windows x64 `LONG` это `long`, и MSVC не выводит шаблон
+(C2672 + C2737). Исправлено на
+`std::max(static_cast<int>(row.right - row.left) - 4, 1)`.
+
+Чтобы это не повторялось, добавлен `tools/check_win_types.py`: ищет
+`std::max/min/clamp`, где член `RECT` (LONG) смешан с целочисленным литералом
+без `static_cast`. Запускать вместе с остальными гейтами; печатает
+`WIN_TYPES_OK`.
+
+`NZL-Update.ps1` больше не советует перезагрузку после обновления: «Дальше:
+`build`, потом `doctor`».

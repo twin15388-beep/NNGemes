@@ -1599,7 +1599,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
 static void set_slider_from_x(Ctx& c, const MenuOption& item, int x, const RECT& row) {
   float lo = item.minv, hi = item.maxv;
   const int track_left = row.left;
-  const int track_width = std::max(row.right - 4 - row.left, 1);
+  const int track_width = std::max(static_cast<int>(row.right - row.left) - 4, 1);
   float t = (float)(x - track_left) / (float)track_width;
   t = std::clamp(t, 0.0f, 1.0f);
   float value = lo + t * (hi - lo);
