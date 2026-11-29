@@ -98,6 +98,26 @@ if ($cmakeCommand) {
     Write-Nzl "CTest skipped because CMake is unavailable."
 }
 
+# 4/4: the single shareable file. The owner asked for "one file to send to
+# somebody" and then could not find it, because packaging was a separate verb he
+# had to know about. Now every successful build leaves NZL-Studio.bat in the
+# project root and says so.
+if ($overallExit -eq 0) {
+    Write-Nzl "4/4 one-file package (NZL-Studio.bat)..."
+    $packageScript = Join-Path $root "tools\NZL-Package.ps1"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $packageScript
+    $packageExit = $LASTEXITCODE
+    $oneFile = Join-Path $root "NZL-Studio.bat"
+    if ($packageExit -eq 0 -and (Test-Path $oneFile)) {
+        $oneMb = [math]::Round((Get-Item $oneFile).Length / 1MB, 2)
+        Write-Nzl "ONE FILE: $oneFile ($oneMb MB) - send this single file to another PC."
+    } else {
+        Write-Nzl "one-file package NOT built (exit=$packageExit). Usual cause: kdmapper.exe is missing."
+        Write-Nzl "Get it once with:  .\NZL.bat getkdmapper   then rerun  .\NZL.bat build"
+        # Packaging is a convenience, not part of the build contract.
+    }
+}
+
 if ($overallExit -eq 0) {
     Write-Nzl "Build workflow exit=0. Build and host tests passed; this script did not load the driver."
 } else {

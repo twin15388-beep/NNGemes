@@ -345,6 +345,11 @@ struct Ctx {
   // 0 vertical, 1 horizontal, 2 square - see the block that builds the view.
   // F6 cycles it live; the value is saved, so a restart keeps the right one.
   int fov_mode = 1;
+  // Bumped whenever a measured default changes meaning. An ini written by an
+  // older build never receives a new default on its own - the owner's file still
+  // said head_height=2.05 - so a bump rewrites the geometry once and records
+  // that it did.
+  int settings_rev = 0;
   bool role_colors = true;
   bool box_corners = false;
   bool aim_random = true;
@@ -1849,6 +1854,29 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     }
     std::memcpy(local.data(), buffer.data(), n * sizeof(RigTrs));
     std::memcpy(parent.data(), buffer.data() + n * sizeof(RigTrs), n * 4);
+    {
+      // "anchor=0/1 span=0.00" over and over says the rig read produced a single
+      // joint, which means the hierarchy header or the parent table is not what
+      // the SDK dump promised. This prints both so the next step is not a guess.
+      static ULONGLONG last_raw_log = 0;
+      const ULONGLONG now_ms = GetTickCount64();
+      if (!last_raw_log || now_ms - last_raw_log >= 10000) {
+        last_raw_log = now_ms;
+        int in_range = 0;
+        int roots = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+          const int32_t p = parent[i];
+          if (p < 0 || static_cast<uint32_t>(p) >= n || static_cast<uint32_t>(p) > i) ++roots;
+          else ++in_range;
+        }
+        log_line("[rigraw] #%d n=%u head_index=%d parents=%d,%d,%d,%d roots=%d "
+                 "chained=%d local0=(%.2f,%.2f,%.2f)\n",
+                 e.id, n, head_index ? *head_index : -1,
+                 n > 0 ? parent[0] : -1, n > 1 ? parent[1] : -1, n > 2 ? parent[2] : -1,
+                 n > 3 ? parent[3] : -1, roots, in_range, static_cast<double>(local[0].pos[0]),
+                 static_cast<double>(local[0].pos[1]), static_cast<double>(local[0].pos[2]));
+      }
+    }
     std::vector<nzl::Vec3f> world(n);
     std::vector<float> world_rot(n * 4);
     std::vector<uint8_t> good(n, 0);
@@ -2333,7 +2361,9 @@ static void dump_tree(Ctx& c, uint64_t object, int depth, int max_depth) {
   }
 }
 static void dump_loot_object(Ctx& c, uint64_t object) {
-  dump_tree(c, object, 0, 2);
+  // Three levels: at depth two the live dumps showed only the entity model and a
+  // count string ("4"), and the item name is below that.
+  dump_tree(c, object, 0, 3);
 }
 // Every transformed world object in this build carries a PositionModel child,
 // and the vector at its +0x10 is the object's place on the map: in the owner's
@@ -2403,6 +2433,7 @@ static void note_snapshot_pass(const char* lane, bool partial, ULONGLONG ms) {
 // Loot names never change for an object, and resolving one costs a scan of the
 // object plus one level of children; the same hundred objects were rescanned
 // every two seconds. The cache is keyed by address with a generous lifetime.
+static void loot_label_from(Ctx& c, uint64_t object, char (&out)[20]);
 static void loot_name_cached(Ctx& c, uint64_t object, char (&out)[20]) {
   const ULONGLONG now = GetTickCount64();
   const auto found = c.loot_name_cache.find(object);
@@ -2413,11 +2444,54 @@ static void loot_name_cached(Ctx& c, uint64_t object, char (&out)[20]) {
     }
     c.loot_name_cache.erase(found);
   }
-  loot_name_from(c, object, out);
+  loot_label_from(c, object, out);
   if (out[0]) {
     if (c.loot_name_cache.size() > 2048) c.loot_name_cache.clear();
     c.loot_name_cache.emplace(object, std::make_pair(std::string(out), now));
   }
+}
+// The dictionaries are not a list of items: the live dump shows
+// RandomLootEntityModel, LootNodeEntityModel, PointOfInterestEntityModel and
+// AreasInteractStaticEntityModel, and only a quarter of them carry an id string.
+// So the label is built from what is really there - the entity model that names
+// the object, plus the count held as a primitive string at +0x20 -> +0x10.
+static void loot_label_from(Ctx& c, uint64_t object, char (&out)[20]) {
+  out[0] = '\0';
+  loot_name_from(c, object, out);
+  if (out[0]) return;
+  if (!c.mem || !nzl::plausible_ptr(object)) return;
+  const char* tag = nullptr;
+  if (object <= UINT64_MAX - 0x30) {
+    const auto model = c.mem->ptr(object + 0x30);
+    if (model && nzl::plausible_ptr(*model)) {
+      const auto klass = read_klass_name(*c.mem, *model, c.off.il2cpp_class_name);
+      if (klass) {
+        if (*klass == "RandomLootEntityModel") tag = "ITEM";
+        else if (*klass == "LootNodeEntityModel") tag = "NODE";
+        else if (*klass == "PointOfInterestEntityModel") tag = "POI";
+        else if (*klass == "AreasInteractStaticEntityModel") tag = "ZONE";
+      }
+    }
+  }
+  char count[8]{};
+  if (object <= UINT64_MAX - 0x20) {
+    const auto holder = c.mem->ptr(object + 0x20);
+    if (holder && nzl::plausible_ptr(*holder) && *holder <= UINT64_MAX - 0x10) {
+      const auto value = c.mem->ptr(*holder + 0x10);
+      if (value && nzl::plausible_ptr(*value)) {
+        const auto text = read_system_string(*c.mem, *value, c.off);
+        if (text && text->size() > 0 && text->size() < 5) {
+          bool digits = true;
+          for (wchar_t ch : *text)
+            if (ch < L'0' || ch > L'9') { digits = false; break; }
+          if (digits) narrow_text(*text, count, sizeof(count));
+        }
+      }
+    }
+  }
+  if (tag && count[0]) std::snprintf(out, sizeof(out), "%s x%s", tag, count);
+  else if (tag) std::snprintf(out, sizeof(out), "%s", tag);
+  else if (count[0]) std::snprintf(out, sizeof(out), "x%s", count);
 }
 static std::optional<nzl::Vec3f> position_from_child_model(Ctx& c, uint64_t object,
                                                            const nzl::Vec3f& local,
@@ -3072,10 +3146,10 @@ static void save_settings(Ctx& c) {
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nshoulder_half=%.3f\nloot_range=%.0f\n",
                c.foot_offset_m, static_cast<double>(c.shoulder_half_m), c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
                static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
-               static_cast<double>(c.eye_offset_m), c.role_colors,
+               static_cast<double>(c.eye_offset_m), c.settings_rev, c.role_colors,
                c.box_corners, c.aim_random, c.aim_skip_vehicle,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
@@ -3141,6 +3215,8 @@ static void load_settings(Ctx& c) {
     else if (k == "proj_scale_y") c.proj_scale_y = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "cam_lead_frames") c.cam_lead_frames = (int)std::clamp((float)val, 0.0f, 3.0f);
     else if (k == "eye_offset_m") c.eye_offset_m = std::clamp((float)val, -4.0f, 4.0f);
+    else if (k == "settings_rev") c.settings_rev = (int)val;
+    else if (k == "shoulder_half") c.shoulder_half_m = std::clamp((float)val, 0.12f, 0.70f);
     else if (k == "role_colors") c.role_colors = val != 0;
     else if (k == "box_corners") c.box_corners = val != 0;
     else if (k == "aim_random") c.aim_random = val != 0;
@@ -3170,6 +3246,19 @@ static void load_settings(Ctx& c) {
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
   std::fclose(f);
+  // Revision 2 is the first build whose box geometry was measured against a
+  // screenshot instead of guessed, and the owner's ini still carried the old
+  // 1.80/0.36 values because an ini always wins over a default. One rewrite, and
+  // the numbers he sees from now on are the measured ones.
+  if (c.settings_rev < 2) {
+    c.head_height_m = 2.47f;
+    c.foot_offset_m = -0.45f;
+    c.shoulder_half_m = 0.26f;
+    c.fov_mode = 1;
+    c.settings_rev = 2;
+    log_line("[settings] revision 2: box height and shoulder width set to the "
+             "measured values (head 2.47, foot -0.45, shoulder 0.26)\n");
+  }
 }
 static HWND g_game_wnd = nullptr;
 static Ctx* g_ctx = nullptr;
@@ -4215,9 +4304,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             char text[64];
             // The object's own id string ("LOCKPICK 1", "MEDKIT 2") beats a
             // generic "LOOT": that is what the owner kept asking for.
-            std::snprintf(text, sizeof(text), "%s%s%s %.0fm",
-                          kind_name[loot.kind < 4 ? loot.kind : 0],
-                          loot.name[0] ? " " : "", loot.name, loot.dist);
+            std::snprintf(text, sizeof(text), "%s %.0fm",
+                          loot.name[0] ? loot.name : kind_name[loot.kind < 4 ? loot.kind : 0],
+                          loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
@@ -5302,10 +5391,10 @@ static void esp_worker(Ctx* ui) {
               for (const auto& loot : work.loot) {
                 if (!loot.addr) continue;
                 if (loot.name[0]) {
-                  if (named >= 3) continue;
+                  if (named >= 1) continue;
                   ++named;
                 } else {
-                  if (unnamed >= 3) continue;
+                  if (unnamed >= 2) continue;
                   ++unnamed;
                 }
                 dump_loot_object(work, loot.addr);
