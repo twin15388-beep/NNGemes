@@ -103,16 +103,16 @@ if ($cmakeCommand) {
 # had to know about. Now every successful build leaves NZL-Studio.bat in the
 # project root and says so.
 if ($overallExit -eq 0) {
-    Write-Nzl "4/4 one-file package (NZL-Studio.bat)..."
+    Write-Nzl "4/4 one-file package (NZL-Studio.exe)..."
     $packageScript = Join-Path $root "tools\NZL-Package.ps1"
     & powershell -NoProfile -ExecutionPolicy Bypass -File $packageScript
     $packageExit = $LASTEXITCODE
-    $oneFile = Join-Path $root "NZL-Studio.bat"
+    $oneFile = Join-Path $root "NZL-Studio.exe"
     if ($packageExit -eq 0 -and (Test-Path $oneFile)) {
         $oneMb = [math]::Round((Get-Item $oneFile).Length / 1MB, 2)
         Write-Nzl "ONE FILE: $oneFile ($oneMb MB) - send this single file to another PC."
     } else {
-        Write-Nzl "one-file package NOT built (exit=$packageExit). Usual cause: kdmapper.exe is missing."
+        Write-Nzl "one-file package NOT built (exit=$packageExit). Usual cause: kdmapper.exe or nzl_launcher.exe is missing."
         Write-Nzl "Get it once with:  .\NZL.bat getkdmapper   then rerun  .\NZL.bat build"
         # Packaging is a convenience, not part of the build contract.
     }

@@ -23,13 +23,13 @@ if errorlevel 1 (echo     driver:  NOT loaded) else (echo     driver:  loaded)
 tasklist /FI "IMAGENAME eq ROB RUN.exe" /NH 2>nul | find /I "ROB RUN.exe" >nul
 if errorlevel 1 (echo     game:    closed) else (echo     game:    running)
 if exist "build-nzl\Release\nzl_overlay.exe" (echo     overlay: built) else (echo     overlay: NOT built - option 4)
-if exist "NZL-Studio.bat" (echo     one file: NZL-Studio.bat ready) else (echo     one file: not built - option 5)
+if exist "NZL-Studio.exe" (echo     one file: NZL-Studio.exe ready) else (echo     one file: not built - option 5)
 echo   ---------------------------------------------------------------
 echo     1  PLAY - open the game through Steam and start the overlay
 echo     2  Overlay only (game already running)
 echo     3  Load the driver (game must be CLOSED)
 echo     4  Build everything (driver + apps + tests)
-echo     5  Build the one file for another PC (NZL-Studio.bat)
+echo     5  Build the one file for another PC (NZL-Studio.exe)
 echo     6  Doctor - environment check
 echo     7  Report - full report
 echo     8  Collect - files to send

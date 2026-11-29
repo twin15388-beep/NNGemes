@@ -17,4 +17,5 @@ dropbox/
 
 # Однофайловая сборка (tools\NZL-Package.ps1) - артефакт, не коммит
 NZL-Studio.bat
+NZL-Studio.exe
 build-nzl/
