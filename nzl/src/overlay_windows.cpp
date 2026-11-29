@@ -362,11 +362,15 @@ struct Ctx {
   // head_height 2.47 - the old 1.80 put the top of the box at the shoulders,
   // which is what "он опускается" described. Same shot: the shoulders span 0.52,
   // not 0.72, so the box was a third too wide.
-  float head_height_m = 2.47f;
+  // Revision 3, asked for by the owner: the feet point is the model position
+  // itself (foot_offset 0). At -0.45 some models were pushed below the ground,
+  // which is the "у некоторых багается вниз" he kept seeing, and at 0 the rest
+  // sat right. The head is 2.02 above that point, measured on the screenshot.
+  float head_height_m = 2.02f;
   float shoulder_half_m = 0.26f;
   // The entity position is not on the ground: the owner's boxes floated about
   // 0.45 m above the feet. Negative moves the whole box down.
-  float foot_offset_m = -0.45f;
+  float foot_offset_m = 0.0f;
   float loot_range_m = 200.0f;  // world items and cars, separate from players
   float aim_react_ms = 120.0f;
   float aim_jitter_px = 3.0f;
@@ -3250,14 +3254,16 @@ static void load_settings(Ctx& c) {
   // screenshot instead of guessed, and the owner's ini still carried the old
   // 1.80/0.36 values because an ini always wins over a default. One rewrite, and
   // the numbers he sees from now on are the measured ones.
-  if (c.settings_rev < 2) {
-    c.head_height_m = 2.47f;
-    c.foot_offset_m = -0.45f;
+  if (c.settings_rev < 3) {
+    // Revision 3 is what the owner asked for after using revision 2: the feet
+    // point is the model position itself, the head sits 2.02 above it.
+    c.head_height_m = 2.02f;
+    c.foot_offset_m = 0.0f;
     c.shoulder_half_m = 0.26f;
     c.fov_mode = 1;
-    c.settings_rev = 2;
-    log_line("[settings] revision 2: box height and shoulder width set to the "
-             "measured values (head 2.47, foot -0.45, shoulder 0.26)\n");
+    c.settings_rev = 3;
+    log_line("[settings] revision 3: foot offset 0, head height 2.02, shoulder "
+             "half 0.26 (measured)\n");
   }
 }
 static HWND g_game_wnd = nullptr;
@@ -3633,14 +3639,24 @@ struct MenuSectionBox {
 };
 struct MenuLayout {
   int page = -1;
+  int scroll = 0;
   RECT rows[40]{};
   MenuSectionBox boxes[10]{};
   int box_count = 0;
+  int content_bottom = 0;  // last card's bottom before scrolling
 };
+// The window is 860 high and the option list is longer than the space left under
+// the header, so the bottom of the list was simply unreachable: "некоторые
+// функции не могу увидеть". One scroll offset, applied to the layout itself, so
+// drawing and hit-testing keep reading the same rectangles.
+static MenuLayout g_menu_raw;
 static MenuLayout g_menu_layout;
-static const MenuLayout& menu_layout(int page) {
-  if (g_menu_layout.page == page) return g_menu_layout;
-  MenuLayout fresh;
+static int g_menu_scroll = 0;
+static int g_menu_max_scroll = 0;
+static constexpr int kMenuScrollStep = kRowH * 2;
+static MenuLayout& menu_layout_build(int page) {
+  MenuLayout& fresh = g_menu_raw;
+  fresh = MenuLayout{};
   fresh.page = page;
   size_t count = 0;
   const MenuOption* items = page_options(page, count);
@@ -3676,7 +3692,31 @@ static const MenuLayout& menu_layout(int page) {
     col_y[col] = box.bottom + kSectionGap;
     index = next;
   }
-  g_menu_layout = fresh;
+  fresh.content_bottom = std::max(col_y[0], col_y[1]) - kSectionGap;
+  return fresh;
+}
+static const MenuLayout& menu_layout(int page) {
+  if (g_menu_raw.page != page) {
+    menu_layout_build(page);
+    g_menu_scroll = 0;
+  }
+  // The list may not scroll past its last card.
+  const int view_bottom = kMenuHeight - 24;
+  g_menu_max_scroll = std::max(0, g_menu_raw.content_bottom - view_bottom);
+  if (g_menu_scroll > g_menu_max_scroll) g_menu_scroll = g_menu_max_scroll;
+  if (g_menu_scroll < 0) g_menu_scroll = 0;
+  if (g_menu_layout.page == page && g_menu_layout.scroll == g_menu_scroll)
+    return g_menu_layout;
+  g_menu_layout = g_menu_raw;
+  g_menu_layout.scroll = g_menu_scroll;
+  for (auto& row : g_menu_layout.rows) {
+    row.top -= g_menu_scroll;
+    row.bottom -= g_menu_scroll;
+  }
+  for (auto& box : g_menu_layout.boxes) {
+    box.top -= g_menu_scroll;
+    box.bottom -= g_menu_scroll;
+  }
   return g_menu_layout;
 }
 static RECT option_rect(int page, size_t index) {
@@ -3923,6 +3963,8 @@ static void draw_menu(HDC dc, const RECT& client, const Ctx& c) {
   size_t option_count = 0;
   const MenuOption* options = page_options(c.menu_tab, option_count);
   const MenuLayout& layout = menu_layout(c.menu_tab);
+  const int saved_clip = SaveDC(dc);
+  IntersectClipRect(dc, kSidebarWidth, kRowsTop - 24, kMenuWidth, kMenuHeight - 8);
   for (int box_index = 0; box_index < layout.box_count; ++box_index) {
     const MenuSectionBox& box = layout.boxes[box_index];
     fill_round_rect(dc, RECT{box.left, box.top, box.right, box.bottom}, kUiCard,
@@ -3943,6 +3985,21 @@ static void draw_menu(HDC dc, const RECT& client, const Ctx& c) {
       if (option_index >= option_count) break;
       draw_menu_option(dc, c, options[option_index], option_index, f_body, f_small, f_small);
     }
+  }
+  RestoreDC(dc, saved_clip);
+  // Scrollbar: only when there is something below the fold, so the owner can see
+  // that the list continues instead of guessing.
+  if (g_menu_max_scroll > 0) {
+    const int track_top = kRowsTop - 16;
+    const int track_bottom = kMenuHeight - 20;
+    const int track_h = track_bottom - track_top;
+    RECT track{kMenuWidth - 14, track_top, kMenuWidth - 8, track_bottom};
+    fill_round_rect(dc, track, RGB(18, 22, 28), RGB(30, 38, 46), 3);
+    const int thumb_h = std::max(40, track_h * (track_h) / (track_h + g_menu_max_scroll));
+    const int thumb_y = track_top + (track_h - thumb_h) * g_menu_scroll /
+                                        std::max(1, g_menu_max_scroll);
+    RECT thumb{track.left, thumb_y, track.right, thumb_y + thumb_h};
+    fill_round_rect(dc, thumb, RGB(196, 92, 236), RGB(196, 92, 236), 3);
   }
 
   // --- status strip ------------------------------------------------------
@@ -4290,8 +4347,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_ctx->show_loot) {
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          // Four hundred objects live in the loot dictionaries; drawing every
+          // one of them means four hundred GDI diamonds and labels per frame.
+          // The nearest ones are what matters, so the count is capped.
+          int loot_drawn = 0;
           for (auto& loot : g_ctx->loot) {
             if (!loot.on || loot.behind) continue;
+            if (++loot_drawn > 64) break;
             // Kinds: 0 loot, 1 node/container, 2 crate/box, 3 hiding place.
             static const COLORREF kind_colour[4] = {RGB(255, 226, 130), RGB(150, 220, 255),
                                                     RGB(255, 170, 90), RGB(180, 255, 200)};
@@ -4528,6 +4590,16 @@ static LRESULT CALLBACK menu_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (bitmap) DeleteObject(bitmap);
     if (buffer) DeleteDC(buffer);
     EndPaint(h, &ps);
+    return 0;
+  }
+  if (msg == WM_MOUSEWHEEL) {
+    // Three rows per notch, like any list; the layout clamps the offset, so
+    // scrolling past the end simply stops.
+    const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+    if (delta != 0) {
+      g_menu_scroll -= (delta > 0 ? 1 : -1) * kMenuScrollStep * 3;
+      InvalidateRect(h, nullptr, FALSE);
+    }
     return 0;
   }
   if (msg == WM_LBUTTONDOWN) {
@@ -5195,10 +5267,14 @@ static void esp_worker(Ctx* ui) {
         float fx, fy, fd, hx, hy, hd;
         float head_m = std::clamp(work.head_height_m, 1.2f, 3.4f);
         // The model's own rig beats any constant: its vertical span is the body.
+        // Only a rig that actually resolved into a body may set the height: a
+        // half-read hierarchy produced spans like 1.3 and made single players'
+        // boxes collapse ("у некоторых багается вниз"). A real body is 2 to 3
+        // long units and has more than twenty joints.
         for (const auto& cached : player_cache.entries) {
           if (cached.character != p.addr) continue;
           const float span = cached.rig_y_max - cached.rig_y_min;
-          if (span > 1.2f && span < 3.6f) head_m = span;
+          if (cached.rig_world.size() >= 20 && span > 1.8f && span < 3.2f) head_m = span;
           break;
         }
         // The reported position is not on the ground - the owner's screenshots
@@ -5652,14 +5728,14 @@ static void esp_worker(Ctx* ui) {
             best_d2 = d2;
             chosen = static_cast<int>(i);
           }
-          // While the reticle is on this target, stay on the same body point
-          // unless another point is clearly (30% radius) closer.
+          // "Nearest" captures ONE body point and keeps it: the old version
+          // re-chose whichever point was closest each frame with a 30% tolerance,
+          // so the reticle slid from chest to head to pelvis while the trigger
+          // was held. It now stays on the captured point until the target is lost
+          // or the key is released (aim_state is cleared then).
           if (aim_state.target == e.id && aim_state.point >= 0 &&
               aim_state.point < static_cast<int>(e.point_count)) {
-            const float px = e.point_x[aim_state.point] - cross_x;
-            const float py = e.point_y[aim_state.point] - cross_y;
-            const float held_d2 = px * px + py * py;
-            if (held_d2 <= best_d2 * 1.69f) chosen = aim_state.point;
+            chosen = aim_state.point;
           }
         }
         e.point_pick = static_cast<int8_t>(chosen);
@@ -5679,7 +5755,7 @@ static void esp_worker(Ctx* ui) {
       // field of view and the vertical anchor exactly: the projected box can be
       // compared against the character in the picture, which no amount of
       // guessing inside the overlay can replace.
-      if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 2000))) {
+      if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 4000))) {
         last_diag = now;
         size_t role_hist[6] = {};
         for (const auto& e : work.render) {
@@ -6104,6 +6180,12 @@ static void enable_dpi_awareness() {
 }
 int main() {
   enable_dpi_awareness();
+  // The worker paces itself with Sleep(16 - cycle). Windows' default timer
+  // granularity is 15.6 ms, so that call rounded up to a full tick and the whole
+  // loop ran at ~32 Hz instead of 60: boxes and the aim moved in visible steps,
+  // which reads exactly as "лаги". One millisecond granularity makes the sleep
+  // mean what it says.
+  timeBeginPeriod(1);
   open_overlay_log();
   SetUnhandledExceptionFilter(overlay_crash_filter);
   std::set_terminate(overlay_terminate_handler);
@@ -6235,6 +6317,7 @@ int main() {
   if (worker.joinable()) worker.join();
   if (ctx.menu_wnd && IsWindow(ctx.menu_wnd)) DestroyWindow(ctx.menu_wnd);
   if (ctx.overlay_wnd && IsWindow(ctx.overlay_wnd)) DestroyWindow(ctx.overlay_wnd);
+  timeEndPeriod(1);
   log_line("[exit] overlay closed normally; settings saved\n");
   if (g_overlay_log) {
     std::fflush(g_overlay_log);
