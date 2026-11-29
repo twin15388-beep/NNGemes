@@ -395,6 +395,11 @@ struct Ctx {
   // a calibration knob on purpose: how far behind the camera really is cannot be
   // read out of the process, only compared against the picture.
   int cam_lead_frames = 0;
+  // Metres along the view direction to move the ray origin. The camera object can
+  // sit behind the point the picture is drawn from, and a constant offset of that
+  // kind changes a body's projected height with distance: right far away, sliding
+  // down as you walk up to somebody. 0 = project from the camera exactly.
+  float eye_offset_m = 0.0f;
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
   int aim_bone = 3;   // 0 Head 1 Chest 2 Pelvis 3 nearest body point
   int aim_key = 0;    // index into kAimKeys
@@ -2239,6 +2244,72 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
     if (scan_fields(child, 0x60)) return;
   }
 }
+// A short, log-safe copy of a UTF-16 string: names and keys only, no quotes.
+static void narrow_text(const std::wstring& text, char* out, size_t size) {
+  size_t written = 0;
+  for (wchar_t ch : text) {
+    if (written + 1 >= size) break;
+    const wchar_t plain = ch < 128 ? ch : L'?';
+    out[written++] = static_cast<char>(plain);
+  }
+  out[written] = '\0';
+}
+// What a loot object really contains, printed once per session. The names the
+// overlay draws come from a string scan over the first window, and the
+// 2026-11-29 run shows what that costs: a quarter of the objects came out as
+// "ARMOR" and three quarters had no name at all. This dumps the actual layout -
+// each child model's class, every string inside it, and a few small integers -
+// so the name and the rarity can be read from their real fields.
+static void dump_loot_object(Ctx& c, uint64_t object) {
+  if (!c.mem || !nzl::plausible_ptr(object)) return;
+  const auto klass = read_klass_name(*c.mem, object, c.off.il2cpp_class_name);
+  log_line("[lootdump] obj=0x%llX klass=%s\n", static_cast<unsigned long long>(object),
+           klass ? klass->c_str() : "?");
+  if (object > UINT64_MAX - 0x10 - 0x60) return;
+  std::vector<uint8_t> window(0x60, 0);
+  if (!c.mem->read(object + 0x10, window.data(), window.size())) return;
+  for (uint32_t offset = 0; offset + 8 <= window.size(); offset += 8) {
+    uint64_t child = 0;
+    std::memcpy(&child, window.data() + offset, sizeof(child));
+    if (!nzl::plausible_ptr(child)) continue;
+    const auto child_klass = read_klass_name(*c.mem, child, c.off.il2cpp_class_name);
+    char text[160]{};
+    size_t used = 0;
+    int strings = 0;
+    std::vector<uint8_t> inner(0x50, 0);
+    if (child <= UINT64_MAX - 0x10 - inner.size() &&
+        c.mem->read(child + 0x10, inner.data(), inner.size())) {
+      for (uint32_t inner_offset = 0;
+           inner_offset + 8 <= inner.size() && strings < 3; inner_offset += 8) {
+        uint64_t pointer = 0;
+        std::memcpy(&pointer, inner.data() + inner_offset, sizeof(pointer));
+        if (!nzl::plausible_ptr(pointer)) continue;
+        const auto value = read_system_string(*c.mem, pointer, c.off);
+        if (!value) continue;
+        char plain[32]{};
+        narrow_text(*value, plain, sizeof(plain));
+        const int wrote = std::snprintf(text + used, sizeof(text) - used, " +0x%X\"%s\"",
+                                        inner_offset, plain);
+        if (wrote <= 0) break;
+        used += static_cast<size_t>(wrote);
+        ++strings;
+      }
+    }
+    if (!strings) {
+      // No text in the child: show its first integers, where an enum such as a
+      // rarity lives.
+      int32_t numbers[4]{};
+      if (child <= UINT64_MAX - 0x10 - sizeof(numbers) &&
+          c.mem->read(child + 0x10, numbers, sizeof(numbers))) {
+        std::snprintf(text, sizeof(text), " ints=%d,%d,%d,%d", numbers[0], numbers[1],
+                      numbers[2], numbers[3]);
+      }
+    }
+    log_line("[lootdump]   +0x%X -> 0x%llX %s%s\n", 0x10 + offset,
+             static_cast<unsigned long long>(child), child_klass ? child_klass->c_str() : "?",
+             text);
+  }
+}
 // Every transformed world object in this build carries a PositionModel child,
 // and the vector at its +0x10 is the object's place on the map: in the owner's
 // 2026-11-28 plot dump PlotContainerModel+0x38 was a PositionModel reading
@@ -2975,9 +3046,10 @@ static void save_settings(Ctx& c) {
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nloot_range=%.0f\n", c.foot_offset_m, c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
-               static_cast<double>(c.proj_scale_y), c.cam_lead_frames, c.role_colors,
+               static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
+               static_cast<double>(c.eye_offset_m), c.role_colors,
                c.box_corners, c.aim_random, c.aim_skip_vehicle,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
@@ -3041,6 +3113,7 @@ static void load_settings(Ctx& c) {
     else if (k == "proj_scale_x") c.proj_scale_x = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "proj_scale_y") c.proj_scale_y = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "cam_lead_frames") c.cam_lead_frames = (int)std::clamp((float)val, 0.0f, 3.0f);
+    else if (k == "eye_offset_m") c.eye_offset_m = std::clamp((float)val, -4.0f, 4.0f);
     else if (k == "role_colors") c.role_colors = val != 0;
     else if (k == "box_corners") c.box_corners = val != 0;
     else if (k == "aim_random") c.aim_random = val != 0;
@@ -3282,7 +3355,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_roles = src.show_roles; dst.show_cars = src.show_cars; dst.tracers = src.tracers; dst.visible_only = src.visible_only;
   dst.auto_fov = src.auto_fov; dst.fov_mode = src.fov_mode;
   dst.proj_scale_x = src.proj_scale_x; dst.proj_scale_y = src.proj_scale_y;
-  dst.cam_lead_frames = src.cam_lead_frames;
+  dst.cam_lead_frames = src.cam_lead_frames; dst.eye_offset_m = src.eye_offset_m;
   dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
@@ -4940,7 +5013,15 @@ static void esp_worker(Ctx* ui) {
       enter_phase("players");
       auto players = snapshot_players(work, cpos, player_cache, now);
       nzl::CameraView view;
-      view.pos = cpos; view.fwd = cfwd; view.right = cright; view.up = cup;
+      // The ray origin. eye_offset_m moves it along the view direction when the
+      // camera object is not the point the picture is drawn from.
+      nzl::Vec3f eye = cpos;
+      if (work.eye_offset_m != 0.0f) {
+        eye.x += cfwd.x * work.eye_offset_m;
+        eye.y += cfwd.y * work.eye_offset_m;
+        eye.z += cfwd.z * work.eye_offset_m;
+      }
+      view.pos = eye; view.fwd = cfwd; view.right = cright; view.up = cup;
       view.width = std::max(work.width, 1); view.height = std::max(work.height, 1);
       const bool fov_from_camera = work.auto_fov && camera_fov_valid;
       const float fov_source = fov_from_camera ? camera_fov_deg : work.fov;
@@ -5050,8 +5131,46 @@ static void esp_worker(Ctx* ui) {
           if (!cached.rig_world.empty() && cached.rig_world.size() <=
                                                 static_cast<size_t>(kSkelMaxJoints)) {
             e.skel_count = static_cast<uint8_t>(cached.rig_world.size());
+            // The joints of the view hierarchy are stored relative to the
+            // character, not in world coordinates: the head bone of a body 60 m
+            // away still sits near the origin of its own rig. Drawing them as
+            // world points is why the skeleton looked "bugged" - the bones were
+            // right, the place was wrong. When the anchor sits far from the body
+            // the rig is local, and it is moved so that the head bone lands where
+            // the head of that player is.
+            const size_t anchor =
+                (cached.rig_head >= 0 && static_cast<size_t>(cached.rig_head) <
+                                             cached.rig_world.size())
+                    ? static_cast<size_t>(cached.rig_head)
+                    : 0;
+            const nzl::Vec3f anchor_world = cached.rig_world[anchor];
+            const float adx = anchor_world.x - p.pos.x;
+            const float ady = anchor_world.y - p.pos.y;
+            const float adz = anchor_world.z - p.pos.z;
+            const float anchor_dist = std::sqrt(adx * adx + ady * ady + adz * adz);
+            const bool rig_is_local = anchor_dist > 20.0f;
+            nzl::Vec3f rig_offset{0, 0, 0};
+            if (rig_is_local) {
+              const float head_target =
+                  p.pos.y + std::clamp(work.foot_offset_m, -1.2f, 0.6f) + head_m;
+              rig_offset = {p.pos.x - anchor_world.x, head_target - anchor_world.y,
+                            p.pos.z - anchor_world.z};
+            }
+            {
+              static ULONGLONG last_rig_log = 0;
+              if (!last_rig_log || now - last_rig_log >= 10000) {
+                last_rig_log = now;
+                log_line("[rig] #%d anchor=%zu/%zu dist=%.1f space=%s head=%d\n", p.id,
+                         anchor, cached.rig_world.size(),
+                         static_cast<double>(anchor_dist),
+                         rig_is_local ? "local(offset applied)" : "world",
+                         static_cast<int>(cached.rig_head));
+              }
+            }
             for (size_t j = 0; j < cached.rig_world.size(); ++j) {
-              const nzl::Vec3f world = cached.rig_world[j];
+              const nzl::Vec3f world{cached.rig_world[j].x + rig_offset.x,
+                                     cached.rig_world[j].y + rig_offset.y,
+                                     cached.rig_world[j].z + rig_offset.z};
               float sx = 0, sy = 0, depth = 0;
               if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) {
                 e.skel_parent[j] = -1;
@@ -5136,6 +5255,27 @@ static void esp_worker(Ctx* ui) {
           // the next full interval: the work moves forward in 8 ms slices, and the
           // picture never stops.
           last_loot_refresh = partial ? now - 2000 + 150 : now;
+          // Once per session: the real contents of a few loot objects.
+          {
+            static bool dumped = false;
+            if (!dumped && !work.loot.empty()) {
+              dumped = true;
+              // Three with a name and three without: the named ones already print
+              // "ARMOR", so the interesting layout is the one that yields nothing.
+              size_t named = 0, unnamed = 0;
+              for (const auto& loot : work.loot) {
+                if (!loot.addr) continue;
+                if (loot.name[0]) {
+                  if (named >= 3) continue;
+                  ++named;
+                } else {
+                  if (unnamed >= 3) continue;
+                  ++unnamed;
+                }
+                dump_loot_object(work, loot.addr);
+              }
+            }
+          }
         }
         for (auto& loot : work.loot) {
           float dx = loot.pos.x - cpos.x, dy = loot.pos.y - cpos.y, dz = loot.pos.z - cpos.z;
@@ -5249,17 +5389,19 @@ static void esp_worker(Ctx* ui) {
             break;
           }
         }
-        if (!marked) {
-          RenderEnt* nearest = nullptr;
-          float nearest_d = 6.0f;
-          for (auto& e : work.render) {
-            const float dx = e.pos.x - cpos.x, dy = e.pos.y - cpos.y, dz = e.pos.z - cpos.z;
-            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (d >= nearest_d) continue;
-            nearest_d = d;
-            nearest = &e;
+        // Self is identity, never proximity. The old rule marked the closest
+        // body within six metres as "me" whenever the identity path had not
+        // resolved, and the 2026-11-29 log shows it plainly: the player standing
+        // next to the owner ("tour de grillbar", 3.2 m) was tagged self=1 and his
+        // box vanished exactly when the owner walked up to him. If identity is
+        // unknown nobody is self: a stray box on our own body is cosmetic, a
+        // missing box on somebody else is not.
+        if (!marked && !known) {
+          static ULONGLONG self_warn = 0;
+          if (!self_warn || now - self_warn >= 10000) {
+            self_warn = now;
+            log_line("[self] identity not resolved this pass; no entity marked as self\n");
           }
-          if (nearest) nearest->self_player = true;
         }
       }
       // F6: cycle the field-of-view reading (vertical / horizontal / square).
@@ -5443,10 +5585,13 @@ static void esp_worker(Ctx* ui) {
                  static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
                  static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
-                 "head_h=%.2f foot_off=%.2f entities=%zu\n",
+                 "pitch=%.1f eye_off=%.2f head_h=%.2f foot_off=%.2f entities=%zu\n",
                     view.width, view.height, view.fov_deg,
                     fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
-                    cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
+                    cfwd.x, cfwd.y, cfwd.z,
+                    static_cast<double>(std::asin(std::clamp(cfwd.y, -1.0f, 1.0f)) * 57.2957795f),
+                    static_cast<double>(work.eye_offset_m),
+                    work.head_height_m, work.foot_offset_m,
                     work.render.size());
         for (const auto& e : work.render) {
           if (!e.on_screen) continue;
