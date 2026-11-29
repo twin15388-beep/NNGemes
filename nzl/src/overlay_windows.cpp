@@ -370,6 +370,20 @@ struct Ctx {
   // показывает"). Self is found by camera distance, so it can be hidden while
   // still feeding the radar.
   bool hide_self = true;
+  // Escape hatch for the one thing that cannot be measured from inside the
+  // process: how wide the frame really is. A target dead ahead lands on the
+  // crosshair under any lens; the error only shows up off-centre, where it grows
+  // with the angle. These two multiply the normalised coordinates, so
+  // proj_scale_x=1.2 pushes every box a fifth further from the middle of the
+  // screen and 0.8 pulls it in. Both live in the ini, both are 1.0 by default.
+  float proj_scale_x = 1.0f, proj_scale_y = 1.0f;
+  // The camera object can be one frame behind the picture the game has already
+  // drawn, and during a fast turn that is several degrees: the boxes trail the
+  // people and catch up when the camera stops, which is exactly "залагивают и
+  // потом возвращаются". 0 = no prediction, 1 = one frame ahead, up to 3. It is
+  // a calibration knob on purpose: how far behind the camera really is cannot be
+  // read out of the process, only compared against the picture.
+  int cam_lead_frames = 0;
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
   int aim_bone = 3;   // 0 Head 1 Chest 2 Pelvis 3 nearest body point
   int aim_key = 0;    // index into kAimKeys
@@ -2836,7 +2850,9 @@ static void save_screen_bmp() {
   std::fwrite(&info.bmiHeader, sizeof(BITMAPINFOHEADER), 1, file);
   std::fwrite(pixels.data(), 1, pixels.size(), file);
   std::fclose(file);
-  log_line("[shot] %dx%d -> nzl_shot.bmp\n", width, height);
+  // Full path, so the file can be found without guessing where the overlay runs
+  // from: "пришлите bmp" failed three times because nobody could locate it.
+  log_line("[shot] %dx%d -> %s\n", width, height, path.c_str());
 }
 static void save_settings(Ctx& c) {
   FILE* f = std::fopen(settings_path().c_str(), "w");
@@ -2844,8 +2860,10 @@ static void save_settings(Ctx& c) {
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nloot_range=%.0f\n", c.foot_offset_m, c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
-               c.auto_fov, c.fov_mode, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+               c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
+               static_cast<double>(c.proj_scale_y), c.cam_lead_frames, c.role_colors,
+               c.box_corners, c.aim_random, c.aim_skip_vehicle,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
@@ -2905,6 +2923,9 @@ static void load_settings(Ctx& c) {
     else if (k == "tracers") c.tracers = val != 0; else if (k == "aim") c.aim = val != 0;
     else if (k == "auto_fov") c.auto_fov = val != 0;
     else if (k == "fov_mode") c.fov_mode = val != 0 ? 1 : 0;
+    else if (k == "proj_scale_x") c.proj_scale_x = std::clamp((float)val, 0.4f, 2.5f);
+    else if (k == "proj_scale_y") c.proj_scale_y = std::clamp((float)val, 0.4f, 2.5f);
+    else if (k == "cam_lead_frames") c.cam_lead_frames = (int)std::clamp((float)val, 0.0f, 3.0f);
     else if (k == "role_colors") c.role_colors = val != 0;
     else if (k == "box_corners") c.box_corners = val != 0;
     else if (k == "aim_random") c.aim_random = val != 0;
@@ -3145,6 +3166,8 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_loot = src.show_loot; dst.show_radar = src.show_radar; dst.aim = src.aim; dst.basis_quat = src.basis_quat;
   dst.show_roles = src.show_roles; dst.show_cars = src.show_cars; dst.tracers = src.tracers; dst.visible_only = src.visible_only;
   dst.auto_fov = src.auto_fov; dst.fov_mode = src.fov_mode;
+  dst.proj_scale_x = src.proj_scale_x; dst.proj_scale_y = src.proj_scale_y;
+  dst.cam_lead_frames = src.cam_lead_frames;
   dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
@@ -4633,6 +4656,17 @@ static void esp_worker(Ctx* ui) {
     while (!g_stop.load() && !leave_match) {
       ULONGLONG frame_start = GetTickCount64();
       ULONGLONG now = frame_start;
+      // Where this frame is spending its time. The owner's "ESP stands right but
+      // still lags and then comes back" is a single long refresh in the middle of
+      // a mouse turn: the boxes freeze mid-swing and snap back when it finishes.
+      // An average over 40 passes cannot show that, so every frame is timed and
+      // the worst one is reported together with the phase it was in.
+      const char* phase = "setup";
+      ULONGLONG phase_mark = frame_start;
+      auto enter_phase = [&](const char* next) {
+        phase = next;
+        phase_mark = GetTickCount64();
+      };
       if (now - last_pid_check > 1000) {
         last_pid_check = now;
         if (find_pid(L"ROB RUN.exe") != active_pid) { leave_match = true; break; }
@@ -4643,6 +4677,7 @@ static void esp_worker(Ctx* ui) {
       }
       if (now - last_chain_check > 1500) {
         last_chain_check = now;
+        enter_phase("chain");
         nzl::ChainResult fresh = nzl::resolve_chain_from_game(*mem, game_obj, off);
         const auto fresh_roster = fresh.ok ? nzl::read_dict(*mem, fresh.dict, off)
                                           : std::optional<nzl::DictHeader>{};
@@ -4664,6 +4699,7 @@ static void esp_worker(Ctx* ui) {
       // Camera state is fetched in one driver round-trip. Keep the legacy
       // forward/right/up fields in the same batch as a fallback if the
       // quaternion is unavailable or the user selects that basis.
+      enter_phase("camera");
       NaItem camera_items[] = {
         {chain.camera_model + off.cam_pos, 0, 12},
         {chain.camera_model + off.cam_look_at_orientation, 12, 16},
@@ -4732,6 +4768,45 @@ static void esp_worker(Ctx* ui) {
         continue;
       }
       cfwd = basis.fwd; cright = basis.right; cup = basis.up;
+      // One-frame-ahead prediction, if the owner asked for it. The previous basis
+      // is kept per thread and the velocity is clamped, so a respawn or a cut to
+      // a killcam cannot fling the prediction across the map.
+      {
+        static nzl::Vec3f prev_fwd{}, prev_pos{};
+        static bool have_prev_basis = false;
+        if (have_prev_basis && work.cam_lead_frames > 0) {
+          const float k = static_cast<float>(std::clamp(work.cam_lead_frames, 0, 3));
+          nzl::Vec3f predicted{cfwd.x + (cfwd.x - prev_fwd.x) * k,
+                               cfwd.y + (cfwd.y - prev_fwd.y) * k,
+                               cfwd.z + (cfwd.z - prev_fwd.z) * k};
+          const float length = std::sqrt(predicted.x * predicted.x + predicted.y * predicted.y +
+                                         predicted.z * predicted.z);
+          if (std::isfinite(length) && length > 0.5f && length < 1.5f) {
+            cfwd = {predicted.x / length, predicted.y / length, predicted.z / length};
+            // right = world-up x fwd, then up = fwd x right: the same construction
+            // the projection uses when the camera's own axes are unusable.
+            const nzl::Vec3f right{cfwd.z, 0.0f, -cfwd.x};
+            const float right_length = std::sqrt(right.x * right.x + right.z * right.z);
+            if (right_length > 0.2f) {
+              cright = {right.x / right_length, 0.0f, right.z / right_length};
+              cup = {cright.y * cfwd.z - cright.z * cfwd.y,
+                     cright.z * cfwd.x - cright.x * cfwd.z,
+                     cright.x * cfwd.y - cright.y * cfwd.x};
+            }
+          }
+          const float moved = std::sqrt((cpos.x - prev_pos.x) * (cpos.x - prev_pos.x) +
+                                        (cpos.y - prev_pos.y) * (cpos.y - prev_pos.y) +
+                                        (cpos.z - prev_pos.z) * (cpos.z - prev_pos.z));
+          if (std::isfinite(moved) && moved > 0.0f && moved < 5.0f) {
+            cpos.x += (cpos.x - prev_pos.x) * k;
+            cpos.y += (cpos.y - prev_pos.y) * k;
+            cpos.z += (cpos.z - prev_pos.z) * k;
+          }
+        }
+        prev_fwd = cfwd;
+        prev_pos = cpos;
+        have_prev_basis = true;
+      }
       camera_basis_fail_streak = 0;
       work.cam_fwd = cfwd; work.cam_right = cright; work.radar_cam = cpos;
       const ULONGLONG projection_now = GetTickCount64();
@@ -4747,6 +4822,7 @@ static void esp_worker(Ctx* ui) {
           std::snprintf(projection_detail, sizeof(projection_detail),
                         "PROJ guess fov=%.0f (no matrix found)", work.fov);
       }
+      enter_phase("players");
       auto players = snapshot_players(work, cpos, player_cache, now);
       nzl::CameraView view;
       view.pos = cpos; view.fwd = cfwd; view.right = cright; view.up = cup;
@@ -4786,6 +4862,10 @@ static void esp_worker(Ctx* ui) {
           break;
       }
       if (projection) { view.proj_x = projection->proj_x; view.proj_y = projection->proj_y; }
+      // A larger scale must push points away from the centre, and nx is divided
+      // by proj_x, so the multiplier goes into the denominator.
+      if (work.proj_scale_x > 0.01f) view.proj_x /= work.proj_scale_x;
+      if (work.proj_scale_y > 0.01f) view.proj_y /= work.proj_scale_y;
       work.render.clear();
       size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
              culled_view = 0, culled_edge = 0;
@@ -4880,6 +4960,7 @@ static void esp_worker(Ctx* ui) {
       if (work.show_cars) {
         // Cars move, but do not need a full dictionary walk at render rate.
         if (!last_car_refresh || now - last_car_refresh >= 250) {
+          enter_phase("cars");
           work.cars = snapshot_cars(work, cpos);
           last_car_refresh = now;
         }
@@ -4898,6 +4979,7 @@ static void esp_worker(Ctx* ui) {
         // Loot and structures do not move, and their positions are cached by
         // address for five seconds, so these lanes only re-walk the dictionaries.
         if (!last_loot_refresh || now - last_loot_refresh >= 2000) {
+          enter_phase("loot");
           work.loot = snapshot_loot(work, cpos);
           last_loot_refresh = now;
         }
@@ -4913,6 +4995,7 @@ static void esp_worker(Ctx* ui) {
       if (work.show_npcs) {
         // NPCs stand still; a two-second walk keeps the driver quiet.
         if (!last_npc_refresh || now - last_npc_refresh >= 2000) {
+          enter_phase("npcs");
           work.npcs = snapshot_npcs(work, cpos);
           last_npc_refresh = now;
         }
@@ -4933,6 +5016,7 @@ static void esp_worker(Ctx* ui) {
       if (work.show_buildings || work.show_security || work.show_loot) {
         // Houses do not move; two seconds is plenty and keeps the driver idle.
         if (!last_struct_refresh || now - last_struct_refresh >= 3000) {
+          enter_phase("structs");
           work.structures = snapshot_structures(work, cpos);
           last_struct_refresh = now;
         }
@@ -5172,6 +5256,16 @@ static void esp_worker(Ctx* ui) {
                  "(tell us how many cops and robbers the match really had)\n",
                  role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
                  role_hist[5]);
+        // A skewed basis shows up as boxes that are fine dead ahead and drift
+        // off to the sides, because the x/y split of a world offset is wrong.
+        log_line("[basis] |fwd|=%.3f |right|=%.3f |up|=%.3f fwd.right=%.3f "
+                 "fwd.up=%.3f right.up=%.3f\n",
+                 static_cast<double>(std::sqrt(cfwd.x * cfwd.x + cfwd.y * cfwd.y + cfwd.z * cfwd.z)),
+                 static_cast<double>(std::sqrt(cright.x * cright.x + cright.y * cright.y + cright.z * cright.z)),
+                 static_cast<double>(std::sqrt(cup.x * cup.x + cup.y * cup.y + cup.z * cup.z)),
+                 static_cast<double>(cfwd.x * cright.x + cfwd.y * cright.y + cfwd.z * cright.z),
+                 static_cast<double>(cfwd.x * cup.x + cfwd.y * cup.y + cfwd.z * cup.z),
+                 static_cast<double>(cright.x * cup.x + cright.y * cup.y + cright.z * cup.z));
         log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
                  "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
                  static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
@@ -5526,6 +5620,29 @@ static void esp_worker(Ctx* ui) {
       // Pace towards 60Hz when processing is fast; if remote reads take longer,
       // immediately continue and let the displayed measurement reveal the rate.
       ULONGLONG cycle_ms = GetTickCount64() - frame_start;
+      {
+        static ULONGLONG frame_sum = 0, frame_worst = 0, frame_slow = 0;
+        static uint32_t frame_count = 0;
+        static const char* frame_worst_phase = "setup";
+        static ULONGLONG frame_log_last = 0;
+        frame_sum += cycle_ms;
+        ++frame_count;
+        if (cycle_ms > frame_worst) {
+          frame_worst = cycle_ms;
+          frame_worst_phase = phase;
+        }
+        if (cycle_ms > 40) ++frame_slow;
+        if (!frame_log_last || now - frame_log_last >= 5000) {
+          frame_log_last = now;
+          log_line("[frame] %u frames, avg %.1f ms, worst %llu ms in phase=%s, "
+                   "slow(>40ms)=%llu, players=%zu\n",
+                   frame_count, frame_count ? static_cast<double>(frame_sum) / frame_count : 0.0,
+                   static_cast<unsigned long long>(frame_worst), frame_worst_phase,
+                   static_cast<unsigned long long>(frame_slow), player_cache.entries.size());
+          frame_sum = 0; frame_worst = 0; frame_slow = 0; frame_count = 0;
+          frame_worst_phase = "setup";
+        }
+      }
       if (cycle_ms < 16) Sleep((DWORD)(16 - cycle_ms));
     }
   }
