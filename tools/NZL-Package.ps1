@@ -65,6 +65,17 @@ if %errorlevel% neq 0 (
     powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b
 )
+echo.
+echo  NZL - one-file build
+echo  ---------------------------------------------------------------
+echo  Everything needed is inside this single file: kernel driver,
+echo  mapper and overlay. Nothing is installed system-wide; the files
+echo  are unpacked to %LOCALAPPDATA%\NZL-Studio and can be deleted there.
+echo  Requirements: Windows 10/11 x64, administrator rights, the game
+echo  on Steam (AppID 4262460), game CLOSED for the first run.
+echo  Keys in game: INSERT menu, END exit, F6 field of view, F10 shot.
+echo  Log after the session: %LOCALAPPDATA%\NZL-Studio\nzl_overlay.txt
+echo  ---------------------------------------------------------------
 set "NZLDIR=%LOCALAPPDATA%\NZL-Studio"
 if not exist "%NZLDIR%" mkdir "%NZLDIR%"
 set "NZL_PACKAGE_ID=__PACKAGE_ID__"
@@ -116,13 +127,36 @@ if %errorlevel% equ 0 (
     pause
     exit /b
 )
-powershell -NoProfile -Command "$dump=(Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -ErrorAction SilentlyContinue).CrashDumpEnabled; if ($dump -ne 2) { exit 1 }"
-if errorlevel 1 (
-    echo [NZL] Refusing to load driver: CrashDumpEnabled must be 2 (kernel dump).
-    echo [NZL] Enable the kernel dump and reboot before any future driver test.
+rem --- the two things that make a fresh PC fail, checked before kdmapper runs ---
+rem Memory integrity blocks kdmapper outright; saying so beats a silent failure.
+set "HVCI="
+for /f "tokens=3" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" /v Enabled 2^>nul ^| find /I "Enabled"') do set "HVCI=%%A"
+if /i "%HVCI%"=="0x1" (
+    echo.
+    echo [NZL] Windows "Memory integrity" (HVCI) is ON.
+    echo [NZL] kdmapper cannot map a driver while it is on. Turn it off in
+    echo [NZL] Windows Security - Device security - Core isolation, then reboot.
+    echo [NZL] Nothing was loaded. Press any key to close.
+    pause
+    exit /b 10
+)
+powershell -NoProfile -Command "$dump=(Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -ErrorAction SilentlyContinue).CrashDumpEnabled; if ($dump -eq 2) { exit 0 } else { exit 1 }"
+if not errorlevel 1 goto dump_ready
+echo.
+echo [NZL] Kernel dumps are OFF on this PC.
+echo [NZL] A mapped driver can blue-screen the machine; with dumps off there is
+echo [NZL] nothing left to analyse afterwards, so this file refuses to load it.
+choice /C YN /N /M "Enable kernel dumps now (needs a reboot)? [Y/N] "
+if errorlevel 2 (
+    echo [NZL] Nothing was loaded. Run this file again after enabling dumps.
     pause
     exit /b 9
 )
+powershell -NoProfile -Command "Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -Value 2 -Type DWord"
+echo [NZL] Kernel dumps enabled. Reboot Windows, then run this file again.
+pause
+exit /b 9
+:dump_ready
 echo [NZL] Loading driver...
 "%NZLDIR%\kdmapper.exe" "%NZLDIR%\driver.sys"
 timeout /t 2 /nobreak >nul
