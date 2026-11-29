@@ -351,7 +351,14 @@ struct Ctx {
   bool aim_skip_vehicle = true;
   // Height of the box: the profile's 1.80 m guess is adjustable in the menu so
   // the box can be fitted to the body instead of floating above or cutting feet.
-  float head_height_m = nzl::game_profile::kOwnerProfile26866884.head_height_m;
+  // Measured from the owner's own screenshot (2026-11-29): the drawn box bottom
+  // lands exactly on the soles, so the model position sits 0.45 above the ground
+  // and the top of the head is 2.02 above it. With foot_offset -0.45 that is
+  // head_height 2.47 - the old 1.80 put the top of the box at the shoulders,
+  // which is what "он опускается" described. Same shot: the shoulders span 0.52,
+  // not 0.72, so the box was a third too wide.
+  float head_height_m = 2.47f;
+  float shoulder_half_m = 0.26f;
   // The entity position is not on the ground: the owner's boxes floated about
   // 0.45 m above the feet. Negative moves the whole box down.
   float foot_offset_m = -0.45f;
@@ -747,6 +754,10 @@ struct PlayerCacheEntry {
   std::vector<nzl::Vec3f> rig_world;
   std::vector<int16_t> rig_parent;
   int16_t rig_head = -1;
+  // Vertical span of the resolved rig. Its length does not depend on whether the
+  // bones are in world space or relative to the character, so it is the one
+  // trustworthy measurement of how tall that model actually is.
+  float rig_y_min = 0.0f, rig_y_max = 0.0f;
   uint8_t rig_state = 0;   // 0 not read, 1 read, 2 failed
   nzl::SkeletonSnapshot skeleton;
   nzl::SkeletonReadStage skeleton_stage = nzl::SkeletonReadStage::ProfileDisabled;
@@ -1862,15 +1873,16 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     e.rig_parent.clear();
     e.rig_world.reserve(n);
     e.rig_parent.reserve(n);
-    // Keep the body: joints further than 1.6 m from the root are props (weapons,
-    // bags, hitboxes) and would turn the skeleton into a spider web.
+    // Keep the body: joints far from the root are props (weapons, bags,
+    // hitboxes) and would turn the skeleton into a spider web. The limit is wide
+    // because the body itself is 2.5 long units in this game, not 1.8.
     std::vector<int16_t> remap(n, -1);
     for (uint32_t i = 0; i < n; ++i) {
       if (!good[i]) continue;
       const float dx = world[i].x - world[0].x;
       const float dy = world[i].y - world[0].y;
       const float dz = world[i].z - world[0].z;
-      if (dx * dx + dy * dy + dz * dz > 1.6f * 1.6f) continue;
+      if (dx * dx + dy * dy + dz * dz > 3.0f * 3.0f) continue;
       remap[i] = static_cast<int16_t>(e.rig_world.size());
       e.rig_world.push_back(world[i]);
     }
@@ -1884,6 +1896,15 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     e.rig_head = (head_index && *head_index >= 0 && static_cast<uint32_t>(*head_index) < n)
                      ? remap[*head_index]
                      : -1;
+    if (!e.rig_world.empty()) {
+      e.rig_y_min = e.rig_y_max = e.rig_world[0].y;
+      for (const auto& joint : e.rig_world) {
+        if (joint.y < e.rig_y_min) e.rig_y_min = joint.y;
+        if (joint.y > e.rig_y_max) e.rig_y_max = joint.y;
+      }
+    } else {
+      e.rig_y_min = e.rig_y_max = 0.0f;
+    }
     e.rig_state = e.rig_world.size() > 4 ? 1 : 2;
   }
 }
@@ -2260,55 +2281,59 @@ static void narrow_text(const std::wstring& text, char* out, size_t size) {
 // "ARMOR" and three quarters had no name at all. This dumps the actual layout -
 // each child model's class, every string inside it, and a few small integers -
 // so the name and the rarity can be read from their real fields.
-static void dump_loot_object(Ctx& c, uint64_t object) {
-  if (!c.mem || !nzl::plausible_ptr(object)) return;
+static void dump_tree(Ctx& c, uint64_t object, int depth, int max_depth) {
+  if (!c.mem || !nzl::plausible_ptr(object) || depth > max_depth) return;
+  char indent[16];
+  int ind = depth * 2;
+  if (ind > 14) ind = 14;
+  for (int i = 0; i < ind; ++i) indent[i] = ' ';
+  indent[ind] = '\0';
   const auto klass = read_klass_name(*c.mem, object, c.off.il2cpp_class_name);
-  log_line("[lootdump] obj=0x%llX klass=%s\n", static_cast<unsigned long long>(object),
+  log_line("[lootdump] %s0x%llX %s\n", indent, static_cast<unsigned long long>(object),
            klass ? klass->c_str() : "?");
   if (object > UINT64_MAX - 0x10 - 0x60) return;
   std::vector<uint8_t> window(0x60, 0);
   if (!c.mem->read(object + 0x10, window.data(), window.size())) return;
-  for (uint32_t offset = 0; offset + 8 <= window.size(); offset += 8) {
+  int shown = 0;
+  for (uint32_t offset = 0; offset + 8 <= window.size() && shown < 8; offset += 8) {
     uint64_t child = 0;
     std::memcpy(&child, window.data() + offset, sizeof(child));
     if (!nzl::plausible_ptr(child)) continue;
-    const auto child_klass = read_klass_name(*c.mem, child, c.off.il2cpp_class_name);
-    char text[160]{};
-    size_t used = 0;
-    int strings = 0;
+    // Strings inside the child, at depth 1: the item id and its count live here.
     std::vector<uint8_t> inner(0x50, 0);
-    if (child <= UINT64_MAX - 0x10 - inner.size() &&
+    std::vector<uint8_t> raw(0x40, 0);
+    char text[128]{};
+    size_t used = 0;
+    if (depth == 0 && child <= UINT64_MAX - 0x10 - inner.size() &&
         c.mem->read(child + 0x10, inner.data(), inner.size())) {
-      for (uint32_t inner_offset = 0;
-           inner_offset + 8 <= inner.size() && strings < 3; inner_offset += 8) {
+      for (uint32_t b = 0; b + 8 <= inner.size(); b += 8) {
         uint64_t pointer = 0;
-        std::memcpy(&pointer, inner.data() + inner_offset, sizeof(pointer));
+        std::memcpy(&pointer, inner.data() + b, sizeof(pointer));
         if (!nzl::plausible_ptr(pointer)) continue;
         const auto value = read_system_string(*c.mem, pointer, c.off);
         if (!value) continue;
         char plain[32]{};
         narrow_text(*value, plain, sizeof(plain));
-        const int wrote = std::snprintf(text + used, sizeof(text) - used, " +0x%X\"%s\"",
-                                        inner_offset, plain);
+        const int wrote = std::snprintf(text + used, sizeof(text) - used, " +0x%X=\"%s\"", 0x10 + b,
+                                        plain);
         if (wrote <= 0) break;
         used += static_cast<size_t>(wrote);
-        ++strings;
       }
     }
-    if (!strings) {
-      // No text in the child: show its first integers, where an enum such as a
-      // rarity lives.
+    if (!text[0] && child <= UINT64_MAX - 0x10 - raw.size() &&
+        c.mem->read(child + 0x10, raw.data(), raw.size())) {
       int32_t numbers[4]{};
-      if (child <= UINT64_MAX - 0x10 - sizeof(numbers) &&
-          c.mem->read(child + 0x10, numbers, sizeof(numbers))) {
-        std::snprintf(text, sizeof(text), " ints=%d,%d,%d,%d", numbers[0], numbers[1],
-                      numbers[2], numbers[3]);
-      }
+      std::memcpy(numbers, raw.data(), sizeof(numbers));
+      std::snprintf(text, sizeof(text), " i=%d,%d,%d,%d", numbers[0], numbers[1],
+                    numbers[2], numbers[3]);
     }
-    log_line("[lootdump]   +0x%X -> 0x%llX %s%s\n", 0x10 + offset,
-             static_cast<unsigned long long>(child), child_klass ? child_klass->c_str() : "?",
-             text);
+    log_line("[lootdump] %s  +0x%X%s\n", indent, 0x10 + offset, text);
+    ++shown;
+    if (depth == 0) dump_tree(c, child, depth + 1, max_depth);
   }
+}
+static void dump_loot_object(Ctx& c, uint64_t object) {
+  dump_tree(c, object, 0, 2);
 }
 // Every transformed world object in this build carries a PositionModel child,
 // and the vector at its +0x10 is the object's place on the map: in the owner's
@@ -3045,7 +3070,8 @@ static void save_settings(Ctx& c) {
   if (!f) return;
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
-  std::fprintf(f, "foot_offset=%.2f\nloot_range=%.0f\n", c.foot_offset_m, c.loot_range_m);
+  std::fprintf(f, "foot_offset=%.2f\nshoulder_half=%.3f\nloot_range=%.0f\n",
+               c.foot_offset_m, static_cast<double>(c.shoulder_half_m), c.loot_range_m);
   std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
                static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
@@ -3096,7 +3122,8 @@ static void load_settings(Ctx& c) {
     char key[64]; double val;
     if (std::sscanf(line, "%63[^=]=%lf", key, &val) != 2) continue;
     std::string k = key;
-    if (k == "head_height") c.head_height_m = std::clamp((float)val, 1.2f, 2.4f);
+    if (k == "head_height") c.head_height_m = std::clamp((float)val, 1.2f, 3.4f);
+    else if (k == "shoulder_half") c.shoulder_half_m = std::clamp((float)val, 0.12f, 0.70f);
     else if (k == "foot_offset") c.foot_offset_m = std::clamp((float)val, -1.2f, 0.6f);
     else if (k == "loot_range") c.loot_range_m = std::clamp((float)val, 25.0f, 600.0f);
     else if (k == "fov") c.fov = (float)val; else if (k == "max_dist") c.max_dist = (float)val;
@@ -3359,6 +3386,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
+  dst.shoulder_half_m = src.shoulder_half_m;
   dst.loot_range_m = src.loot_range_m;
   dst.aim_react_ms = src.aim_react_ms; dst.aim_jitter_px = src.aim_jitter_px;
   dst.aim_lead_ms = src.aim_lead_ms;
@@ -5076,7 +5104,14 @@ static void esp_worker(Ctx* ui) {
         if (p.dist < 3.0f) { ++culled_self; continue; }
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
         float fx, fy, fd, hx, hy, hd;
-        const float head_m = std::clamp(work.head_height_m, 1.2f, 2.4f);
+        float head_m = std::clamp(work.head_height_m, 1.2f, 3.4f);
+        // The model's own rig beats any constant: its vertical span is the body.
+        for (const auto& cached : player_cache.entries) {
+          if (cached.character != p.addr) continue;
+          const float span = cached.rig_y_max - cached.rig_y_min;
+          if (span > 1.2f && span < 3.6f) head_m = span;
+          break;
+        }
         // The reported position is not on the ground - the owner's screenshots
         // show boxes floating a hand above the feet - so every vertical number is
         // measured from a feet point the menu can shift (foot_offset_m).
@@ -5160,9 +5195,10 @@ static void esp_worker(Ctx* ui) {
               static ULONGLONG last_rig_log = 0;
               if (!last_rig_log || now - last_rig_log >= 10000) {
                 last_rig_log = now;
-                log_line("[rig] #%d anchor=%zu/%zu dist=%.1f space=%s head=%d\n", p.id,
-                         anchor, cached.rig_world.size(),
+                log_line("[rig] #%d anchor=%zu/%zu dist=%.1f span=%.2f space=%s head=%d\n",
+                         p.id, anchor, cached.rig_world.size(),
                          static_cast<double>(anchor_dist),
+                         static_cast<double>(cached.rig_y_max - cached.rig_y_min),
                          rig_is_local ? "local(offset applied)" : "world",
                          static_cast<int>(cached.rig_head));
               }
@@ -5487,7 +5523,7 @@ static void esp_worker(Ctx* ui) {
         // screen the way a height-scaled rectangle centred on the head did.
         if (have_axis) {
           const float ux = axis_x, uz = axis_z;
-          const float half_shoulders = 0.36f;
+          const float half_shoulders = work.shoulder_half_m;
           const float chest_y = feet_m + height * 0.62f;
           float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
           if (nzl::world_to_screen_loose(view, {e.pos.x - ux * half_shoulders, chest_y, e.pos.z - uz * half_shoulders}, sl, st, sd) &&
