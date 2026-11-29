@@ -25,6 +25,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
+if(MINGW)
+  # Same reason for a gcc/mingw build: without -static every recipient would
+  # need libstdc++-6.dll, libgcc_s_seh-1.dll and libwinpthread-1.dll.
+  add_link_options(-static)
+endif()
 add_library(nzl_core STATIC src/chain.cpp src/esp_pipeline.cpp src/skeleton.cpp)
 target_include_directories(nzl_core PUBLIC include)
 if(MSVC)

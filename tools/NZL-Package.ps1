@@ -6,10 +6,16 @@ archive (driver.sys, kdmapper.exe, nzl_overlay.exe, default settings) to the
 native launcher src/nzl_launcher.cpp, so the recipient gets one executable:
 
   - it asks for administrator rights itself,
-  - unpacks to %LOCALAPPDATA%\NZL-Studio (settings are never overwritten),
-  - refuses when memory integrity is on or kernel dumps are off,
+  - unpacks to %LOCALAPPDATA%\NZL-Studio (settings are never overwritten) and every
+    unpacked file is checked on disk, because antivirus deletes driver.sys,
+  - adds the install folder to the Defender exclusions by itself,
+  - switches kernel memory dumps on by itself,
+  - when memory integrity (HVCI) is on, offers to switch it off and restart,
   - maps the driver with kdmapper only if it is not already loaded,
-  - offers to open the game through Steam, waits for it, starts the overlay.
+  - opens the game through Steam on Enter, waits for it, starts the overlay.
+
+Nothing has to be configured by hand: on a fresh PC the recipient double-clicks
+this file and answers at most two questions (plus one restart if HVCI was on).
 
 The previous .bat package embedded the same files as base64 and unpacked them with
 a PowerShell one-liner; that is what kept failing on other machines (code pages,
@@ -44,23 +50,27 @@ foreach ($name in $files.Keys) {
 
 # 1. The launcher. Built from src/nzl_launcher.cpp by the same CMake project as
 # the rest, so the recipient's exe is exactly the code in this repository.
+# Always rebuilt, not only when missing: packaging yesterday's launcher is how a
+# fix ends up "in the repository" but not in the file the owner runs.
+$launcherSource = Join-Path $root "nzl\src\nzl_launcher.cpp"
+$cmake = Get-Command cmake -ErrorAction SilentlyContinue
+if ($cmake -and (Test-Path "build-nzl\CMakeCache.txt")) {
+    Write-Nzl "Building the launcher (nzl_launcher)..."
+    & $cmake.Source --build build-nzl --config Release --target nzl_launcher | Out-Null
+}
 $launcher = $null
 foreach ($candidate in @("build-nzl\Release\nzl_launcher.exe", "build-nzl\nzl_launcher.exe")) {
     if (Test-Path $candidate) { $launcher = (Resolve-Path $candidate).Path; break }
 }
 if (-not $launcher) {
-    $cmake = Get-Command cmake -ErrorAction SilentlyContinue
-    if ($cmake) {
-        Write-Nzl "Building the launcher (nzl_launcher)..."
-        & $cmake.Source --build build-nzl --config Release --target nzl_launcher | Out-Null
-        foreach ($candidate in @("build-nzl\Release\nzl_launcher.exe", "build-nzl\nzl_launcher.exe")) {
-            if (Test-Path $candidate) { $launcher = (Resolve-Path $candidate).Path; break }
-        }
-    }
-}
-if (-not $launcher) {
     Write-Nzl "FAIL: nzl_launcher.exe is not built."
     Write-Nzl "Run:  cmake --build build-nzl --config Release --target nzl_launcher"
+    exit 3
+}
+if ((Test-Path $launcherSource) -and
+    ((Get-Item $launcher).LastWriteTime -lt (Get-Item $launcherSource).LastWriteTime)) {
+    Write-Nzl "FAIL: nzl_launcher.exe is older than nzl_launcher.cpp - the package would not carry the current launcher."
+    Write-Nzl "Rebuild it:  cmake --build build-nzl --config Release --target nzl_launcher"
     exit 3
 }
 Write-Nzl "Launcher: $launcher"
@@ -85,6 +95,18 @@ $payloadFiles = [ordered]@{
     "kdmapper.exe"            = $files["kdmapper.exe"]
     "nzl_overlay.exe"         = $files["nzl_overlay.exe"]
     "nzl_settings.default.ini" = $tempSettings
+}
+
+# Any runtime DLL the compiler left next to the overlay has to travel with it.
+# The build links statically (MSVC /MT, gcc -static) so there should be none, but
+# a missing DLL is exactly the silent "works on my machine" failure that this
+# package exists to prevent - so if one appears, it is packed.
+$overlayDir = Split-Path $files["nzl_overlay.exe"] -Parent
+if ($overlayDir -and (Test-Path $overlayDir)) {
+    foreach ($dll in @(Get-ChildItem (Join-Path $overlayDir "*.dll") -ErrorAction SilentlyContinue)) {
+        $payloadFiles[$dll.Name] = $dll.FullName
+        Write-Nzl "  runtime DLL found next to the overlay, packing it: $($dll.Name)"
+    }
 }
 
 $memory = New-Object System.IO.MemoryStream
