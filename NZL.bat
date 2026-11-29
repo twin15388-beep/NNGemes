@@ -17,6 +17,10 @@ rem    .\NZL.bat update       pull the repo when "local changes" blocks it
 rem  From any folder: PowerShell needs '& "D:\NZL Rob run\NZL.bat" overlay',
 rem  cmd.exe is happy with the bare quoted path.
 rem
+rem    .\NZL.bat play         open the game through Steam, then the overlay
+rem    .\NZL.bat one          build the single shareable file (NZL-Studio.bat)
+rem    NZL-START.bat           the same as NZL-MENU.bat: an interactive menu
+rem
 rem  Tools: doctor overlay probe report build load crash dump package collect analyze update clean
 rem  Everything runs as tools\NZL-<name>.ps1 next to this file (so 'doctor'
 rem  runs tools\NZL-Doctor.ps1). Extra
