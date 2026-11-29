@@ -37,6 +37,9 @@ rem look for tools\NZL-build.ps1 which does not exist - so the build verb had
 rem never worked at all.
 if /i "%TOOL%"=="build" set "PS1=%ROOT%tools\NZL-BuildAll.ps1"
 if /i "%TOOL%"=="load" set "PS1=%ROOT%tools\NZL-LoadDriver.ps1"
+rem "one" builds the single shareable file (NZL-Studio.bat).
+if /i "%TOOL%"=="one" set "PS1=%ROOT%tools\NZL-Package.ps1"
+if /i "%TOOL%"=="dist" set "PS1=%ROOT%tools\NZL-Package.ps1"
 if /i "%TOOL%"=="crash" set "PS1=%ROOT%tools\NZL-CrashInfo.ps1"
 if /i "%TOOL%"=="dump" set "PS1=%ROOT%tools\NZL-SetKernelDump.ps1"
 if /i "%TOOL%"=="analyze" set "PS1=%ROOT%tools\NZL-AnalyzeDump.ps1"

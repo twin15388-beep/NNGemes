@@ -1,7 +1,30 @@
 cmake_minimum_required(VERSION 3.20)
 project(nzl_studio LANGUAGES CXX)
+# Every log starts with "build=..." and it used to say "dev" for every binary
+# ever made, so a report from somebody else could not be tied to a commit. The
+# tag is the short git hash plus the build date.
+find_package(Git QUIET)
+set(NZL_BUILD_TAG "dev")
+if(Git_FOUND)
+  execute_process(COMMAND ${Git_EXECUTABLE} rev-parse --short HEAD
+                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                  OUTPUT_VARIABLE _nzl_hash OUTPUT_STRIP_TRAILING_WHITESPACE
+                  ERROR_QUIET)
+  if(_nzl_hash)
+    string(TIMESTAMP _nzl_date "%Y%m%d" UTC)
+    set(NZL_BUILD_TAG "${_nzl_hash}-${_nzl_date}")
+  endif()
+endif()
+message(STATUS "NZL build tag: ${NZL_BUILD_TAG}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# The one-file package has to run on a machine that has no Visual C++ runtime
+# installed: with the default /MD every recipient would need vcruntime140.dll and
+# msvcp140.dll next to it, and would instead see a "missing DLL" dialog. Linking
+# the runtime in makes the exe self-contained.
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 add_library(nzl_core STATIC src/chain.cpp src/esp_pipeline.cpp src/skeleton.cpp)
 target_include_directories(nzl_core PUBLIC include)
 if(MSVC)
@@ -44,4 +67,5 @@ if(WIN32)
   add_executable(nzl_overlay src/overlay_windows.cpp src/driver_memory_windows.cpp client/sc_client.cpp)
   target_include_directories(nzl_overlay PRIVATE client)
   target_link_libraries(nzl_overlay PRIVATE nzl_core winmm bcrypt)
+  target_compile_definitions(nzl_overlay PRIVATE NZL_BUILD_TAG="${NZL_BUILD_TAG}")
 endif()

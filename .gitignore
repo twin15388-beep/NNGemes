@@ -14,3 +14,7 @@ cpp/build/
 
 # Dropbox-примеры (копии для анализа, бинарники не коммитить)
 dropbox/
+
+# Однофайловая сборка (tools\NZL-Package.ps1) - артефакт, не коммит
+NZL-Studio.bat
+build-nzl/

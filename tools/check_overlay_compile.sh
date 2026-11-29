@@ -24,8 +24,11 @@ if [ -z "$ZIG" ] || [ ! -x "$ZIG" ]; then
   exit 0
 fi
 fail=0
+# The same build tag the CMake build injects, so "build=dev" never sneaks back.
+TAG="$(git rev-parse --short HEAD 2>/dev/null || echo dev)-$(date -u +%Y%m%d)"
 for unit in overlay_windows probe_windows main_windows driver_memory_windows; do
   if ! out=$("$ZIG" c++ -target x86_64-windows-gnu -std=c++20 -Wall -Wextra \
+        -DNZL_BUILD_TAG="\"$TAG\"" \
         -c -o /tmp/nzl_check_$unit.o -I nzl/include -I nzl/client \
         "nzl/src/$unit.cpp" 2>&1); then
     echo "FAIL $unit.cpp"

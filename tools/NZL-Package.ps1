@@ -42,6 +42,19 @@ try {
     $sha.Dispose()
 }
 
+# Settings the package installs on a machine that has none yet. Only the keys
+# that were measured are written; everything else keeps its built-in default, so
+# a later build with more options still works.
+$settingsDefault = @'
+# NZL defaults installed by the one-file package (2026-11-29).
+# Box height and shoulder width were measured from a screenshot of the game:
+# the model position sits 0.45 above the ground and the head 2.02 above it.
+head_height=2.47
+foot_offset=-0.45
+shoulder_half=0.26
+fov_mode=1
+'@
+
 $template = @'
 @echo off
 chcp 65001 >nul
@@ -76,6 +89,10 @@ exit /b 1
 echo [NZL] Package files are already current; skipping extraction.
 :files_ready
 if not exist "%NZLDIR%\nzl_overlay.exe" ( echo [NZL] Overlay EXE missing. & pause & exit /b 1 )
+if not exist "%NZLDIR%\nzl_settings.ini" (
+    copy /y "%NZLDIR%\nzl_settings.default.ini" "%NZLDIR%\nzl_settings.ini" >nul
+    echo [NZL] Installed default settings (box height, shoulder width, FOV mode).
+)
 echo [NZL] Files ready in %NZLDIR%
 reg query "HKLM\SYSTEM\NaCoreFilter" >nul 2>&1
 if errorlevel 1 goto load_driver
@@ -145,7 +162,14 @@ goto :eof
 __PAYLOAD__
 '@
 
+$defaultPath = Join-Path $env:TEMP ("nzl_settings.default.ini")
+[IO.File]::WriteAllText($defaultPath, $settingsDefault, [Text.Encoding]::UTF8)
+
 $payload = ""
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($defaultPath))
+$payload += ":::NZL_FILE nzl_settings.default.ini`r`n" + ([regex]::Replace($b64, ".{76}", "`$0`r`n")) + "`r`n:::NZL_END`r`n"
+Write-Nzl "nzl_settings.default.ini embedded"
+
 foreach ($name in @("driver.sys", "kdmapper.exe", "nzl_overlay.exe")) {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $root $bin[$name]))
     $b64 = [Convert]::ToBase64String($bytes)
@@ -158,5 +182,12 @@ $rendered = $template.Replace("__PACKAGE_ID__", $packageId).Replace("__PAYLOAD__
 [IO.File]::WriteAllText($out, $rendered, [Text.Encoding]::ASCII)
 Write-Nzl "Package ID: $packageId"
 Write-Nzl "ONE FILE ready: $out ($([math]::Round((Get-Item $out).Length/1MB,2)) MB)"
+$shaShort = ""
+try { $shaShort = (git -C $root rev-parse --short HEAD 2>$null) } catch {}
+if ($shaShort) { Write-Nzl "Built from commit $shaShort - this is what the recipient's log will show as build=$shaShort." }
+try {
+    $overlayInfo = Get-Item (Join-Path $root "build-nzl\Release\nzl_overlay.exe")
+    Write-Nzl ("Overlay in the package: {0:yyyy-MM-dd HH:mm} ({1} bytes)" -f $overlayInfo.LastWriteTime, $overlayInfo.Length)
+} catch {}
 Write-Nzl "Send ONLY this .bat. Recipient: double-click, admin prompt, choose Steam launch or manual wait; overlay starts automatically when ROB RUN opens."
 exit 0
