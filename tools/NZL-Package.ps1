@@ -158,6 +158,16 @@ if (-not $ok) {
     exit 4
 }
 
+# Retired artefacts. The base64 .bat self-extractor and a zip of it are what get
+# launched by mistake when they are still lying next to the exe.
+foreach ($stale in @("NZL-Studio.bat", "NZL-Studio.zip")) {
+    $stalePath = Join-Path $root $stale
+    if (Test-Path $stalePath) {
+        Remove-Item $stalePath -Force -ErrorAction SilentlyContinue
+        Write-Nzl "Removed the retired ${stale}: NZL-Studio.exe replaces it."
+    }
+}
+
 $mb = [math]::Round((Get-Item $out).Length / 1MB, 2)
 $shaShort = ""
 try { $shaShort = (git -C $root rev-parse --short HEAD 2>$null) } catch {}

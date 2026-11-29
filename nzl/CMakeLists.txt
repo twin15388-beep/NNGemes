@@ -72,6 +72,9 @@ if(WIN32)
   # Single-file launcher: NZL-Package.ps1 appends the archive to this exe.
   add_executable(nzl_launcher src/nzl_launcher.cpp)
   target_link_libraries(nzl_launcher PRIVATE shell32 advapi32)
+  # Printed on the first line, so a screenshot identifies the exact build.
+  # Dropping it used to say "dev" for every binary ever built.
+  target_compile_definitions(nzl_launcher PRIVATE NZL_BUILD_TAG="${NZL_BUILD_TAG}")
   add_executable(nzl_overlay src/overlay_windows.cpp src/driver_memory_windows.cpp client/sc_client.cpp)
   target_include_directories(nzl_overlay PRIVATE client)
   target_link_libraries(nzl_overlay PRIVATE nzl_core winmm bcrypt)

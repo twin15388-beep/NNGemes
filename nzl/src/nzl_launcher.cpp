@@ -31,6 +31,10 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 
+#ifndef NZL_BUILD_TAG
+#define NZL_BUILD_TAG "dev"
+#endif
+
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +72,19 @@ void sayf(const char* format, ...) {
   std::vsnprintf(buffer, sizeof(buffer), format, args);
   va_end(args);
   say(buffer);
+}
+
+// The console runs at code page 65001, so wide paths have to be converted or a
+// cyrillic user name turns the "which file am I" line into question marks.
+std::string utf8(const std::wstring& text) {
+  if (text.empty()) return std::string();
+  const int length = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+                                         static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (length <= 0) return std::string();
+  std::string out(static_cast<size_t>(length), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), length,
+                      nullptr, nullptr);
+  return out;
 }
 
 void open_log(const std::wstring& folder) {
@@ -407,6 +424,7 @@ int main() {
 
   say("");
   say("  NZL - single file build");
+  sayf("  build %s", NZL_BUILD_TAG);
   say("  ---------------------------------------------------------------");
 
   if (!is_admin()) {
@@ -425,6 +443,9 @@ int main() {
   say("[NZL] Folder: %LOCALAPPDATA%\\NZL-Studio");
 
   const std::wstring self = self_path();
+  // Say which file is running. The project has been started from a second,
+  // stale copy before, and then a fix "was not there" - this line ends that.
+  sayf("[NZL] This file: %s", utf8(self).c_str());
   // The antivirus has to be told BEFORE driver.sys lands on disk, otherwise it
   // is quarantined while unpacking and the run dies two steps later.
   add_av_exclusion(folder, self);

@@ -53,6 +53,10 @@ rem The scripts locate the project through $PSScriptRoot, so the caller's
 rem working directory is irrelevant - but cd anyway so relative paths that
 rem the scripts print (nzl_overlay.txt, crash_info\) land in the project.
 cd /d "%ROOT%"
+rem Say WHICH copy is running: this project has been run from a second,
+rem stale copy before, and then every fix "did not work" because it was not
+rem in that copy.
+echo [NZL] Project: %ROOT%
 
 if /i "%TOOL%"=="report" if "%2"=="" (
     echo [NZL] report with -Zip -CopyToDropbox
