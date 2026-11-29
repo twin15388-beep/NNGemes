@@ -110,7 +110,8 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-2 (ints, floats, children of every model)\n");
+  logf("[probe] dump build: deep-3 (graph walk: class names, strings, enum ints;\n");
+  logf("[probe]   all 64 rig bones; aim target and view angles)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -1658,7 +1659,9 @@ int main(int argc, char** argv) {
                       logf("\n");
                     }
                   }
-                  for (int m = 0; m < std::min(*count, 12); ++m) {
+                  // All bones, not the first twelve: aim needs to know which
+                  // index is the chest and which is the head.
+                  for (int m = 0; m < std::min(*count, 64); ++m) {
                     float trs[12]{};
                     if (!mem.read(*matrices + static_cast<uint64_t>(m) * 48, trs, sizeof(trs)))
                       break;
@@ -1683,6 +1686,195 @@ int main(int argc, char** argv) {
         }
         logf("[views] done\n");
         logf("[slots] done\n");
+      }
+
+      // ---- answers walk ---------------------------------------------------
+      // The ESP and the aim still guess at three things: loot name + rarity,
+      // player role, and which bone is which body part. Guessing offsets has
+      // already produced three wrong answers, so this walks the real objects
+      // instead of guessing again: every child with its class name, every
+      // string inside it, and every small int (a role or a rarity enum looks
+      // exactly like that). Bounded depth and node count, so a 400-object
+      // dictionary cannot stall the dump.
+      {
+        const auto walk_read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+          return static_cast<decltype(mem)*>(ctx)->read(va, out, size) ? 1 : 0;
+        };
+        void* const walk_ctx = const_cast<void*>(static_cast<const void*>(&mem));
+        const auto walk_class = [&](uint64_t object, char* name, size_t name_size) -> bool {
+          if (!name || name_size < 2) return false;
+          name[0] = 0;
+          const auto klass = mem.ptr(object);
+          if (!klass || !nzl::plausible_ptr(*klass)) return false;
+          return na_klass_read_name(walk_read, walk_ctx, *klass,
+                                    static_cast<NA_U32>(offsets.il2cpp_class_name), name,
+                                    name_size) != 0;
+        };
+        const auto walk_string = [&](uint64_t object, char* out, size_t out_size) -> bool {
+          if (!out || out_size < 2) return false;
+          out[0] = 0;
+          char klass_name[NA_KLASS_MAX_NAME_BYTES]{};
+          if (!walk_class(object, klass_name, sizeof(klass_name))) return false;
+          if (std::strcmp(klass_name, "String") != 0) return false;
+          const auto length = mem.i32(object + 0x10);
+          if (!length || *length <= 0 || *length > 64) return false;
+          uint16_t chars[68]{};
+          if (!mem.read(object + 0x14, chars, static_cast<size_t>(*length) * sizeof(uint16_t)))
+            return false;
+          size_t written = 0;
+          for (int i = 0; i < *length && written + 1 < out_size; ++i) {
+            const uint16_t ch = chars[i];
+            out[written++] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?';
+          }
+          out[written] = 0;
+          return written > 0;
+        };
+        struct WalkNode { uint64_t address; int depth; };
+        int walk_roots = 0;
+        const auto walk = [&](const char* label, uint64_t root) {
+          logf("[walk] ==== %s 0x%llX ====\n", label,
+               static_cast<unsigned long long>(root));
+          if (!nzl::plausible_ptr(root)) return;
+          ++walk_roots;
+          std::vector<uint64_t> seen;
+          std::vector<WalkNode> queue{{root, 0}};
+          int nodes = 0;
+          int strings = 0;
+          int enums = 0;
+          for (size_t index = 0; index < queue.size() && nodes < 140; ++index) {
+            const WalkNode node = queue[index];
+            bool known = false;
+            for (uint64_t address : seen)
+              if (address == node.address) { known = true; break; }
+            if (known) continue;
+            seen.push_back(node.address);
+            ++nodes;
+            char name[NA_KLASS_MAX_NAME_BYTES]{};
+            walk_class(node.address, name, sizeof(name));
+            const std::string indent(static_cast<size_t>(node.depth) * 2, ' ');
+            logf("[walk] %s0x%llX %s\n", indent.c_str(),
+                 static_cast<unsigned long long>(node.address),
+                 name[0] ? name : "<no-class>");
+            for (uint32_t field = 0x10; field < 0x140; field += 8) {
+              if (node.address > UINT64_MAX - field) break;
+              const auto pointer = mem.ptr(node.address + field);
+              if (pointer && nzl::plausible_ptr(*pointer)) {
+                char text[68]{};
+                if (walk_string(*pointer, text, sizeof(text))) {
+                  logf("[walk] %s  +0x%02X string \"%s\"\n", indent.c_str(), field, text);
+                  ++strings;
+                  continue;
+                }
+                char child[NA_KLASS_MAX_NAME_BYTES]{};
+                if (!walk_class(*pointer, child, sizeof(child))) continue;
+                logf("[walk] %s  +0x%02X -> 0x%llX %s\n", indent.c_str(), field,
+                     static_cast<unsigned long long>(*pointer), child);
+                if (node.depth < 3) queue.push_back({*pointer, node.depth + 1});
+                continue;
+              }
+              const auto number = mem.i32(node.address + field);
+              if (!number || *number < -1 || *number > 8) continue;
+              if (*number == 0) continue;
+              logf("[walk] %s  +0x%02X int %d (enum?)\n", indent.c_str(), field, *number);
+              ++enums;
+            }
+          }
+          logf("[walk] ---- %s: %d objects, %d strings, %d enum ints ----\n", label, nodes,
+               strings, enums);
+        };
+
+        // 1) Loot: the first objects of every loot dictionary.
+        const uint32_t loot_dicts[] = {offsets.loot_dictionary, offsets.loot_node_dictionary};
+        int loot_walked = 0;
+        for (uint32_t dict_offset : loot_dicts) {
+          if (loot_walked >= 4) break;
+          if (!dict_offset || !nzl::plausible_ptr(live_chain.world_entities) ||
+              live_chain.world_entities > UINT64_MAX - dict_offset)
+            continue;
+          const auto dict_pointer = mem.ptr(live_chain.world_entities + dict_offset);
+          if (!dict_pointer || !nzl::plausible_ptr(*dict_pointer)) continue;
+          const auto loot = nzl::read_dict(mem, *dict_pointer, offsets);
+          if (!loot) continue;
+          for (uint32_t index = 0; index < loot->array_length && loot_walked < 4; ++index) {
+            const auto entry = nzl::dict_value_at(mem, *loot, static_cast<int>(index), offsets);
+            if (!entry || !nzl::plausible_ptr(*entry)) continue;
+            walk("loot", *entry);
+            ++loot_walked;
+          }
+        }
+
+        // 2) Players: the character model carries role, health and the nickname.
+        if (nzl::plausible_ptr(live_chain.dict)) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          int walked_players = 0;
+          if (roster) {
+            for (uint32_t index = 0;
+                 index < roster->array_length && walked_players < 2; ++index) {
+              const auto entry =
+                  nzl::dict_value_at(mem, *roster, static_cast<int>(index), offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              walk("player character", *entry);
+              ++walked_players;
+            }
+          }
+        }
+
+        // 3) Aim: whatever the game itself calls the aim target sits near
+        // BattleModel+0x198. Print the class of every pointer there and walk
+        // the one that is called "Aim...".
+        for (uint32_t field = 0x190; field <= 0x1B0; field += 8) {
+          if (!nzl::plausible_ptr(live_chain.battle_model) ||
+              live_chain.battle_model > UINT64_MAX - field)
+            break;
+          const auto pointer = mem.ptr(live_chain.battle_model + field);
+          if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+          char name[NA_KLASS_MAX_NAME_BYTES]{};
+          walk_class(*pointer, name, sizeof(name));
+          logf("[aim] BattleModel+0x%X -> 0x%llX %s\n", field,
+               static_cast<unsigned long long>(*pointer), name[0] ? name : "<no-class>");
+          if (name[0] && std::strstr(name, "Aim") != nullptr) walk("aim target", *pointer);
+        }
+
+        // 4) The local view angles, so aim smoothing can be checked against
+        // what the game actually uses (BattleModel+0x40, PlayerRotationInput).
+        if (nzl::plausible_ptr(live_chain.battle_model)) {
+          float rotation[16]{};
+          if (mem.read(live_chain.battle_model + 0x40, rotation, sizeof(rotation))) {
+            logf("[aim] BattleModel+0x40 floats:");
+            for (float value : rotation) logf(" %.4f", value);
+            logf("\n");
+          }
+        }
+
+        // 5) Vehicles and containers: which models exist in the world at all.
+        if (nzl::plausible_ptr(live_chain.world_entities)) {
+          int walked_vehicles = 0;
+          int walked_containers = 0;
+          for (uint32_t field = 0x10; field < 0x200; field += 8) {
+            if (walked_vehicles >= 1 && walked_containers >= 1) break;
+            if (live_chain.world_entities > UINT64_MAX - field) break;
+            const auto pointer = mem.ptr(live_chain.world_entities + field);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            const auto inside = nzl::read_dict(mem, *pointer, offsets);
+            if (!inside || inside->count <= 0) continue;
+            for (uint32_t index = 0; index < inside->array_length; ++index) {
+              const auto entry = nzl::dict_value_at(mem, *inside, static_cast<int>(index), offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              char name[NA_KLASS_MAX_NAME_BYTES]{};
+              walk_class(*entry, name, sizeof(name));
+              if (!name[0]) continue;
+              if (std::strstr(name, "Vehicle") != nullptr && walked_vehicles < 1) {
+                walk("vehicle", *entry);
+                ++walked_vehicles;
+              } else if (std::strstr(name, "Container") != nullptr && walked_containers < 1) {
+                walk("container", *entry);
+                ++walked_containers;
+              }
+              if (walked_vehicles >= 1 && walked_containers >= 1) break;
+            }
+          }
+        }
+        logf("[walk] done: %d roots, depth<=3, 140 objects each\n", walk_roots);
       }
 
       logf("[probe] RESULT: ROOT_OK - exact owner fingerprint, TypeInfo names, full class chain, and Dictionary bounds validated.\n");
