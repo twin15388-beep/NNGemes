@@ -3140,3 +3140,44 @@ exe, который делает всё. Батник был устроен та
 Лаунчер проверен компиляцией `zig c++ -target x86_64-windows-gnu -Wall -Wextra`
 (без предупреждений). На Windows он ещё не запускался — это следующий шаг
 владельца.
+
+## Четырнадцатый заход: ложный стоп на CrashDumpEnabled=7
+
+Владелец прогнал `.\NZL.bat load` и получил:
+
+```
+[NZL] driver.sys: ...\nzl\driver\driver.sys size=18432
+[NZL] kdmapper: ...\nzl\driver\kdmapper.exe
+[NZL] FAIL: CrashDumpEnabled=7, нужен 2 (kernel dump).
+```
+
+Драйвер на этой машине грузиться не будет, пока этот предохранитель не исправлен,
+а исправлять его нужно в коде: **предохранитель ошибался**. Значения
+`CrashDumpEnabled`: 0 — нет дампов, 1 — complete, 2 — kernel, 3 — small,
+7 — automatic. `7` (automatic memory dump) — это заводская настройка Windows 10/11,
+и она пишет kernel-память в `C:\Windows\MEMORY.DMP` ровно так же, как `2`;
+Microsoft с 2012 года и сделала automatic режимом по умолчанию. То есть скрипт
+останавливал владельца на совершенно исправной системе и требовал перезагрузку
+ради изменения числа с 7 на 2 без всякой пользы для стека.
+
+Что изменено (правило теперь одно: блокировать только `0`):
+
+- `tools/NZL-LoadDriver.ps1` — switch: 1/2/7 `OK`, 3 — предупреждение и грузим,
+  неизвестное — предупреждение и грузим, `0` — `exit 9` и указание на
+  `NZL-SetKernelDump.ps1`. Прежний `FAIL` при `7` убран.
+- `tools/NZL-Doctor.ps1` — те же режимы считаются `OK`, `3` — info, `0` — bad.
+- `tools/NZL-SetKernelDump.ps1` — идемпотентен: при 1/2/7 ничего не пишет и не
+  просит reboot (раньше он ещё и сравнивал неразвёрнутый `%SystemRoot%\MEMORY.DMP`
+  с `C:\Windows\MEMORY.DMP` и из-за этого каждый раз обещал перезагрузку).
+- `tools/NZL-Overlay.ps1` — предупреждает только при `0`.
+- `nzl/src/nzl_launcher.cpp` — hard stop `return 7` заменён на предупреждение
+  (для `0` и `3`) и продолжение. На машине получателя «оно не работает» из-за
+  отладочной настройки недопустимо; код возврата 7 больше не выдаётся.
+- README, `docs/LIVE-RUN.md` — текст приведён к новому правилу.
+
+Проверки: `tools/check_ps1.py` → `PS1_CHECKS_OK`; `zig c++ -target
+x86_64-windows-gnu -std=c++20 -Wall -Wextra -c` для `nzl_launcher.cpp` → чисто
+(`LAUNCHER_COMPILE_OK`).
+
+Владельцу: перезагрузка НЕ нужна, `.\NZL.bat dump` тоже не нужен. Достаточно
+`.\NZL.bat update -Apply`, затем `.\NZL.bat load` при закрытой игре.

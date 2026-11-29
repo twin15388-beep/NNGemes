@@ -27,9 +27,9 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 if (-not $SkipDumpCheck) {
     $cd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" -ErrorAction SilentlyContinue).CrashDumpEnabled
-    if ($cd -ne 2) {
-        Write-Nzl "ВНИМАНИЕ: CrashDumpEnabled=$cd, а не 2. Если что-то упадет, стека не будет."
-        Write-Nzl "Продолжаю (это оверлей в user mode, драйвер уже загружен). Для полного дампа:"
+    if ($cd -eq 0) {
+        Write-Nzl "ВНИМАНИЕ: CrashDumpEnabled=0 - дампы выключены, при BSOD стека не будет."
+        Write-Nzl "Продолжаю (это оверлей в user mode, драйвер уже загружен). Для дампа:"
         Write-Nzl "  powershell -ExecutionPolicy Bypass -File tools\NZL-SetKernelDump.ps1  + перезагрузка"
     }
 }

@@ -79,10 +79,12 @@ if ($kdmapper -ne "") {
 # 4. Kernel dump: without it a third crash gives an empty stack again.
 try {
     $cd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" -ErrorAction Stop).CrashDumpEnabled
-    if ($cd -eq 2) {
-        Write-Ok "kernel dump включён (CrashDumpEnabled=2)"
+    if ($cd -eq 1 -or $cd -eq 2 -or $cd -eq 7) {
+        Write-Ok "дампы памяти включены (CrashDumpEnabled=$cd: 1=complete, 2=kernel, 7=automatic)"
+    } elseif ($cd -eq 3) {
+        Write-Info "CrashDumpEnabled=3 (small dump): при BSOD стек может быть пустым; .\NZL.bat dump затем перезагрузка"
     } else {
-        Write-Bad "CrashDumpEnabled=$cd, нужен 2"
+        Write-Bad "CrashDumpEnabled=$cd - дампы памяти выключены"
         $next += ".\NZL.bat dump  и затем перезагрузка"
     }
 } catch {

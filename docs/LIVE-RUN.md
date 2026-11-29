@@ -38,10 +38,13 @@ cd "D:\NZL Rob run"
 Эквивалент вручную, тоже из любой папки:
 
 1. `powershell -NoProfile -ExecutionPolicy Bypass -File "D:\NZL Rob run\tools\NZL-SetKernelDump.ps1"`
-   → если пишет `Kernel dump уже настроен` — ничего не делать; если меняет
-   настройки — `Restart-Computer` и начать заново.
+   → если пишет `Дамп с kernel-памятью уже включён` — ничего не делать
+   (на `CrashDumpEnabled=7` это обычный случай); если меняет настройки —
+   `Restart-Computer` и начать заново.
 2. `powershell -NoProfile -ExecutionPolicy Bypass -File "D:\NZL Rob run\tools\NZL-LoadDriver.ps1"`
-   Скрипт сам откажется работать, если `CrashDumpEnabled != 2` (exit 9).
+   Скрипт откажется работать только при полностью выключенных дампах
+   (`CrashDumpEnabled=0`, exit 9). Режимы 1/2/7 — норма: все пишут
+   `MEMORY.DMP`, перезагрузка не нужна.
 3. Запустить игру через Steam, дойти до **матча** (не меню).
 4. `powershell -NoProfile -ExecutionPolicy Bypass -File "D:\NZL Rob run\tools\NZL-Probe.ps1"`
 5. `powershell -NoProfile -ExecutionPolicy Bypass -File "D:\NZL Rob run\tools\NZL-Overlay.ps1"`

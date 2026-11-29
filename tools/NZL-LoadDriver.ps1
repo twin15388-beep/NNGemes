@@ -72,14 +72,27 @@ if ($Kdmapper -eq "" -or -not (Test-Path $Kdmapper)) {
 }
 Write-Nzl "kdmapper: $Kdmapper"
 
-# --- Предохранитель после двух BSOD: нужен kernel dump для настоящего стека ---
+# --- Предохранитель после BSOD: нужен дамп, в котором есть kernel-память ---
+# 1 = complete, 2 = kernel, 7 = automatic: все три пишут C:\Windows\MEMORY.DMP и
+# дают настоящий стек. Windows по умолчанию ставит 7, и это нормальный режим -
+# раньше скрипт из-за него останавливался на ровном месте.
+# 0 = дампы выключены (блокируем), 3 = small dump (пускаем, но предупреждаем).
 $cd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" -ErrorAction SilentlyContinue).CrashDumpEnabled
-if ($cd -ne 2) {
-    Write-Nzl "FAIL: CrashDumpEnabled=$cd, нужен 2 (kernel dump). Без него третий краш опять даст пустой стек."
+if ($cd -eq 0) {
+    Write-Nzl "FAIL: CrashDumpEnabled=0 - дампы памяти выключены, при BSOD не останется ничего для разбора."
     Write-Nzl "Выполни: powershell -ExecutionPolicy Bypass -File tools\NZL-SetKernelDump.ps1, затем Restart-Computer, и только потом загрузка драйвера."
     exit 9
 }
-Write-Nzl "Kernel dump включён (CrashDumpEnabled=2): OK"
+switch ($cd) {
+    1 { Write-Nzl "Дампы: complete memory dump (CrashDumpEnabled=1) - MEMORY.DMP будет: OK" }
+    2 { Write-Nzl "Дампы: kernel memory dump (CrashDumpEnabled=2): OK" }
+    7 { Write-Nzl "Дампы: automatic memory dump (CrashDumpEnabled=7) - это kernel-класс, MEMORY.DMP будет: OK" }
+    3 {
+        Write-Nzl "ВНИМАНИЕ: CrashDumpEnabled=3 (small dump). Стека упавшего потока может не оказаться."
+        Write-Nzl "Если снова будет BSOD: .\NZL.bat dump, перезагрузка, и только потом драйвер. Сейчас гружу."
+    }
+    default { Write-Nzl "ВНИМАНИЕ: неизвестный CrashDumpEnabled=$cd; гружу, но стек может не сохраниться." }
+}
 
 # --- Повторная проверка перед kdmapper: не маппить второй экземпляр ---
 if (Test-Path $reg) {

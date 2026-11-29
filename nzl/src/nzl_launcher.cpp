@@ -7,9 +7,10 @@
 // message nobody can act on.
 //
 // This is the same idea done natively. NZL-Package.ps1 appends an archive to this
-// executable, so the shipped file is ONE .exe: it unpacks itself, checks the two
-// things that make a fresh PC fail (memory integrity and kernel dumps), maps the
-// driver if it is not already there, waits for the game and starts the overlay.
+// executable, so the shipped file is ONE .exe: it unpacks itself, refuses to run
+// when memory integrity (HVCI) is on, warns when memory dumps are switched off,
+// maps the driver if it is not already there, waits for the game and starts the
+// overlay.
 // Nothing is installed system-wide: the payload lands in %LOCALAPPDATA%\NZL-Studio
 // and can be deleted at any time.
 //
@@ -340,18 +341,22 @@ int main() {
       (void)getchar();
       return 6;
     }
+    // CrashDumpEnabled: 1 complete, 2 kernel, 7 automatic. All three end up in
+    // MEMORY.DMP with kernel memory, and 7 is the Windows default, so none of
+    // them may block the launch. Only 0 (dumps off) deserves a warning - and even
+    // then the overlay still runs, because on a recipient PC a hard stop here
+    // looks exactly like "the file does not work".
     const DWORD dump = read_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\"
                                                     L"CrashControl",
                                   L"CrashDumpEnabled", 0);
-    if (dump != 2) {
-      say("[NZL] Kernel dumps are OFF on this PC.");
-      say("[NZL] A mapped driver can blue-screen the machine; without a dump there");
-      say("[NZL] is nothing to analyse afterwards, so this file will not load it.");
-      say("Enable it: System - Advanced - Startup and Recovery - 'Kernel memory dump',");
-      say("reboot, then run this file again.");
-      say("Press Enter to close.");
-      (void)getchar();
-      return 7;
+    if (dump == 0) {
+      say("[NZL] Warning: Windows memory dumps are switched off on this PC.");
+      say("[NZL] If the driver ever blue-screens this machine there will be nothing");
+      say("[NZL] to look at afterwards. System - Advanced - Startup and Recovery -");
+      say("[NZL] 'Kernel memory dump' turns them on. Continuing anyway.");
+    } else if (dump == 3) {
+      say("[NZL] Warning: only small memory dumps are enabled (CrashDumpEnabled=3).");
+      say("[NZL] A crash stack may come out empty. Continuing anyway.");
     }
     say("[NZL] Loading the driver...");
     const std::wstring command = L"\"" + kdmapper + L"\" \"" + driver + L"\"";
