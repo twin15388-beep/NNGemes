@@ -337,7 +337,7 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       {}, {}, {},  // loot coordinate members are unknown; leave the feature gated off
       offset(0x60, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; WorldEntitiesModel._cars"),
       offset(0xC0, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; CarModel.Transform"),
-      offset(0x38, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; VehicleTransformModel center-of-mass position; runtime class/plausibility gates"),
+      offset(0x28, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-29 (world+0x060 CarModel x20): VehicleTransformModel floats at +0x28/+0x2C/+0x30 read -207.19 / 2.47 / -74.10, a street-level place in the same scene as the players; the SDK's 0x38 holds 0.0 in this build and yielded no cars at all"),
       offset(0x190, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x190 -> BuildingModel (houses), 7 objects in that match"),
       offset(0xB8, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0xB8 -> SecurityPanelModel (house protection panel), 4 objects"),
       offset(0x30, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x30 -> SecurityAlarmModel (alarm module), 7 objects"),

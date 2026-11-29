@@ -2,6 +2,7 @@
 // NZL ESP pipeline: memory -> snapshot -> projection -> draw commands.
 // No Windows/D3D here: draw commands are plain data the overlay renders.
 #include "nzl/chain.h"
+#include <cmath>
 #include <string>
 #include <vector>
 namespace nzl {
@@ -74,6 +75,23 @@ bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, 
 // and for somebody standing right in front of the owner one of those two points
 // is often outside the frame - rejecting it deleted the whole box, which is the
 // other half of "the box is not on the person".
+// A lens is described by one angle plus the aspect ratio: the horizontal field
+// is wider than the vertical one by exactly the aspect, i.e.
+//   tan(hFov/2) = aspect * tan(vFov/2).
+// The game stores one of the two at cam+0x58 and nothing in memory says which,
+// so both directions live here and the caller decides (overlay setting
+// fov_mode). Getting this pair backwards squeezes every point towards the
+// crosshair by the aspect ratio squared - boxes stay correct dead ahead and
+// drift off the further the target is from the centre of the screen.
+inline float vertical_fov_from_horizontal(float hfov_deg, float aspect) {
+  if (!(aspect > 0.01f)) return hfov_deg;
+  const float half = hfov_deg * 0.5f * 0.0174532925199433f;
+  return 2.0f * std::atan(std::tan(half) / aspect) / 0.0174532925199433f;
+}
+inline float horizontal_fov_from_vertical(float vfov_deg, float aspect) {
+  const float half = vfov_deg * 0.5f * 0.0174532925199433f;
+  return 2.0f * std::atan(std::tan(half) * aspect) / 0.0174532925199433f;
+}
 bool world_to_screen_loose(const CameraView& c, const Vec3f& w, float& sx,
                            float& sy, float& depth);
 // Box (feet->head 1.8m) + name/dist text commands for on-screen players.

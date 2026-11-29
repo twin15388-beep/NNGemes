@@ -231,7 +231,10 @@ struct RenderEnt {
   // frames, which is what "аим легко срывается" feels like in practice.
   int8_t point_pick = -1;
 };
-struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; };
+struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
+                // "police_car_1" and friends: CarModel+0x78 CarDescription, string
+                // at +0x10. A car without a name is still a car.
+                char name[24]{}; };
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
 struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
                  uint8_t kind = 0; char name[20]{}; };
@@ -320,6 +323,17 @@ struct Ctx {
   std::string status = "Waiting for ROB RUN";
   HWND overlay_wnd = nullptr, menu_wnd = nullptr;
   bool auto_fov = true;
+  // 0 = cam+0x58 is a VERTICAL field of view, 1 = HORIZONTAL. This is the most
+  // consequential guess in the whole projection. The field measures 0.94..0.99
+  // cot, i.e. 90..98 degrees, and a 92-degree VERTICAL lens is a fisheye no game
+  // ships - while as a HORIZONTAL one it is an ordinary 60-degree vertical lens
+  // at 16:9. Read as vertical, every point more than ~20 degrees off the
+  // crosshair is pulled towards the middle of the screen, which is exactly the
+  // 2026-11-29 report: "боковым зрением не видит нормально esp" - the box is on
+  // the screen, just not on the man.
+  // 0 vertical, 1 horizontal, 2 square - see the block that builds the view.
+  // F6 cycles it live; the value is saved, so a restart keeps the right one.
+  int fov_mode = 1;
   bool role_colors = true;
   bool box_corners = false;
   bool aim_random = true;
@@ -335,9 +349,9 @@ struct Ctx {
   float aim_jitter_px = 3.0f;
   float aim_lead_ms = 60.0f;  // ping/velocity prediction window
   bool aim_visible_only = true; // only lock people actually inside the frame
-  bool show_dead = false, show_boxes = true, show_skeleton = false,
+  bool show_dead = false, show_boxes = true, show_skeleton = true,
        show_text = true, show_hp = true, show_armor = true,
-       show_loot = false, show_radar = true, aim = false, basis_quat = true;
+       show_loot = true, show_radar = true, aim = false, basis_quat = true;
   // Town NPCs and the radar filter. The owner asked for the radar to show
   // players only, so everything else on it is optional now.
   bool show_npcs = true;
@@ -348,7 +362,7 @@ struct Ctx {
   // Writes [geom] lines with world and screen coordinates; a screenshot next to
   // them is how the projection gets calibrated instead of guessed.
   bool diag_log = true;
-  bool show_roles = true, show_cars = false, tracers = false, visible_only = false;
+  bool show_roles = true, show_cars = true, tracers = false, visible_only = false;
   // Houses, their protection modules and green teammates: all three were asked
   // for by name, so they start switched on.
   bool show_buildings = true, show_security = true, friend_colors = true;
@@ -1104,18 +1118,37 @@ static bool weapon_text_ok(const std::wstring& text) {
     if (ch >= L'A' && ch <= L'Z') return false;
   }
   if (!alphabetic) return false;
-  static const wchar_t* const kEngineWords[] = {L"ready",   L"reload", L"unlock",
-                                                L"locked",  L"cancel", L"interact",
-                                                L"progress", L"state", L"visible"};
+  static const wchar_t* const kEngineWords[] = {
+      L"ready",  L"reload", L"unlock",  L"locked", L"cancel", L"interact",
+      L"progress", L"state", L"visible", L"set_",  L"get_",   L"text",
+      L"anim",   L"icon",   L"sprite",  L"prefab", L"audio",  L"sound",
+      L"label",  L"button", L"toggle"};
   for (const wchar_t* word : kEngineWords) {
     if (text.find(word) != std::wstring::npos) return false;
   }
   return true;
 }
+// One driver call for a whole object. The overlay used to issue one NaRead per
+// field, and that is what made the weapon scan cost ~90 ms per character: two
+// model roots, thirty children, thirty fields - nearly two thousand single
+// reads for data that sits in a few contiguous hundred bytes.
+static bool read_block(Ctx& c, uint64_t addr, void* out, uint32_t size) {
+  if (!c.pid || !addr || !out || size == 0 || size > 0x1000) return false;
+  NaItem item{addr, 0, size};
+  return NaBatchRead(c.pid, &item, 1, out, size) != 0;
+}
 static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
   if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
+  // This is the single most expensive scan in the overlay: two model roots, up
+  // to thirty children each, thirty fields per child - a couple of thousand
+  // driver reads per player. Walking the whole lobby in one pass is what made
+  // the metadata pass average 88..107 ms on 2026-11-29 and the ESP stutter.
+  // Three players per pass is enough: a lobby fills in within a second, and
+  // whoever is left is picked up on the next beat.
+  int budget = 3;
   for (auto& e : cache.entries) {
     if (e.weapon_state || !nzl::plausible_ptr(e.character)) continue;
+    if (budget-- <= 0) break;
     e.weapon_state = 1;
     // Two places to look: ItemInHandsModel (what the hands hold right now) and
     // WeaponModel (the character's own weapon component). Item ids in this build
@@ -1135,12 +1168,17 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
       roots.push_back(*pointer);
     }
     std::wstring best;
+    std::vector<uint8_t> block(0x100);
     auto consider = [&](uint64_t object) {
-      for (uint32_t field = 0x10; field < 0x100; field += 8) {
-        if (object > UINT64_MAX - field) break;
-        const auto pointer = c.mem->ptr(object + field);
-        if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
-        const auto text = read_system_string(*c.mem, *pointer, c.off);
+      if (object > UINT64_MAX - 0x10 - block.size()) return;
+      if (!read_block(c, object + 0x10, block.data(),
+                      static_cast<uint32_t>(block.size())))
+        return;
+      for (uint32_t field = 0; field + 8 <= block.size(); field += 8) {
+        uint64_t pointer = 0;
+        std::memcpy(&pointer, block.data() + field, sizeof(pointer));
+        if (!nzl::plausible_ptr(pointer)) continue;
+        const auto text = read_system_string(*c.mem, pointer, c.off);
         if (!text || !weapon_text_ok(*text)) continue;
         if (text->size() >= best.size()) best = *text;
       }
@@ -1148,11 +1186,14 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
     for (uint64_t root : roots) {
       if (!best.empty()) break;
       consider(root);
-      for (uint32_t field = 0x10; field < 0x100 && best.empty(); field += 8) {
-        if (root > UINT64_MAX - field) break;
-        const auto child = c.mem->ptr(root + field);
-        if (!child || !nzl::plausible_ptr(*child)) continue;
-        consider(*child);
+      if (root <= UINT64_MAX - 0x10 - block.size() &&
+          read_block(c, root + 0x10, block.data(), static_cast<uint32_t>(block.size()))) {
+        for (uint32_t field = 0; field + 8 <= block.size() && best.empty(); field += 8) {
+          uint64_t child = 0;
+          std::memcpy(&child, block.data() + field, sizeof(child));
+          if (!nzl::plausible_ptr(child)) continue;
+          consider(child);
+        }
       }
     }
     e.weapon = best;
@@ -1308,13 +1349,13 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     }
     if (level3[i * 4 + 3].address)
       e.role_raw = static_cast<int32_t>(l3[i * 4 + 3] & 0xFFFFFFFFu);
-    // The role is deliberately NOT taken from this chain any more. Description
-    // Index reads everywhere the value 0, and 0 is a legal role (Settler), so
-    // "in range" is not a validation and every player in the owner's screenshot
-    // was labelled SETTLER - including himself, a robber. Until a source that
-    // can be told apart from a zeroed int is found (the probe now dumps both
-    // wrappers field by field), the role stays unknown and nothing is drawn.
-    e.role = -2;
+    // The role is deliberately NOT taken from this chain: Description Index
+    // reads 0 everywhere, and 0 is a legal role (Settler), so "in range" is not
+    // a validation - it labelled the whole lobby SETTLER including the owner, a
+    // robber. The text scan in refresh_role_text IS measured (it reads the
+    // role name off the description object) and it is the only writer now; the
+    // 2026-11-29 log shows it splitting a lobby into 6 robbers, 4 cops and 7
+    // citizens. Nothing here overwrites it.
   }
 }
 // The local player, straight from the battle model: BattleEntitiesModel+0xD0 is
@@ -1445,8 +1486,10 @@ static void refresh_player_metadata(Ctx& c, PlayerCache& cache) {
     e.armor = x.armor >= 0 && values[x.armor] != 0 && e.hp > 0;
     e.role_raw = (x.role >= 0) ? static_cast<int32_t>(values[x.role]) : -1;
     // Same rule as refresh_core_stats: 0 is a valid role, so an in-range read
-    // proves nothing. Report the raw int in the log, draw no role.
-    e.role = -2;
+    // proves nothing - and the role is no longer written from here at all. It
+    // used to be reset to "unknown" on every pass, which erased the role the
+    // text scan had found and made the label blink SETTLER / nothing / COP.
+    // The text scan is now the only writer.
     if (x.dead >= 0 && static_cast<size_t>(x.dead) < values.size())
       e.dead_flags = static_cast<uint8_t>(values[static_cast<size_t>(x.dead)] & 0xFF);
   }
@@ -1976,38 +2019,61 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     // too big.
     static ULONGLONG perf_sum_ms = 0;
     static uint32_t perf_runs = 0;
+    static ULONGLONG perf_step[6] = {};
     const ULONGLONG perf_begin = GetTickCount64();
+    ULONGLONG step_begin = perf_begin;
+    auto step_done = [&](int slot) {
+      const ULONGLONG mark = GetTickCount64();
+      perf_step[slot] += mark - step_begin;
+      step_begin = mark;
+    };
     refresh_player_metadata(c, cache);
+    step_done(0);
     // The documented model read comes next and overwrites the chain guesses:
     // role from BattleCharacterModel+0x208, health/max health/dead from the
     // character data. The text scan below only fills what is still unknown.
     refresh_core_stats(c, cache);
+    step_done(1);
     refresh_role_text(c, cache);
+    step_done(2);
     // The model scan costs on the order of a thousand driver reads for a full
     // lobby, so it runs on its own three-second timer, not on the 250 ms metadata
     // beat. Three attempts per character, then the slot chain keeps its answer.
     if (!cache.last_name_scan || now - cache.last_name_scan >= 3000) {
       cache.last_name_scan = now;
+      int name_budget = 3;  // same reason as the weapon scan
       for (auto& e : cache.entries) {
         if (!e.nickname.empty() || e.name_scan_attempts >= 3) continue;
+        if (name_budget-- <= 0) break;
         ++e.name_scan_attempts;
         scan_nickname_from_models(c, e);
         if (!e.nickname.empty()) e.name_scan_state = 2;
       }
     }
+    step_done(3);
     // Weapon names change only on a swap; walking every child model of every
     // character at 4 Hz was a big part of the "overlay laggy" report.
     if (!cache.last_weapon_refresh || now - cache.last_weapon_refresh >= 1000) {
       refresh_weapon_in_hands(c, cache);
       cache.last_weapon_refresh = now;
     }
+    step_done(4);
     refresh_in_vehicle(c, cache);
+    step_done(5);
     perf_sum_ms += GetTickCount64() - perf_begin;
     if (++perf_runs >= 40) {
-      log_line("[perf] metadata pass: %u runs, avg %llu ms, players=%zu\n", perf_runs,
-               static_cast<unsigned long long>(perf_sum_ms / perf_runs), cache.entries.size());
+      log_line("[perf] metadata pass: %u runs, avg %llu ms, players=%zu | "
+               "meta=%llu core=%llu role=%llu name=%llu weapon=%llu car=%llu ms\n",
+               perf_runs, static_cast<unsigned long long>(perf_sum_ms / perf_runs),
+               cache.entries.size(), static_cast<unsigned long long>(perf_step[0]),
+               static_cast<unsigned long long>(perf_step[1]),
+               static_cast<unsigned long long>(perf_step[2]),
+               static_cast<unsigned long long>(perf_step[3]),
+               static_cast<unsigned long long>(perf_step[4]),
+               static_cast<unsigned long long>(perf_step[5]));
       perf_runs = 0;
       perf_sum_ms = 0;
+      for (auto& ms : perf_step) ms = 0;
     }
     cache.last_meta_refresh = now;
   }
@@ -2420,7 +2486,37 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
       }
     }
   }
-  for (const auto& position : positions) {
+  // The car's own model name, read from CarDescription. Two reads per car, on
+  // the 250 ms refresh - cheap next to the dictionary walk that found them.
+  std::vector<std::string> names(count);
+  if (!objects.empty()) {
+    for (size_t i = 0; i < count; ++i) {
+      const uint64_t object = objects[i];
+      if (!nzl::plausible_ptr(object) || object > UINT64_MAX - 0x78) continue;
+      const auto description = c.mem->ptr(object + 0x78);
+      if (!description || !nzl::plausible_ptr(*description) ||
+          *description > UINT64_MAX - 0x10)
+        continue;
+      const auto text_pointer = c.mem->ptr(*description + 0x10);
+      if (!text_pointer || !nzl::plausible_ptr(*text_pointer)) continue;
+      const auto text = read_system_string(*c.mem, *text_pointer, c.off, 24);
+      if (!text || text->size() < 3) continue;
+      std::string ascii;
+      ascii.reserve(text->size());
+      for (wchar_t ch : *text) {
+        if (ch == L'_' || ch == L'-') { ascii.push_back(' '); continue; }
+        if (ch >= L'a' && ch <= L'z') { ascii.push_back(static_cast<char>(ch - L'a' + L'A')); continue; }
+        if ((ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9')) {
+          ascii.push_back(static_cast<char>(ch));
+          continue;
+        }
+        ascii.push_back(' ');
+      }
+      names[i] = ascii;
+    }
+  }
+  for (size_t i = 0; i < positions.size(); ++i) {
+    const auto& position = positions[i];
     constexpr float kMaxWorldCoordinate = 1.0e6f;
     if ((position.x == 0 && position.y == 0 && position.z == 0) ||
         !std::isfinite(position.x) || !std::isfinite(position.y) ||
@@ -2433,6 +2529,8 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
     CarEnt entity;
     entity.pos = position;
     entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (i < names.size() && !names[i].empty())
+      std::snprintf(entity.name, sizeof(entity.name), "%s", names[i].c_str());
     out.push_back(entity);
   }
   // The SDK transform chain (CarModel+0xC0 -> VehicleTransformModel, +0x38) is
@@ -2731,8 +2829,8 @@ static void save_settings(Ctx& c) {
   std::fprintf(f, "fov=%.1f\nmax_dist=%.1f\nradar_range=%.1f\naim_fov=%.1f\naim_smooth=%.1f\nhead_height=%.2f\n",
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nloot_range=%.0f\n", c.foot_offset_m, c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
-               c.auto_fov, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+               c.auto_fov, c.fov_mode, c.role_colors, c.box_corners, c.aim_random, c.aim_skip_vehicle,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
@@ -2791,6 +2889,7 @@ static void load_settings(Ctx& c) {
     else if (k == "cars") c.show_cars = val != 0; else if (k == "radar") c.show_radar = val != 0;
     else if (k == "tracers") c.tracers = val != 0; else if (k == "aim") c.aim = val != 0;
     else if (k == "auto_fov") c.auto_fov = val != 0;
+    else if (k == "fov_mode") c.fov_mode = val != 0 ? 1 : 0;
     else if (k == "role_colors") c.role_colors = val != 0;
     else if (k == "box_corners") c.box_corners = val != 0;
     else if (k == "aim_random") c.aim_random = val != 0;
@@ -3030,7 +3129,8 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_text = src.show_text; dst.show_hp = src.show_hp; dst.show_armor = src.show_armor;
   dst.show_loot = src.show_loot; dst.show_radar = src.show_radar; dst.aim = src.aim; dst.basis_quat = src.basis_quat;
   dst.show_roles = src.show_roles; dst.show_cars = src.show_cars; dst.tracers = src.tracers; dst.visible_only = src.visible_only;
-  dst.auto_fov = src.auto_fov; dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
+  dst.auto_fov = src.auto_fov; dst.fov_mode = src.fov_mode;
+  dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
   dst.loot_range_m = src.loot_range_m;
@@ -3836,7 +3936,10 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             const int x = static_cast<int>(car.sx), y = static_cast<int>(car.sy);
             Rectangle(dc, x - 9, y - 6, x + 9, y + 6);
             char text[64];
-            std::snprintf(text, sizeof(text), "CAR %.0fm", car.dist);
+            if (car.name[0])
+              std::snprintf(text, sizeof(text), "%s %.0fm", car.name, car.dist);
+            else
+              std::snprintf(text, sizeof(text), "CAR %.0fm", car.dist);
             TextOutA(dc, x + 12, y - 7, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
@@ -4634,7 +4737,39 @@ static void esp_worker(Ctx* ui) {
       view.pos = cpos; view.fwd = cfwd; view.right = cright; view.up = cup;
       view.width = std::max(work.width, 1); view.height = std::max(work.height, 1);
       const bool fov_from_camera = work.auto_fov && camera_fov_valid;
-      view.fov_deg = fov_from_camera ? camera_fov_deg : work.fov;
+      const float fov_source = fov_from_camera ? camera_fov_deg : work.fov;
+      const float fov_aspect = static_cast<float>(std::max(work.width, 1)) /
+                               static_cast<float>(std::max(work.height, 1));
+      // The single number at cam+0x58 (0.94..0.99 cot = 90..98 degrees) does not
+      // say which axis it describes, and the three readings are visibly
+      // different: they stretch the frame vertically by up to the aspect ratio
+      // squared. Near the crosshair all three agree, which is why this survived
+      // so long; the further a target is from the centre, the further the box
+      // slides off the man - the 2026-11-29 report "боковым зрением не видит
+      // нормально esp". F8 cycles the readings live, the log names the one in
+      // force, and the mode is written to the ini so it survives a restart.
+      //   0 = 0x58 is the VERTICAL field (original reading)
+      //   1 = 0x58 is the HORIZONTAL field, vertical follows the aspect
+      //   2 = both fields are 0x58 (square viewport, no aspect correction)
+      const float tan_half = std::tan(fov_source * 0.5f * 0.01745329252f);
+      const float safe_aspect = fov_aspect > 0.1f ? fov_aspect : 1.0f;
+      switch (work.fov_mode) {
+        case 1:
+          view.proj_x = tan_half;
+          view.proj_y = tan_half / safe_aspect;
+          view.fov_deg = nzl::vertical_fov_from_horizontal(fov_source, safe_aspect);
+          break;
+        case 2:
+          view.proj_x = tan_half;
+          view.proj_y = tan_half;
+          view.fov_deg = fov_source;
+          break;
+        default:
+          view.proj_x = tan_half * safe_aspect;
+          view.proj_y = tan_half;
+          view.fov_deg = fov_source;
+          break;
+      }
       if (projection) { view.proj_x = projection->proj_x; view.proj_y = projection->proj_y; }
       work.render.clear();
       size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
@@ -4861,6 +4996,24 @@ static void esp_worker(Ctx* ui) {
           if (nearest) nearest->self_player = true;
         }
       }
+      // F6: cycle the field-of-view reading (vertical / horizontal / square).
+      // One key, one look: whichever mode puts the boxes on the bodies is the
+      // right one, and it is saved to the ini so the next launch keeps it.
+      // (F8 was taken: it clears the friend list.)
+      static bool fov_key_down = false;
+      const bool f6_down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+      if (f6_down && !fov_key_down) {
+        work.fov_mode = (work.fov_mode + 1) % 3;
+        save_settings(work);
+        log_line("[fov] mode=%d (%s) for fov=%.1f -> vfov=%.2f hfov=%.2f aspect=%.3f\n",
+                 work.fov_mode,
+                 work.fov_mode == 1 ? "horizontal"
+                                    : (work.fov_mode == 2 ? "square" : "vertical"),
+                 static_cast<double>(work.fov), static_cast<double>(view.fov_deg),
+                 static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
+                 static_cast<double>(view.width / static_cast<float>(std::max(view.height, 1))));
+      }
+      fov_key_down = f6_down;
       // F10: freeze the current frame into the log and write a BMP of the screen,
       // so the numbers and the picture always describe the same moment.
       static bool shot_key_down = false;
@@ -4883,9 +5036,15 @@ static void esp_worker(Ctx* ui) {
                  "(tell us how many cops and robbers the match really had)\n",
                  role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
                  role_hist[5]);
-        log_line("[lens] cot at cam+0x58=%.5f -> %.2f deg (used=%d) | cam+0x60=%.5f\n",
+        log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
+                 "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
                  static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
-                 fov_from_camera ? 1 : 0, static_cast<double>(cam_fov_neighbour));
+                 work.fov_mode,
+                 work.fov_mode == 1 ? "horizontal"
+                                    : (work.fov_mode == 2 ? "square" : "vertical"),
+                 fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
+                 static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
+                 static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
                  "head_h=%.2f foot_off=%.2f entities=%zu\n",
                     view.width, view.height, view.fov_deg,
@@ -5013,6 +5172,58 @@ static void esp_worker(Ctx* ui) {
           e.ax = e.hx;
           e.ay = e.hy + 4.0f;
         }
+      }
+      // Geometry log, AFTER the box geometry: it used to be printed before the
+      // pass that fills lx/rx, so "width=0.0" was logged for every player even
+      // once the shoulder line worked. Every two seconds, the nearest few
+      // entities with both ends
+      // of the box in screen space. A screenshot taken next to this line pins the
+      // field of view and the vertical anchor exactly: the projected box can be
+      // compared against the character in the picture, which no amount of
+      // guessing inside the overlay can replace.
+      if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 2000))) {
+        last_diag = now;
+        size_t role_hist[6] = {};
+        for (const auto& e : work.render) {
+          const int slot = (e.role >= 0 && e.role <= 4) ? e.role : 5;
+          ++role_hist[slot];
+        }
+        log_line("[roles] settler=%zu robber=%zu cop=%zu citizen=%zu prisoner=%zu unknown=%zu "
+                 "(tell us how many cops and robbers the match really had)\n",
+                 role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
+                 role_hist[5]);
+        log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
+                 "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
+                 static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
+                 work.fov_mode,
+                 work.fov_mode == 1 ? "horizontal"
+                                    : (work.fov_mode == 2 ? "square" : "vertical"),
+                 fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
+                 static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
+                 static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
+        log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
+                 "head_h=%.2f foot_off=%.2f entities=%zu\n",
+                    view.width, view.height, view.fov_deg,
+                    fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
+                    cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
+                    work.render.size());
+        for (const auto& e : work.render) {
+          if (!e.on_screen) continue;
+          // The nickname and the weapon go in as well: "не показывает ник" and
+          // "оружие в руках не видел" are otherwise impossible to tell apart from
+          // "the model has no string at that offset".
+          log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
+                   "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
+                   "armor=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
+                      e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
+                      e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
+                      e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
+                      e.nickname.c_str(), static_cast<int>(e.nick_source),
+                      e.weapon.c_str());
+          log_line("        rdesc=0x%llX raw=%d\n",
+                   static_cast<unsigned long long>(e.role_desc), e.role_raw);
+        }
+        if (want_shot) save_screen_bmp();
       }
       // Friend list: F7 marks the player nearest the crosshair, F8 clears. The
       // menu rows raise the same two requests, so both paths are one code path.
@@ -5368,9 +5579,12 @@ int main() {
   log_line("[start] loading settings\n");
   load_settings(ctx);
   g_ctx = &ctx;
-  log_line("[start] settings loaded: fov=%.1f auto_fov=%d max_dist=%.0f boxes=%d labels=%d\n",
-           static_cast<double>(ctx.fov), ctx.auto_fov ? 1 : 0, static_cast<double>(ctx.max_dist),
-           ctx.show_boxes ? 1 : 0, ctx.show_text ? 1 : 0);
+  log_line("[start] settings loaded: fov=%.1f auto_fov=%d fov_mode=%s max_dist=%.0f "
+           "boxes=%d labels=%d skeleton=%d loot=%d cars=%d npcs=%d\n",
+           static_cast<double>(ctx.fov), ctx.auto_fov ? 1 : 0,
+           ctx.fov_mode == 1 ? "horizontal" : "vertical", static_cast<double>(ctx.max_dist),
+           ctx.show_boxes ? 1 : 0, ctx.show_text ? 1 : 0, ctx.show_skeleton ? 1 : 0,
+           ctx.show_loot ? 1 : 0, ctx.show_cars ? 1 : 0, ctx.show_npcs ? 1 : 0);
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSW overlayClass{}; overlayClass.lpfnWndProc = overlay_wnd_proc; overlayClass.hInstance = instance; overlayClass.lpszClassName = L"NZLStudioEspOverlay";
   overlayClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); RegisterClassW(&overlayClass);

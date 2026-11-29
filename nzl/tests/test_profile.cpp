@@ -51,8 +51,12 @@ int main() {
   check(!offsets.hp_live_verified && !offsets.armor_live_verified &&
             !offsets.role_live_verified && !offsets.loot_live_verified &&
             offsets.cars_profile_supported && offsets.cars_dictionary == 0x60 &&
-            offsets.car_transform == 0xC0 && offsets.car_position == 0x38,
+            offsets.car_transform == 0xC0 && offsets.car_position == 0x28,
         "unverified nested features stay disabled; car fields use exact-build profile gates");
+  // 0x38 was the public SDK's VehicleTransformModel centre-of-mass and read 0.0
+  // in the owner's build, so no car ever appeared. The owner's deep-2 dump of
+  // 2026-11-29 shows the street position at +0x28 in the same object -207.19 /
+  // 2.47 / -74.10 - so the pinned value moved with the evidence, not with a guess.
   check(offsets.building_dictionary == 0x190 && offsets.security_panel_dictionary == 0xB8 &&
             offsets.security_alarm_dictionary == 0x30 &&
             offsets.metal_detector_dictionary == 0x90,
