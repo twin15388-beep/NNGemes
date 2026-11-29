@@ -1145,11 +1145,14 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
   // the metadata pass average 88..107 ms on 2026-11-29 and the ESP stutter.
   // Three players per pass is enough: a lobby fills in within a second, and
   // whoever is left is picked up on the next beat.
-  int budget = 3;
+  int budget = 5;
+  static uint64_t diag_players = 0, diag_roots = 0, diag_found = 0;
+  static ULONGLONG diag_last = 0;
   for (auto& e : cache.entries) {
     if (e.weapon_state || !nzl::plausible_ptr(e.character)) continue;
     if (budget-- <= 0) break;
     e.weapon_state = 1;
+    ++diag_players;
     // Two places to look: ItemInHandsModel (what the hands hold right now) and
     // WeaponModel (the character's own weapon component). Item ids in this build
     // look like "lockpick_1" / "fukurou_spark_8" and sit one level below either
@@ -1167,6 +1170,7 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
         continue;
       roots.push_back(*pointer);
     }
+    diag_roots += roots.size();
     std::wstring best;
     std::vector<uint8_t> block(0x100);
     auto consider = [&](uint64_t object) {
@@ -1197,11 +1201,22 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
       }
     }
     e.weapon = best;
+    if (!best.empty()) ++diag_found;
     // A weapon that could not be read on the first pass is retried a couple of
     // times (the player may have been mid-swap), then left alone.
     if (best.empty() && e.weapon_attempts < 3) {
       e.weapon_state = 0;
       ++e.weapon_attempts;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (!diag_last || now - diag_last >= 10000) {
+      diag_last = now;
+      log_line("[weapon] scanned=%llu roots=%llu found=%llu (empty ids are normal: "
+               "this build keeps numeric ids for everyone but the local player)\n",
+               static_cast<unsigned long long>(diag_players),
+               static_cast<unsigned long long>(diag_roots),
+               static_cast<unsigned long long>(diag_found));
+      diag_players = diag_roots = diag_found = 0;
     }
   }
 }
@@ -5003,15 +5018,29 @@ static void esp_worker(Ctx* ui) {
       static bool fov_key_down = false;
       const bool f6_down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
       if (f6_down && !fov_key_down) {
-        work.fov_mode = (work.fov_mode + 1) % 3;
+        // `work` is a per-frame copy of the context (copy_config() rebuilds it at
+        // the top of every frame), so changing it here changed nothing: the mode
+        // fell back before the next frame drew anything, and the 2026-11-29 log
+        // shows sixteen presses all reporting "mode=2" for that reason. The
+        // context is the thing that persists.
+        const int next_mode = (work.fov_mode + 1) % 3;
+        {
+          std::lock_guard<std::mutex> lock(g_state_mutex);
+          ui->fov_mode = next_mode;
+        }
+        work.fov_mode = next_mode;
         save_settings(work);
-        log_line("[fov] mode=%d (%s) for fov=%.1f -> vfov=%.2f hfov=%.2f aspect=%.3f\n",
+        const float aspect = view.width / static_cast<float>(std::max(view.height, 1));
+        const float source_fov = fov_source;
+        log_line("[fov] mode=%d (%s) saved; source %.2f deg at aspect %.3f -> mode 0 "
+                 "vertical %.2f, mode 1 horizontal->vertical %.2f, mode 2 square %.2f\n",
                  work.fov_mode,
                  work.fov_mode == 1 ? "horizontal"
                                     : (work.fov_mode == 2 ? "square" : "vertical"),
-                 static_cast<double>(work.fov), static_cast<double>(view.fov_deg),
-                 static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
-                 static_cast<double>(view.width / static_cast<float>(std::max(view.height, 1))));
+                 static_cast<double>(source_fov), static_cast<double>(aspect),
+                 static_cast<double>(source_fov),
+                 static_cast<double>(nzl::vertical_fov_from_horizontal(source_fov, aspect)),
+                 static_cast<double>(source_fov));
       }
       fov_key_down = f6_down;
       // F10: freeze the current frame into the log and write a BMP of the screen,
@@ -5020,55 +5049,6 @@ static void esp_worker(Ctx* ui) {
       const bool f10_down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
       const bool want_shot = f10_down && !shot_key_down;
       shot_key_down = f10_down;
-      // Geometry log. Every two seconds, the nearest few entities with both ends
-      // of the box in screen space. A screenshot taken next to this line pins the
-      // field of view and the vertical anchor exactly: the projected box can be
-      // compared against the character in the picture, which no amount of
-      // guessing inside the overlay can replace.
-      if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 2000))) {
-        last_diag = now;
-        size_t role_hist[6] = {};
-        for (const auto& e : work.render) {
-          const int slot = (e.role >= 0 && e.role <= 4) ? e.role : 5;
-          ++role_hist[slot];
-        }
-        log_line("[roles] settler=%zu robber=%zu cop=%zu citizen=%zu prisoner=%zu unknown=%zu "
-                 "(tell us how many cops and robbers the match really had)\n",
-                 role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
-                 role_hist[5]);
-        log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
-                 "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
-                 static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
-                 work.fov_mode,
-                 work.fov_mode == 1 ? "horizontal"
-                                    : (work.fov_mode == 2 ? "square" : "vertical"),
-                 fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
-                 static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
-                 static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
-        log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
-                 "head_h=%.2f foot_off=%.2f entities=%zu\n",
-                    view.width, view.height, view.fov_deg,
-                    fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
-                    cfwd.x, cfwd.y, cfwd.z, work.head_height_m, work.foot_offset_m,
-                    work.render.size());
-        for (const auto& e : work.render) {
-          if (!e.on_screen) continue;
-          // The nickname and the weapon go in as well: "не показывает ник" and
-          // "оружие в руках не видел" are otherwise impossible to tell apart from
-          // "the model has no string at that offset".
-          log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
-                   "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                   "armor=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
-                      e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
-                      e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
-                      e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
-                      e.nickname.c_str(), static_cast<int>(e.nick_source),
-                      e.weapon.c_str());
-          log_line("        rdesc=0x%llX raw=%d\n",
-                   static_cast<unsigned long long>(e.role_desc), e.role_raw);
-        }
-        if (want_shot) save_screen_bmp();
-      }
       // Single geometry pass: who sits in a car, where the box is, where the aim
       // point is. All three use the same feet point, so they can never disagree -
       // which is what "бокс поднят" was.
@@ -5214,10 +5194,13 @@ static void esp_worker(Ctx* ui) {
           // "the model has no string at that offset".
           log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
                    "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                   "armor=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
+                   "armor=%d skel=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
+                      // Real bones actually projected for this player, not "the
+                      // feature is switched on": 0 means the rig never resolved.
+                      static_cast<int>(e.skel_count),
                       e.nickname.c_str(), static_cast<int>(e.nick_source),
                       e.weapon.c_str());
           log_line("        rdesc=0x%llX raw=%d\n",
