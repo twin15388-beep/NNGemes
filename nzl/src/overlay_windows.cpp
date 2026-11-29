@@ -30,6 +30,7 @@
 #include <iterator>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <windowsx.h>
 
 #include "nzl/chain.h"
@@ -232,20 +233,23 @@ struct RenderEnt {
   int8_t point_pick = -1;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
+                uint64_t addr = 0;
                 // "police_car_1" and friends: CarModel+0x78 CarDescription, string
                 // at +0x10. A car without a name is still a car.
                 char name[24]{}; };
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
 struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
+                 uint64_t addr = 0;
                  uint8_t kind = 0; char name[20]{}; };
 // Town NPC: "white civilians". They come from a different dictionary than the
 // players, so they need their own snapshot and their own box style.
-struct NpcEnt { nzl::Vec3f pos{}; float dist = 0; float hx = 0, hy = 0, fx = 0, fy = 0;
+struct NpcEnt { nzl::Vec3f pos{}; float dist = 0; float hx = 0, hy = 0, fx = 0, fy = 0; uint64_t addr = 0;
                 bool on_screen = false; bool box_valid = false; bool from_dictionary = false; };
 // 0 house, 1 security panel, 2 alarm module, 3 metal detector. Houses are big
 // static objects; the other three are the protection modules standing on them,
 // which is what the owner asked to see ("дома и модули на них").
-struct StructEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false; uint8_t kind = 0; };
+struct StructEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
+                   uint8_t kind = 0; uint64_t addr = 0; };
 // Loot. The two live dictionaries are WorldEntitiesModel+0xA0
 // (RandomLootObjectModel, 19 in the owner's run) and +0xB0 (LootNodeModel, 59).
 // Neither model carries the transform directly - the probe found BoolData,
@@ -280,6 +284,13 @@ struct Ctx {
   // walk from hundreds of driver reads per second into a handful per minute - the
   // ESP started lagging exactly when those dictionaries were added.
   std::unordered_map<uint64_t, std::pair<nzl::Vec3f, ULONGLONG>> pos_cache;
+  std::unordered_map<uint64_t, std::pair<std::string, ULONGLONG>> loot_name_cache;
+  // The dictionary walks (loot, NPCs, structures) used to run to completion in
+  // whatever frame they started in, and one of them measured 600..690 ms in the
+  // owner's run: the ESP and the aim froze, then jumped. They now stop at this
+  // deadline and continue next frame with what the position cache already knows.
+  // 0 = no limit.
+  ULONGLONG snapshot_deadline = 0;
   std::vector<CarEnt> cars;
   std::unordered_map<uint64_t, std::string> class_name_cache;
   // One path per dictionary: ground items (RandomLootObjectModel) and crates /
@@ -546,6 +557,8 @@ static std::vector<uint64_t> dict_values(Ctx& c, uint64_t dict,
   // capacity. Scanning only *count slots is why players went missing.
   const int total = static_cast<int>(*capacity);
   for (int base = 0; base < total; base += 24) {
+    // Only the snapshot lanes set a deadline; the player path leaves it at zero.
+    if (c.snapshot_deadline && GetTickCount64() > c.snapshot_deadline) break;
     const int n = std::min(24, total - base);
     std::vector<NaItem> items;
     std::vector<uint8_t> buffer(static_cast<size_t>(n) * 16, 0);
@@ -2232,6 +2245,84 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
 // (-471.69, 12.69, 101.87), the same triple as the plot description. That is
 // exact and cheap, so it is tried before the float-triple search, which stays as
 // the fallback for models that keep the vector inline (the loot does).
+// True once this frame's dictionary budget is gone. Every walk below asks before
+// touching the next object, so no single frame can ever block for long.
+static bool snapshot_budget_spent(Ctx& c) {
+  return c.snapshot_deadline && GetTickCount64() > c.snapshot_deadline;
+}
+// A walk that ran out of budget returns a prefix of the dictionary. Merging it
+// with the previous list keeps the markers it did not reach instead of blinking
+// them off for one refresh.
+template <typename Ent>
+static void merge_snapshot(std::vector<Ent>& into, const std::vector<Ent>& fresh) {
+  if (fresh.empty()) return;
+  std::unordered_set<uint64_t> seen;
+  seen.reserve(fresh.size() * 2);
+  for (const auto& entity : fresh) seen.insert(entity.addr);
+  std::vector<Ent> merged;
+  merged.reserve(fresh.size() + into.size());
+  for (const auto& entity : fresh) merged.push_back(entity);
+  for (const auto& entity : into)
+    if (!seen.count(entity.addr)) merged.push_back(entity);
+  into.swap(merged);
+}
+// One line per ten seconds per dictionary lane: how many passes ran, how many had
+// to be cut short by the budget, and how long the worst one took. If the cuts
+// stay high the lane is doing too much work per refresh and its interval has to
+// grow; if the worst pass is tiny the budget never bit and this is not the lag.
+static void note_snapshot_pass(const char* lane, bool partial, ULONGLONG ms) {
+  struct Lane {
+    const char* name;
+    uint32_t passes;
+    uint32_t cuts;
+    ULONGLONG worst;
+  };
+  static Lane lanes[3] = {{"loot", 0, 0, 0}, {"npcs", 0, 0, 0}, {"structs", 0, 0, 0}};
+  static ULONGLONG last_log = 0;
+  for (auto& entry : lanes) {
+    if (std::strcmp(entry.name, lane) != 0) continue;
+    ++entry.passes;
+    if (partial) ++entry.cuts;
+    if (ms > entry.worst) entry.worst = ms;
+  }
+  const ULONGLONG now = GetTickCount64();
+  if (!last_log || now - last_log < 10000) return;
+  last_log = now;
+  char text[256];
+  int used = std::snprintf(text, sizeof(text), "[snap]");
+  for (auto& entry : lanes) {
+    if (used <= 0 || static_cast<size_t>(used) >= sizeof(text)) break;
+    const int wrote = std::snprintf(text + used, sizeof(text) - static_cast<size_t>(used),
+                                    " %s=%u passes/%u cut/worst %llums", entry.name,
+                                    entry.passes, entry.cuts,
+                                    static_cast<unsigned long long>(entry.worst));
+    if (wrote <= 0) break;
+    used += wrote;
+    entry.passes = 0;
+    entry.cuts = 0;
+    entry.worst = 0;
+  }
+  log_line("%s\n", text);
+}
+// Loot names never change for an object, and resolving one costs a scan of the
+// object plus one level of children; the same hundred objects were rescanned
+// every two seconds. The cache is keyed by address with a generous lifetime.
+static void loot_name_cached(Ctx& c, uint64_t object, char (&out)[20]) {
+  const ULONGLONG now = GetTickCount64();
+  const auto found = c.loot_name_cache.find(object);
+  if (found != c.loot_name_cache.end()) {
+    if (now - found->second.second < 120000) {
+      std::snprintf(out, sizeof(out), "%s", found->second.first.c_str());
+      return;
+    }
+    c.loot_name_cache.erase(found);
+  }
+  loot_name_from(c, object, out);
+  if (out[0]) {
+    if (c.loot_name_cache.size() > 2048) c.loot_name_cache.clear();
+    c.loot_name_cache.emplace(object, std::make_pair(std::string(out), now));
+  }
+}
 static std::optional<nzl::Vec3f> position_from_child_model(Ctx& c, uint64_t object,
                                                            const nzl::Vec3f& local,
                                                            uint32_t* field_out = nullptr) {
@@ -2289,6 +2380,10 @@ static LootPath resolve_loot_path(Ctx& c, uint64_t object,
   const uint32_t inner_fields[] = {0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48};
   uint8_t blob[0x80]{};
   for (uint32_t field : outer_fields) {
+    // A layout search is the most expensive single object there is (23 outer
+    // fields by 8 inner ones); if the frame's budget is gone, give up and try
+    // again on the next pass instead of stalling the picture.
+    if (snapshot_budget_spent(c)) return path;
     if (object > UINT64_MAX - field) break;
     const auto child = c.mem->ptr(object + field);
     if (!child || !nzl::plausible_ptr(*child)) continue;
@@ -2326,7 +2421,8 @@ static LootPath resolve_loot_path(Ctx& c, uint64_t object,
 // Town NPCs live in their own dictionary and are not BattleCharacterModel, so
 // the player roster never contained them ("белых гражданских не показывает").
 // Their boxes are drawn hollow and white so they cannot be mistaken for players.
-static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
+static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local,
+                                         bool* partial = nullptr) {
   std::vector<NpcEnt> out;
   const uint32_t offset = c.off.vigilant_npc_dictionary;
   if (!c.mem || !offset || !nzl::plausible_ptr(c.chain.world_entities)) return out;
@@ -2336,6 +2432,7 @@ static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
   const auto objects = dict_values(c, *dict);
   for (uint64_t object : objects) {
     if (out.size() >= 64) break;
+    if (snapshot_budget_spent(c)) { if (partial) *partial = true; break; }
     const auto position = cached_position(c, object, local);
     if (!position) continue;
     const float dx = position->x - local.x;
@@ -2344,6 +2441,7 @@ static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
     const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (dist < 1.0f) continue;
     NpcEnt npc;
+    npc.addr = object;
     npc.pos = *position;
     npc.dist = dist;
     npc.from_dictionary = true;
@@ -2351,7 +2449,8 @@ static std::vector<NpcEnt> snapshot_npcs(Ctx& c, const nzl::Vec3f& local) {
   }
   return out;
 }
-static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
+static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local,
+                                          bool* partial = nullptr) {
   std::vector<LootEnt> out;
   if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
   // Four kinds, four dictionaries. They were all found in the owner's deep dump
@@ -2384,10 +2483,11 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
       // own feet; nothing real is that close.
       if (dist < 1.5f) return;
       LootEnt entity;
+      entity.addr = object;
       entity.pos = position;
       entity.dist = dist;
       entity.kind = sources[slot].kind;
-      loot_name_from(c, object, entity.name);
+      loot_name_cached(c, object, entity.name);
       out.push_back(entity);
     };
 
@@ -2398,6 +2498,7 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
     size_t exact = 0;
     for (uint64_t object : objects) {
       if (exact >= 200) break;
+      if (snapshot_budget_spent(c)) { if (partial) *partial = true; break; }
       const auto position = cached_position(c, object, local);
       if (!position) continue;
       add(*position, object);
@@ -2408,17 +2509,23 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local) {
     // Fallback: the layout search, kept for models that store the vector inline.
     if (!c.loot_paths[slot].valid && c.loot_path_attempts[slot] >= 4) continue;
     if (!c.loot_paths[slot].valid) {
+      bool gave_up = false;
       for (uint64_t object : objects) {
+        if (snapshot_budget_spent(c)) { gave_up = true; if (partial) *partial = true; break; }
         c.loot_paths[slot] = resolve_loot_path(c, object, local);
         if (c.loot_paths[slot].valid) break;
       }
-      c.loot_path_attempts[slot] = c.loot_paths[slot].valid ? 0 : c.loot_path_attempts[slot] + 1;
+      // An attempt abandoned for time is not a failed attempt: counting it would
+      // make the overlay give up on a dictionary it simply never got to finish.
+      if (!gave_up)
+        c.loot_path_attempts[slot] = c.loot_paths[slot].valid ? 0 : c.loot_path_attempts[slot] + 1;
     }
     if (!c.loot_paths[slot].valid) continue;
     const size_t out_before = out.size();
     size_t failures = 0, resolved = 0;
     for (uint64_t object : objects) {
       if (resolved >= 200) break;
+      if (snapshot_budget_spent(c)) { if (partial) *partial = true; break; }
       const auto position = loot_position_from(c, object, local, c.loot_paths[slot]);
       if (!position) { ++failures; continue; }
       const size_t size_before = out.size();
@@ -2611,7 +2718,8 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
 // hold exactly these classes, but none of the models documents a transform, so
 // the position is found the same way the loot finds it: a recognised float
 // triple inside a child object, resolved once per dictionary and reused.
-static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& local) {
+static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& local,
+                                                  bool* partial = nullptr) {
   std::vector<StructEnt> out;
   if (!c.mem || !nzl::plausible_ptr(c.chain.world_entities)) return out;
   struct Source { uint32_t offset; uint8_t kind; const char* klass; bool want; };
@@ -2644,11 +2752,12 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
     // This used to be gated on a valid layout path, so a dictionary whose objects
     // all carry PositionModel (the plots on player bases do) was skipped whole:
     // that is why houses outside town never appeared.
-    auto add_position = [&](const nzl::Vec3f& position) {
+    auto add_position = [&](const nzl::Vec3f& position, uint64_t object) {
       const float dx = position.x - local.x;
       const float dy = position.y - local.y;
       const float dz = position.z - local.z;
       StructEnt entity;
+      entity.addr = object;
       entity.pos = position;
       entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
       entity.kind = sources[slot].kind;
@@ -2658,23 +2767,28 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
     std::vector<uint64_t> remaining;
     for (uint64_t object : objects) {
       if (exact >= 200) break;
+      if (snapshot_budget_spent(c)) { if (partial) *partial = true; break; }
       const auto position = cached_position(c, object, local);
       if (!position) { remaining.push_back(object); continue; }
-      add_position(*position);
+      add_position(*position, object);
       ++exact;
     }
     if (remaining.empty()) continue;
     if (!c.struct_paths[slot].valid && c.struct_attempts[slot] < 6) {
+      bool gave_up = false;
       for (uint64_t object : remaining) {
+        if (snapshot_budget_spent(c)) { gave_up = true; if (partial) *partial = true; break; }
         c.struct_paths[slot] = resolve_loot_path(c, object, local);
         if (c.struct_paths[slot].valid) break;
       }
-      c.struct_attempts[slot] = c.struct_paths[slot].valid ? 0 : c.struct_attempts[slot] + 1;
+      if (!gave_up)
+        c.struct_attempts[slot] = c.struct_paths[slot].valid ? 0 : c.struct_attempts[slot] + 1;
     }
     if (!c.struct_paths[slot].valid) continue;
     size_t resolved = 0, attempts = 0, position_models = exact;
     for (uint64_t object : remaining) {
       if (resolved >= 200 || attempts >= 400) break;
+      if (snapshot_budget_spent(c)) { if (partial) *partial = true; break; }
       ++attempts;
       const auto position = loot_position_from(c, object, local, c.struct_paths[slot]);
       if (!position) continue;
@@ -2682,6 +2796,7 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
       const float dy = position->y - local.y;
       const float dz = position->z - local.z;
       StructEnt entity;
+      entity.addr = object;
       entity.pos = *position;
       entity.dist = std::sqrt(dx * dx + dy * dy + dz * dz);
       entity.kind = sources[slot].kind;
@@ -4980,8 +5095,47 @@ static void esp_worker(Ctx* ui) {
         // address for five seconds, so these lanes only re-walk the dictionaries.
         if (!last_loot_refresh || now - last_loot_refresh >= 2000) {
           enter_phase("loot");
-          work.loot = snapshot_loot(work, cpos);
-          last_loot_refresh = now;
+          bool partial = false;
+          const ULONGLONG pass_start = GetTickCount64();
+          work.snapshot_deadline = pass_start + 8;
+          auto fresh = snapshot_loot(work, cpos, &partial);
+          work.snapshot_deadline = 0;
+          if (partial) merge_snapshot(work.loot, fresh); else work.loot.swap(fresh);
+          note_snapshot_pass("loot", partial, GetTickCount64() - pass_start);
+          // Does the name reader work at all? The owner asked where the item
+          // names went, and the answer is either "the objects carry no id string
+          // where we look" or "the id is there and the scan misses it".
+          {
+            static ULONGLONG last_loot_diag = 0;
+            static uint32_t named = 0, total = 0, per_kind[4] = {0, 0, 0, 0};
+            static char sample[3][24] = {{0}, {0}, {0}};
+            uint32_t seen_now = 0;
+            for (const auto& loot : work.loot) {
+              ++total;
+              ++per_kind[loot.kind < 4 ? loot.kind : 0];
+              ++seen_now;
+              if (!loot.name[0]) continue;
+              ++named;
+              if (!sample[0][0]) std::snprintf(sample[0], sizeof(sample[0]), "%s", loot.name);
+              else if (!sample[1][0]) std::snprintf(sample[1], sizeof(sample[1]), "%s", loot.name);
+              else if (!sample[2][0]) std::snprintf(sample[2], sizeof(sample[2]), "%s", loot.name);
+            }
+            (void)seen_now;
+            if (!last_loot_diag || now - last_loot_diag >= 10000) {
+              last_loot_diag = now;
+              log_line("[loot] %u objects, %u named (%.0f%%), kinds 0/1/2/3 = %u/%u/%u/%u, "
+                       "names: \"%s\" \"%s\" \"%s\"\n",
+                       total, named, total ? 100.0 * named / total : 0.0, per_kind[0],
+                       per_kind[1], per_kind[2], per_kind[3], sample[0], sample[1], sample[2]);
+              named = total = 0;
+              per_kind[0] = per_kind[1] = per_kind[2] = per_kind[3] = 0;
+              sample[0][0] = sample[1][0] = sample[2][0] = 0;
+            }
+          }
+          // A pass cut short by the budget resumes shortly instead of waiting for
+          // the next full interval: the work moves forward in 8 ms slices, and the
+          // picture never stops.
+          last_loot_refresh = partial ? now - 2000 + 150 : now;
         }
         for (auto& loot : work.loot) {
           float dx = loot.pos.x - cpos.x, dy = loot.pos.y - cpos.y, dz = loot.pos.z - cpos.z;
@@ -4996,8 +5150,14 @@ static void esp_worker(Ctx* ui) {
         // NPCs stand still; a two-second walk keeps the driver quiet.
         if (!last_npc_refresh || now - last_npc_refresh >= 2000) {
           enter_phase("npcs");
-          work.npcs = snapshot_npcs(work, cpos);
-          last_npc_refresh = now;
+          bool partial = false;
+          const ULONGLONG pass_start = GetTickCount64();
+          work.snapshot_deadline = pass_start + 8;
+          auto fresh = snapshot_npcs(work, cpos, &partial);
+          work.snapshot_deadline = 0;
+          if (partial) merge_snapshot(work.npcs, fresh); else work.npcs.swap(fresh);
+          note_snapshot_pass("npcs", partial, GetTickCount64() - pass_start);
+          last_npc_refresh = partial ? now - 2000 + 150 : now;
         }
         for (auto& npc : work.npcs) {
           const float dx = npc.pos.x - cpos.x, dy = npc.pos.y - cpos.y, dz = npc.pos.z - cpos.z;
@@ -5017,8 +5177,15 @@ static void esp_worker(Ctx* ui) {
         // Houses do not move; two seconds is plenty and keeps the driver idle.
         if (!last_struct_refresh || now - last_struct_refresh >= 3000) {
           enter_phase("structs");
-          work.structures = snapshot_structures(work, cpos);
-          last_struct_refresh = now;
+          bool partial = false;
+          const ULONGLONG pass_start = GetTickCount64();
+          work.snapshot_deadline = pass_start + 8;
+          auto fresh = snapshot_structures(work, cpos, &partial);
+          work.snapshot_deadline = 0;
+          if (partial) merge_snapshot(work.structures, fresh);
+          else work.structures.swap(fresh);
+          note_snapshot_pass("structs", partial, GetTickCount64() - pass_start);
+          last_struct_refresh = partial ? now - 3000 + 150 : now;
         }
         for (auto& structure : work.structures) {
           const float dx = structure.pos.x - cpos.x;
