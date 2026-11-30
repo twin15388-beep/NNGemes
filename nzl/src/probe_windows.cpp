@@ -1803,6 +1803,10 @@ int main(int argc, char** argv) {
         };
 
         // ---- the in-game map -------------------------------------------------
+        // Open the map once during the run (press M, look at it, close it): the
+        // marker views are built while it is open, and an updater that was never
+        // asked to draw has nothing to dump.
+        logf("[map] press M once during this run so the map models exist\n");
         // "Show players on the map" needs the transform the map itself uses.
         // build 26866884 (InsideExploit/rob-run-sdk) says:
         //   MapMarkersUpdater +0x10 MapConfigModel, +0x18 MapMeshView,
