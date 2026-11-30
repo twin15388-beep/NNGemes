@@ -440,6 +440,11 @@ struct Ctx {
   bool map_on_m = true;
   float map_range_m = 300.0f;
   bool big_map_open = false;
+  // Placement and size of the two HUD blocks. Zero means "where it has always
+  // been"; anything else is a pixel position, so both can be moved out of the
+  // way of the game's own HUD and both remember it across sessions.
+  int radar_x = 0, radar_y = 0, radar_size = 110;
+  int lobby_x = 0, lobby_y = 0, lobby_rows = 24;
   // The owner wants the screen clean: the debug block in the top-left corner is
   // off unless he asks for it or the menu is open.
   bool show_status = false;
@@ -1097,6 +1102,7 @@ struct PlayerCacheEntry {
   uint64_t character = 0, transform = 0, private_model = 0, armor_prim = 0, role_prim = 0;
   uint64_t hp_value_addr = 0, hp_max_addr = 0, armor_value_addr = 0, role_index_addr = 0;
   uint64_t role_desc = 0;  // description object: the only place strings live
+  uint64_t item_desc = 0;  // InventoryItemDescription of the item in hands
   nzl::Vec3f pos{}; int32_t id = 0, hp = -1, maxhp = 0, role = -2; bool dead = false, armor = false;
   int32_t role_raw = -1;  // the unvalidated integer behind role, for reporting
   // The game's own role id ("robber", "hubber", ...) read off
@@ -1952,6 +1958,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     // the same id the loot labels use. Replicated for every player, so a
     // remote player's gun no longer depends on his WeaponModel being loaded.
     const uint64_t item_description = l4[i * 7 + 2];
+    e.item_desc = item_description;
     std::wstring item_id;
     if (item_description) {
       const auto known = cache.item_by_description.find(item_description);
@@ -4143,10 +4150,12 @@ static void save_settings(Ctx& c) {
                c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0,
                c.hide_self ? 1 : 0);
   std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\nlobby_list=%d\n"
-               "big_map=%d\nmap_on_m=%d\nmap_range=%.0f\n",
+               "big_map=%d\nmap_on_m=%d\nmap_range=%.0f\n"
+               "radar_x=%d\nradar_y=%d\nradar_size=%d\nlobby_x=%d\nlobby_y=%d\nlobby_rows=%d\n",
                c.show_npcs ? 1 : 0, c.radar_players_only ? 1 : 0, c.diag_log ? 1 : 0,
                c.show_lobby ? 1 : 0, c.show_big_map ? 1 : 0, c.map_on_m ? 1 : 0,
-               c.map_range_m);
+               c.map_range_m, c.radar_x, c.radar_y, c.radar_size, c.lobby_x, c.lobby_y,
+               c.lobby_rows);
   std::fprintf(f, "show_status=%d\n", c.show_status ? 1 : 0);
   // One line per friend: the list is a nickname list, so it cannot go into the
   // numeric block above.
@@ -4226,6 +4235,12 @@ static void load_settings(Ctx& c) {
     else if (k == "big_map") c.show_big_map = val != 0;
     else if (k == "map_on_m") c.map_on_m = val != 0;
     else if (k == "map_range") c.map_range_m = (float)val;
+    else if (k == "radar_x") c.radar_x = static_cast<int>(val);
+    else if (k == "radar_y") c.radar_y = static_cast<int>(val);
+    else if (k == "radar_size") c.radar_size = static_cast<int>(val);
+    else if (k == "lobby_x") c.lobby_x = static_cast<int>(val);
+    else if (k == "lobby_y") c.lobby_y = static_cast<int>(val);
+    else if (k == "lobby_rows") c.lobby_rows = static_cast<int>(val);
     else if (k == "diag_log") c.diag_log = val != 0;
     else if (k == "show_status") c.show_status = val != 0;
   }
@@ -4235,6 +4250,12 @@ static void load_settings(Ctx& c) {
   c.aim_smooth = std::clamp(c.aim_smooth, 1.0f, 20.0f);
   c.radar_range = std::clamp(c.radar_range, 30.0f, 500.0f);
   c.map_range_m = std::clamp(c.map_range_m, 100.0f, 1500.0f);
+  c.radar_size = std::clamp(c.radar_size, 70, 240);
+  c.lobby_rows = std::clamp(c.lobby_rows, 4, 24);
+  c.radar_x = std::clamp(c.radar_x, 0, 2200);
+  c.radar_y = std::clamp(c.radar_y, 0, 1400);
+  c.lobby_x = std::clamp(c.lobby_x, 0, 2200);
+  c.lobby_y = std::clamp(c.lobby_y, 0, 1400);
   c.aim_bone = std::clamp(c.aim_bone, 0, 3);
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
@@ -4350,7 +4371,7 @@ enum class OptionId {
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
   Npcs, RadarPlayers, DiagLog, StatusText, LobbyList,
-  BigMap, MapOnM, MapRange
+  BigMap, MapOnM, MapRange, RadarX, RadarY, RadarSize, LobbyX, LobbyY, LobbyRows
 };
 // Action rows run once per click (mark / clear) instead of holding a state; the
 // click path already calls activate_option for anything that is not a slider.
@@ -4469,6 +4490,18 @@ static const MenuOption kRadarOptions[] = {
    "MAP"},
   {OptionId::MapRange, "Map range", OptionKind::Slider, 100, 1500, 50, " m",
    "distance from the centre to the edge of the big map", "MAP"},
+  {OptionId::RadarSize, "Radar size", OptionKind::Slider, 70, 240, 10, " px",
+   "radius of the round radar", "LAYOUT"},
+  {OptionId::RadarX, "Radar X", OptionKind::Slider, 0, 2200, 10, " px",
+   "0 keeps it in the corner; anything else pins it there", "LAYOUT"},
+  {OptionId::RadarY, "Radar Y", OptionKind::Slider, 0, 1400, 10, " px",
+   "0 keeps it in the corner", "LAYOUT"},
+  {OptionId::LobbyRows, "Players shown", OptionKind::Slider, 4, 24, 1, "",
+   "rows in the player list", "LAYOUT"},
+  {OptionId::LobbyX, "List X", OptionKind::Slider, 0, 2200, 10, " px",
+   "0 keeps the list on the left", "LAYOUT"},
+  {OptionId::LobbyY, "List Y", OptionKind::Slider, 0, 1400, 10, " px",
+   "0 keeps the list under the status block", "LAYOUT"},
 };
 static const MenuOption kMiscOptions[] = {
   {OptionId::BasisQuat, "Prefer quaternion", OptionKind::Toggle, 0, 0, 0, "",
@@ -4515,6 +4548,8 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_lobby = src.show_lobby;
   dst.show_big_map = src.show_big_map; dst.map_on_m = src.map_on_m;
   dst.map_range_m = src.map_range_m; dst.big_map_open = src.big_map_open;
+  dst.radar_x = src.radar_x; dst.radar_y = src.radar_y; dst.radar_size = src.radar_size;
+  dst.lobby_x = src.lobby_x; dst.lobby_y = src.lobby_y; dst.lobby_rows = src.lobby_rows;
   // The worker owns the list and publishes it back every frame, so copying it in
   // here only carries a menu-side change; the two click counters are compared,
   // never reset, so every click is seen exactly once.
@@ -4572,6 +4607,12 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::AimSmooth: return c.aim_smooth;
     case OptionId::RadarRange: return c.radar_range;
     case OptionId::MapRange: return c.map_range_m;
+    case OptionId::RadarX: return static_cast<float>(c.radar_x);
+    case OptionId::RadarY: return static_cast<float>(c.radar_y);
+    case OptionId::RadarSize: return static_cast<float>(c.radar_size);
+    case OptionId::LobbyX: return static_cast<float>(c.lobby_x);
+    case OptionId::LobbyY: return static_cast<float>(c.lobby_y);
+    case OptionId::LobbyRows: return static_cast<float>(c.lobby_rows);
     case OptionId::HeadHeight: return c.head_height_m;
     case OptionId::FootOffset: return c.foot_offset_m;
     case OptionId::LootRange: return c.loot_range_m;
@@ -4589,6 +4630,12 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::AimSmooth: c.aim_smooth = value; break;
     case OptionId::RadarRange: c.radar_range = value; break;
     case OptionId::MapRange: c.map_range_m = value; break;
+    case OptionId::RadarX: c.radar_x = static_cast<int>(value); break;
+    case OptionId::RadarY: c.radar_y = static_cast<int>(value); break;
+    case OptionId::RadarSize: c.radar_size = static_cast<int>(value); break;
+    case OptionId::LobbyX: c.lobby_x = static_cast<int>(value); break;
+    case OptionId::LobbyY: c.lobby_y = static_cast<int>(value); break;
+    case OptionId::LobbyRows: c.lobby_rows = static_cast<int>(value); break;
     case OptionId::HeadHeight: c.head_height_m = value; break;
     case OptionId::FootOffset: c.foot_offset_m = value; break;
     case OptionId::LootRange: c.loot_range_m = value; break;
@@ -5522,7 +5569,10 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (g_ctx->show_radar) {
           // Round, north-stable-under-camera radar: rings, cross hairs, a sweep
           // arm, role coloured blips and an arrow for the owner.
-          const int radius = 110, cx = g_ctx->width - radius - 18, cy = radius + 18;
+          const int radius = std::clamp(g_ctx->radar_size, 70, 240);
+          const int cx = g_ctx->radar_x > 0 ? g_ctx->radar_x
+                                            : g_ctx->width - radius - 18;
+          const int cy = g_ctx->radar_y > 0 ? g_ctx->radar_y : radius + 18;
           HBRUSH back = CreateSolidBrush(RGB(14, 8, 22));
           HGDIOBJ oldbrush = SelectObject(dc, back);
           HPEN rim = CreatePen(PS_SOLID, 2, RGB(150, 96, 210));
@@ -5538,6 +5588,24 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           MoveToEx(dc, cx, cy - radius, nullptr); LineTo(dc, cx, cy + radius);
           SelectObject(dc, oldbrush);
           DeleteObject(back);
+          // Numbers on the rings and a north marker: without them the radar is a
+          // picture of dots and the owner has to count pixels to know whether a
+          // contact is 40 or 90 metres away.
+          {
+            HGDIOBJ old_font = SelectObject(dc, overlay_small_font());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(128, 94, 176));
+            for (int ring = 1; ring <= 3; ++ring) {
+              const int r = radius * ring / 4;
+              char label[16];
+              std::snprintf(label, sizeof(label), "%.0f",
+                            g_ctx->radar_range * static_cast<float>(ring) / 4.0f);
+              TextOutA(dc, cx + 3, cy - r - 12, label, static_cast<int>(std::strlen(label)));
+            }
+            SetTextColor(dc, RGB(150, 96, 210));
+            TextOutA(dc, cx - 4, cy - radius - 14, "N", 1);
+            SelectObject(dc, old_font);
+          }
           const float yaw = std::atan2(g_ctx->cam_fwd.x, g_ctx->cam_fwd.z);
           const float scale = (radius - 4) / std::max(g_ctx->radar_range, 1.0f);
           auto plot = [&](float wx, float wz, float& px, float& py) {
@@ -5653,10 +5721,12 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           // The players list every one of these cheats has: not the three bodies
           // near you, but everyone the lobby knows about - the man four hundred
           // metres away is a row here with his role, his gun and his car.
-          constexpr int kRowH = 15, kMaxRows = 24, kPanelW = 268;
+          constexpr int kRowH = 15, kPanelW = 268;
+          const int max_rows = std::clamp(g_ctx->lobby_rows, 4, 24);
           const int shown = static_cast<int>(
-              std::min<size_t>(g_ctx->lobby.size(), static_cast<size_t>(kMaxRows)));
-          const int x = 14, y = 96;
+              std::min<size_t>(g_ctx->lobby.size(), static_cast<size_t>(max_rows)));
+          const int x = g_ctx->lobby_x > 0 ? g_ctx->lobby_x : 14;
+          const int y = g_ctx->lobby_y > 0 ? g_ctx->lobby_y : 96;
           RECT panel{x, y, x + kPanelW, y + 24 + shown * kRowH + 6};
           HBRUSH back = CreateSolidBrush(RGB(14, 9, 20));
           FillRect(dc, &panel, back);
@@ -6876,6 +6946,43 @@ static void esp_worker(Ctx* ui) {
                      "weapon=%zu armor=%zu\n",
                      work.lobby_slots, work.lobby.size(), positioned, named, roles,
                      weapons, armors);
+            // Who is who, straight from the two dictionaries. This is the answer
+            // to "names are not the right ones": either the slot id does not
+            // match the body id, or the body never found its slot and is showing
+            // a name from a model scan.
+            char own_clan[16]{};
+            for (size_t i = 0; i < player_cache.own_clan.size() && i < 15; ++i) {
+              const wchar_t ch = player_cache.own_clan[i];
+              own_clan[i] = ch < 128 ? static_cast<char>(ch) : '?';
+            }
+            log_line("[names] own id=%d clan=\"%s\" mates=%zu\n", self_id, own_clan,
+                     player_cache.teammates.size());
+            int row_index = 0;
+            for (const auto& row : player_cache.lobby_slots) {
+              if (row_index >= 24) break;
+              char nick[40]{}, clan[16]{};
+              for (size_t i = 0; i < row.nickname.size() && i < 39; ++i)
+                nick[i] = row.nickname[i] < 128 ? static_cast<char>(row.nickname[i]) : '?';
+              for (size_t i = 0; i < row.clan.size() && i < 15; ++i)
+                clan[i] = row.clan[i] < 128 ? static_cast<char>(row.clan[i]) : '?';
+              log_line("[names] slot id=%d nick=\"%s\" clan=\"%s\" mate=%d\n", row.id,
+                       nick, clan,
+                       player_cache.teammates.count(row.id) != 0 ? 1 : 0);
+              ++row_index;
+            }
+            // Health, weapon and role: what the ESP reads for each body, so a
+            // missing HP or a blank weapon shows its cause instead of its effect.
+            for (const auto& e : player_cache.entries) {
+              char weapon[28]{};
+              for (size_t i = 0; i < e.weapon.size() && i < 27; ++i)
+                weapon[i] = e.weapon[i] < 128 ? static_cast<char>(e.weapon[i]) : '?';
+              log_line("[core] id=%d char=0x%llX role=%d(\"%s\") slot=0x%llX item=0x%llX "
+                       "\"%s\" hp=%d/%d dead=%d armor=%d veh=%d\n",
+                       e.id, static_cast<unsigned long long>(e.character), e.role,
+                       e.role_name, static_cast<unsigned long long>(e.role_desc),
+                       static_cast<unsigned long long>(e.item_desc), weapon, e.hp, e.maxhp,
+                       e.dead ? 1 : 0, e.armor ? 1 : 0, e.in_vehicle ? 1 : 0);
+            }
           }
         }
       }

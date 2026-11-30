@@ -18,6 +18,8 @@
 #include <limits>
 #include <cmath>
 #include <string_view>
+#include <optional>
+#include <unordered_set>
 #include "nzl/chain.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/windows_profile.h"
@@ -110,8 +112,9 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-6 (graph walk, role chain, loot ids + rarity ints,\n");
-  logf("[probe]   skeleton models from the character, all 64 rig bones, aim target)\n");
+  logf("[probe] dump build: deep-7 (graph walk, role chain, loot ids + rarity ints,\n");
+  logf("[probe]   skeleton models from the character, all 64 rig bones, aim target,\n");
+        logf("[probe]   bounded class hunt for map / hiding places / sell table / prices)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -1887,6 +1890,83 @@ int main(int argc, char** argv) {
             }
             if (!map_dumps) logf("[map] no Map* updater in the list\n");
           }
+        }
+
+        // ---- the class hunt ---------------------------------------------------
+        // The in-game map, the hiding places (stash / bin / toilet) and the sell
+        // table are scene and UI models that no fixed offset chain reaches. One
+        // bounded breadth-first pass over the object graph from the game root
+        // prints where they actually live, instead of another round of guessing.
+        // Same for item descriptions: found ones are dumped raw, which is what
+        // turns "which int is the price" into a fact.
+        {
+          struct HuntNode { uint64_t addr; uint8_t depth; };
+          std::vector<HuntNode> queue;
+          std::optional<uint64_t> game = live_chain.game;
+          std::unordered_set<uint64_t> visited;
+          size_t interesting = 0, descriptions = 0;
+          const ULONGLONG hunt_deadline = GetTickCount64() + 4000;
+          if (game && nzl::plausible_ptr(*game)) queue.push_back({*game, 0});
+          static const char* const kNeedles[] = {
+              "Map",     "Dialog", "Screen", "Marker", "Hide", "Stash",
+              "Toilet",  "Trash",  "Bin",    "Sell",   "Cash", "Trade",
+              "Party",   "Clan",   "Compass", "Hud",   "Shelf", "Interact"};
+          while (!queue.empty() && GetTickCount64() < hunt_deadline &&
+                 visited.size() < 30000 && interesting < 300) {
+            const HuntNode node = queue.back();
+            queue.pop_back();
+            if (!node.addr || node.depth > 6) continue;
+            if (!visited.insert(node.addr).second) continue;
+            char name[NA_KLASS_MAX_NAME_BYTES]{};
+            if (!walk_class(node.addr, name, sizeof(name))) continue;
+            bool worth_printing = false;
+            for (const char* needle : kNeedles) {
+              if (std::strstr(name, needle) == nullptr) continue;
+              worth_printing = true;
+              break;
+            }
+            if (worth_printing) {
+              ++interesting;
+              logf("[hunt] d%d 0x%llX %s\n", node.depth,
+                   static_cast<unsigned long long>(node.addr), name);
+              if (std::strstr(name, "Map") != nullptr ||
+                  std::strstr(name, "Hide") != nullptr ||
+                  std::strstr(name, "Stash") != nullptr ||
+                  std::strstr(name, "Toilet") != nullptr ||
+                  std::strstr(name, "Trash") != nullptr ||
+                  std::strstr(name, "Sell") != nullptr ||
+                  std::strstr(name, "Cash") != nullptr ||
+                  std::strstr(name, "Party") != nullptr)
+                raw_fields(name, node.addr);
+            }
+            if (descriptions < 6 && std::strcmp(name, "InventoryItemDescription") == 0) {
+              ++descriptions;
+              // The id string is at +0x10; everything behind it is a candidate
+              // for price, rarity and the display name.
+              raw_fields("item description", node.addr);
+              uint64_t words[16]{};
+              if (mem.read(node.addr + 0x10, words, sizeof(words))) {
+                logf("[hunt] item ints:");
+                for (int i = 0; i < 16; ++i) {
+                  const uint32_t low = static_cast<uint32_t>(words[i]);
+                  int32_t as_int = 0;
+                  std::memcpy(&as_int, &low, sizeof(as_int));
+                  logf(" +0x%02X=%d", 0x10 + i * 8, as_int);
+                }
+                logf("\n");
+                walk("item description", node.addr);
+              }
+            }
+            if (node.depth >= 6) continue;
+            uint64_t fields[14]{};
+            if (!mem.read(node.addr + 0x10, fields, sizeof(fields))) continue;
+            for (uint64_t value : fields) {
+              if (!nzl::plausible_ptr(value)) continue;
+              queue.push_back({value, static_cast<uint8_t>(node.depth + 1)});
+            }
+          }
+          logf("[hunt] done: %zu objects, %zu named hits, %zu item descriptions\n",
+               visited.size(), interesting, descriptions);
         }
 
         // 1) Loot: the first objects of every loot dictionary.
