@@ -5229,21 +5229,31 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     RECT rc{}; GetClientRect(h, &rc);
     const int paint_width = rc.right - rc.left, paint_height = rc.bottom - rc.top;
     HDC dc = target;
-    HDC paint_buffer = nullptr;
-    HBITMAP paint_bitmap = nullptr;
-    HGDIOBJ paint_old_bitmap = nullptr;
-    if (paint_width > 0 && paint_height > 0) {
+    // One persistent back buffer. Creating a compatible DC and a screen-sized
+    // bitmap on every repaint was the largest single cost in the overlay at
+    // sixty frames a second, and it is what made the ESP feel a beat behind.
+    static HDC paint_buffer = nullptr;
+    static HBITMAP paint_bitmap = nullptr;
+    static int buffer_w = 0, buffer_h = 0;
+    const bool buffer_usable = paint_width > 0 && paint_height > 0;
+    if (buffer_usable && (!paint_buffer || buffer_w != paint_width || buffer_h != paint_height)) {
+      if (paint_bitmap) DeleteObject(paint_bitmap);
+      if (paint_buffer) DeleteDC(paint_buffer);
       paint_buffer = CreateCompatibleDC(target);
-      paint_bitmap = paint_buffer ? CreateCompatibleBitmap(target, paint_width, paint_height) : nullptr;
-      if (paint_buffer && paint_bitmap) {
-        paint_old_bitmap = SelectObject(paint_buffer, paint_bitmap);
-        dc = paint_buffer;
-      } else {
-        if (paint_bitmap) DeleteObject(paint_bitmap);
+      paint_bitmap = paint_buffer ? CreateCompatibleBitmap(target, paint_width, paint_height)
+                                  : nullptr;
+      buffer_w = paint_width;
+      buffer_h = paint_height;
+      if (!paint_bitmap) {
         if (paint_buffer) DeleteDC(paint_buffer);
         paint_buffer = nullptr;
-        paint_bitmap = nullptr;
+        buffer_w = buffer_h = 0;
       }
+    }
+    HGDIOBJ paint_old_bitmap = nullptr;
+    if (paint_buffer && paint_bitmap) {
+      paint_old_bitmap = SelectObject(paint_buffer, paint_bitmap);
+      dc = paint_buffer;
     }
     HBRUSH black = CreateSolidBrush(RGB(0, 0, 0)); FillRect(dc, &rc, black); DeleteObject(black);
     SetBkMode(dc, TRANSPARENT);
@@ -5891,11 +5901,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SelectObject(dc, oldfont); SelectObject(dc, oldpen); DeleteObject(pen); DeleteObject(thin);
       }
     }
-    if (paint_buffer) {
+    if (paint_buffer && paint_bitmap && paint_old_bitmap) {
       BitBlt(target, 0, 0, paint_width, paint_height, paint_buffer, 0, 0, SRCCOPY);
       SelectObject(paint_buffer, paint_old_bitmap);
-      DeleteObject(paint_bitmap);
-      DeleteDC(paint_buffer);
     }
     EndPaint(h, &ps); return 0;
   }
@@ -7726,7 +7734,10 @@ static void esp_worker(Ctx* ui) {
           frame_worst_phase = "setup";
         }
       }
-      if (cycle_ms < 16) Sleep((DWORD)(16 - cycle_ms));
+      // 8 ms rather than 16: the same work at twice the rate, which is what
+      // takes the visible delay out of the boxes and the aim. The loop measures
+      // itself and skips the sleep when a cycle is already slower than that.
+      if (cycle_ms < 8) Sleep(static_cast<DWORD>(8 - cycle_ms));
     }
   }
   if (mem) mem->close();
