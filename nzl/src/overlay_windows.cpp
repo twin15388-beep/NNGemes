@@ -257,7 +257,10 @@ struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on 
 // 0 ground loot, 1 loot node / container, 2 crate or box, 3 hiding place
 struct LootEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
                  uint64_t addr = 0;
-                 uint8_t kind = 0; char name[20]{}; };
+                 uint8_t kind = 0; char name[20]{};
+                 // RarityItem of the item's description: 0 none, 1 common,
+                 // 2 uncommon, 3 rare, 4 epic, 5 legendary, 6 exotic.
+                 uint8_t rarity = 0; };
 // Town NPC: "white civilians". They come from a different dictionary than the
 // players, so they need their own snapshot and their own box style.
 struct NpcEnt { nzl::Vec3f pos{}; float dist = 0; float hx = 0, hy = 0, fx = 0, fy = 0; uint64_t addr = 0;
@@ -326,6 +329,9 @@ struct Ctx {
   // ESP started lagging exactly when those dictionaries were added.
   std::unordered_map<uint64_t, std::pair<nzl::Vec3f, ULONGLONG>> pos_cache;
   std::unordered_map<uint64_t, std::pair<std::string, ULONGLONG>> loot_name_cache;
+  // Rarity of the same object, keyed by address with the same lifetime: the
+  // description is resolved once per object, and the item does not change.
+  std::unordered_map<uint64_t, std::pair<uint8_t, ULONGLONG>> loot_rarity_cache;
   // The dictionary walks (loot, NPCs, structures) used to run to completion in
   // whatever frame they started in, and one of them measured 600..690 ms in the
   // owner's run: the ESP and the aim froze, then jumped. They now stop at this
@@ -3010,6 +3016,28 @@ static void loot_name_cached(Ctx& c, uint64_t object, char (&out)[20]) {
     c.loot_name_cache.emplace(object, std::make_pair(std::string(out), now));
   }
 }
+// Rarity is a plain field, not a colour or a name: build 26866884,
+// InventoryItemDescription +0x30 RarityItem { 0 NoRare, 1 Common, 2 Uncommon,
+// 3 Rare, 4 Epic, 5 Legendary, 6 Exotic }. Disconnect colours loot by it; a name
+// alone cannot tell a 30 000 rouble exotic from a lockpick.
+static uint8_t loot_rarity_cached(Ctx& c, uint64_t object) {
+  if (!c.mem || !nzl::plausible_ptr(object)) return 0;
+  const ULONGLONG now = GetTickCount64();
+  const auto found = c.loot_rarity_cache.find(object);
+  if (found != c.loot_rarity_cache.end() && now - found->second.second < 120000)
+    return found->second.first;
+  uint8_t rarity = 0;
+  const uint64_t description = loot_item_description(c, object);
+  if (description && description <= UINT64_MAX - 0x30) {
+    if (const auto value = c.mem->i32(description + 0x30)) {
+      // NoRare (0) is a real answer - most containers have no item behind them.
+      if (*value >= 0 && *value <= 6) rarity = static_cast<uint8_t>(*value);
+    }
+  }
+  if (c.loot_rarity_cache.size() > 2048) c.loot_rarity_cache.clear();
+  c.loot_rarity_cache.emplace(object, std::make_pair(rarity, now));
+  return rarity;
+}
 // The dictionaries are not a list of items: the live dump shows
 // RandomLootEntityModel, LootNodeEntityModel, PointOfInterestEntityModel and
 // AreasInteractStaticEntityModel, and only a quarter of them carry an id string.
@@ -3218,6 +3246,7 @@ static std::vector<LootEnt> snapshot_loot(Ctx& c, const nzl::Vec3f& local,
       entity.dist = dist;
       entity.kind = sources[slot].kind;
       loot_name_cached(c, object, entity.name);
+      entity.rarity = loot_rarity_cached(c, object);
       out.push_back(entity);
     };
 
@@ -4981,8 +5010,16 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // Kinds: 0 loot, 1 node/container, 2 crate/box, 3 hiding place.
             static const COLORREF kind_colour[4] = {RGB(255, 226, 130), RGB(150, 220, 255),
                                                     RGB(255, 170, 90), RGB(180, 255, 200)};
+            // Rarity wins over the kind colour: orange "LEGENDARY" tells the
+            // owner something, "NODE" does not.
+            static const COLORREF rarity_colour[7] = {
+                RGB(0, 0, 0),           RGB(198, 204, 214), RGB(118, 232, 138),
+                RGB(108, 178, 255),     RGB(198, 130, 255), RGB(255, 176, 72),
+                RGB(255, 92, 118)};
             static const char* kind_name[4] = {"LOOT", "NODE", "BOX", "HIDE"};
-            SetTextColor(dc, kind_colour[loot.kind < 4 ? loot.kind : 0]);
+            SetTextColor(dc, loot.rarity >= 1 && loot.rarity <= 6
+                                 ? rarity_colour[loot.rarity]
+                                 : kind_colour[loot.kind < 4 ? loot.kind : 0]);
             const int x = static_cast<int>(loot.sx), y = static_cast<int>(loot.sy);
             // Diamond, like a ground item marker rather than another box.
             MoveToEx(dc, x, y - 5, nullptr); LineTo(dc, x + 5, y);
@@ -6204,12 +6241,14 @@ static void esp_worker(Ctx* ui) {
           {
             static ULONGLONG last_loot_diag = 0;
             static uint32_t named = 0, total = 0, per_kind[4] = {0, 0, 0, 0};
+            static uint32_t per_rarity[7] = {0, 0, 0, 0, 0, 0, 0};
             static char sample[3][24] = {{0}, {0}, {0}};
             uint32_t seen_now = 0;
             for (const auto& loot : work.loot) {
               ++total;
               ++per_kind[loot.kind < 4 ? loot.kind : 0];
               ++seen_now;
+              ++per_rarity[loot.rarity <= 6 ? loot.rarity : 0];
               if (!loot.name[0]) continue;
               ++named;
               if (!sample[0][0]) std::snprintf(sample[0], sizeof(sample[0]), "%s", loot.name);
@@ -6220,11 +6259,14 @@ static void esp_worker(Ctx* ui) {
             if (!last_loot_diag || now - last_loot_diag >= 10000) {
               last_loot_diag = now;
               log_line("[loot] %u objects, %u named (%.0f%%), kinds 0/1/2/3 = %u/%u/%u/%u, "
-                       "names: \"%s\" \"%s\" \"%s\"\n",
+                       "rarity 0..6 = %u/%u/%u/%u/%u/%u/%u, names: \"%s\" \"%s\" \"%s\"\n",
                        total, named, total ? 100.0 * named / total : 0.0, per_kind[0],
-                       per_kind[1], per_kind[2], per_kind[3], sample[0], sample[1], sample[2]);
+                       per_kind[1], per_kind[2], per_kind[3], per_rarity[0], per_rarity[1],
+                       per_rarity[2], per_rarity[3], per_rarity[4], per_rarity[5],
+                       per_rarity[6], sample[0], sample[1], sample[2]);
               named = total = 0;
               per_kind[0] = per_kind[1] = per_kind[2] = per_kind[3] = 0;
+              for (uint32_t& count : per_rarity) count = 0;
               sample[0][0] = sample[1][0] = sample[2][0] = 0;
             }
           }
