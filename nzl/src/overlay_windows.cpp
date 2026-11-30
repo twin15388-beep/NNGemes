@@ -1106,6 +1106,7 @@ struct PlayerCacheEntry {
   uint64_t hp_value_addr = 0, hp_max_addr = 0, armor_value_addr = 0, role_index_addr = 0;
   uint64_t role_desc = 0;  // description object: the only place strings live
   uint64_t item_desc = 0;  // InventoryItemDescription of the item in hands
+  uint64_t shot_desc = 0;  // PublicData.ShotWeapon: the gun last fired
   nzl::Vec3f pos{}; int32_t id = 0, hp = -1, maxhp = 0, role = -2; bool dead = false, armor = false;
   int32_t role_raw = -1;  // the unvalidated integer behind role, for reporting
   // The game's own role id ("robber", "hubber", ...) read off
@@ -1787,6 +1788,9 @@ static constexpr uint32_t kCommonCrouchOffset = 0xA8;      // IPrimitiveData<boo
 static constexpr uint32_t kCommonItemInHandsOffset = 0xB8; // IPrimitiveData<InventoryItemDescription>
 static constexpr uint32_t kCommonVehicleIdOffset = 0xF0;   // IPrimitiveData<int>
 static constexpr uint32_t kPublicArmorOffset = 0x38;       // IPrimitiveData<bool> HasArmor
+// The gun a player last fired is public data, so unlike ItemInHands it is
+// replicated for everybody: BattleCharacterPublicData+0x30 ShotWeapon.
+static constexpr uint32_t kPublicShotWeaponOffset = 0x30;  // IPrimitiveData<WeaponDescription>
 static constexpr uint32_t kPrimitiveValueOffset = 0x18;    // BasePrimitiveData<T>._value
 static constexpr uint32_t kDescriptionIdOffset = 0x10;
 // EnumItem (base of every *Description) puts its numeric Index behind the id
@@ -1833,7 +1837,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
   const std::vector<uint64_t> l2 = batch_read_fields(c.pid, level2);
 
   // Round 3: the wrapper fields themselves, plus MaxHealth (a plain int here).
-  constexpr int kFields = 8;
+  constexpr int kFields = 9;
   std::vector<BatchField> level3;
   level3.reserve(count * kFields);
   for (size_t i = 0; i < count; ++i) {
@@ -1851,6 +1855,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     field(common, kCommonVehicleIdOffset, 8);
     field(priv, kPrivateHealthOffset, 8);
     field(pub, kPublicArmorOffset, 8);
+    field(pub, kPublicShotWeaponOffset, 8);
     field(config, kConfigMaxHealthOffset, 4);
   }
   const std::vector<uint64_t> l3 = batch_read_fields(c.pid, level3);
@@ -1889,26 +1894,26 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     const uint64_t vehicle_wrapper = l3[i * kFields + 4];
     const uint64_t health_wrapper = l3[i * kFields + 5];
     if (dead_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 3] & 0xFF);
+      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 3] & 0xFF);
       if (value <= 1) e.dead = value != 0;   // corpses stop being drawn as alive
     }
     if (crouch_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 1] & 0xFF);
+      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 1] & 0xFF);
       if (value <= 1) e.crouching = value != 0;
     }
     if (armor_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 6] & 0xFF);
+      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 6] & 0xFF);
       if (value <= 1) e.armor = value != 0;  // HasArmor is replicated for everyone
     }
     if (vehicle_wrapper) {
       // VehicleEntityId is replicated for every player, unlike the
       // InVehicleModel child that needed a model walk. 0 = on foot.
-      const int32_t vehicle_id = static_cast<int32_t>(l4[i * 7 + 4] & 0xFFFFFFFFu);
+      const int32_t vehicle_id = static_cast<int32_t>(l4[i * 8 + 4] & 0xFFFFFFFFu);
       if (vehicle_id >= 0 && vehicle_id <= 1000000) e.in_vehicle = vehicle_id > 0;
     }
     {
-      const int32_t maxhp = static_cast<int32_t>(l3[i * kFields + 7] & 0xFFFFFFFFu);
-      if (l3[i * kFields + 7] && maxhp >= 1 && maxhp <= 100000)
+      const int32_t maxhp = static_cast<int32_t>(l3[i * kFields + 8] & 0xFFFFFFFFu);
+      if (l3[i * kFields + 8] && maxhp >= 1 && maxhp <= 100000)
         e.maxhp = maxhp;
     }
     // Health lives in PrivateData: the server sends it only for your own
@@ -1916,14 +1921,14 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     // body is allowed to write it - a confident "HP 100" on everybody else is
     // exactly the kind of lie this pass exists to remove.
     if (health_wrapper && self_character && e.character == self_character) {
-      const int32_t hp = static_cast<int32_t>(l4[i * 7 + 5] & 0xFFFFFFFFu);
+      const int32_t hp = static_cast<int32_t>(l4[i * 8 + 5] & 0xFFFFFFFFu);
       if (hp >= 0 && hp <= 100000) e.hp = hp;
     }
     // Role: CommonData.Role -> wrapper.Value -> PlayerRoleDescription, whose id
     // string at +0x10 is "robber" / "cop" / "hubber". The name the game itself
     // uses, not a guess from free text, and the description is shared between
     // players so the string is read once per pointer.
-    const uint64_t role_description = l4[i * 7 + 0];
+    const uint64_t role_description = l4[i * 8 + 0];
     if (role_description) {
       e.role_desc = role_description;
       int32_t kind = -2;
@@ -1960,7 +1965,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     // Item in hands: CommonData.ItemInHands -> InventoryItemDescription+0x10,
     // the same id the loot labels use. Replicated for every player, so a
     // remote player's gun no longer depends on his WeaponModel being loaded.
-    const uint64_t item_description = l4[i * 7 + 2];
+    const uint64_t item_description = l4[i * 8 + 2];
     e.item_desc = item_description;
     std::wstring item_id;
     if (item_description) {
@@ -1988,6 +1993,29 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
         if (const wchar_t* label = item_type_label(*type)) item_id = label;
       }
     }
+    // PublicData.ShotWeapon: the gun this player last fired. Unlike ItemInHands
+    // it is replicated for everybody, so it is the reliable source for a remote
+    // player - and the only one when his hands are empty in our snapshot.
+    const uint64_t shot_description = l4[i * 8 + 7];
+    e.shot_desc = shot_description;
+    std::wstring shot_id;
+    if (shot_description) {
+      const auto known = cache.item_by_description.find(shot_description);
+      if (known != cache.item_by_description.end()) {
+        shot_id = known->second;
+      } else if (shot_description <= UINT64_MAX - kDescriptionIdOffset) {
+        const auto id_object = c.mem->ptr(shot_description + kDescriptionIdOffset);
+        if (id_object && nzl::plausible_ptr(*id_object)) {
+          if (auto text = read_system_string(*c.mem, *id_object, c.off, 40);
+              text && weapon_text_ok(*text)) {
+            shot_id = *text;
+            if (cache.item_by_description.size() < 512)
+              cache.item_by_description.emplace(shot_description, shot_id);
+          }
+        }
+      }
+    }
+    if (item_id.empty()) item_id = shot_id;
     if (!item_id.empty()) {
       std::wstring display;
       display.reserve(item_id.size());
@@ -7070,10 +7098,11 @@ static void esp_worker(Ctx* ui) {
               for (size_t i = 0; i < e.weapon.size() && i < 27; ++i)
                 weapon[i] = e.weapon[i] < 128 ? static_cast<char>(e.weapon[i]) : '?';
               log_line("[core] id=%d char=0x%llX role=%d(\"%s\") slot=0x%llX item=0x%llX "
-                       "\"%s\" hp=%d/%d dead=%d armor=%d veh=%d\n",
+                       "shot=0x%llX \"%s\" hp=%d/%d dead=%d armor=%d veh=%d\n",
                        e.id, static_cast<unsigned long long>(e.character), e.role,
                        e.role_name, static_cast<unsigned long long>(e.role_desc),
-                       static_cast<unsigned long long>(e.item_desc), weapon, e.hp, e.maxhp,
+                       static_cast<unsigned long long>(e.item_desc),
+                       static_cast<unsigned long long>(e.shot_desc), weapon, e.hp, e.maxhp,
                        e.dead ? 1 : 0, e.armor ? 1 : 0, e.in_vehicle ? 1 : 0);
             }
           }

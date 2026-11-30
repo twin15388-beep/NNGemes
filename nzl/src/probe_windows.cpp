@@ -112,9 +112,10 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-7 (graph walk, role chain, loot ids + rarity ints,\n");
+  logf("[probe] dump build: deep-8 (graph walk, role chain, loot ids + rarity ints,\n");
   logf("[probe]   skeleton models from the character, all 64 rig bones, aim target,\n");
-        logf("[probe]   bounded class hunt for map / hiding places / sell table / prices)\n");
+        logf("[probe]   bounded class hunt for map / hiding places / sell table / prices,\n");
+        logf("[probe]   updater inventory, and the exact ESP read per character)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -1889,6 +1890,167 @@ int main(int argc, char** argv) {
               raw_fields("updater", *updater);
             }
             if (!map_dumps) logf("[map] no Map* updater in the list\n");
+          }
+        }
+
+        // ---- what the overlay reads, printed the same way ---------------------
+        // Role, gun in hands, gun last fired, health, max health, armour, crouch,
+        // dead flag and the vehicle id: the exact chain the ESP uses, one line
+        // each. A blank weapon label or a missing health bar is a line in this
+        // section rather than a screenshot and a guess.
+        if (live_chain.dict) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          if (roster) {
+            int printed = 0;
+            for (int index = 0;
+                 roster && static_cast<uint32_t>(index) < roster->array_length &&
+                 printed < 12; ++index) {
+              const auto entry = nzl::dict_value_at(mem, *roster, index, offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              char entry_name[NA_KLASS_MAX_NAME_BYTES]{};
+              walk_class(*entry, entry_name, sizeof(entry_name));
+              if (std::strstr(entry_name, "BattleCharacterModel") == nullptr) continue;
+              ++printed;
+              const auto id = mem.i32(*entry + 0x38);
+              const auto data = mem.ptr(*entry + 0x40);
+              const auto config = mem.ptr(*entry + 0x48);
+              uint64_t common = 0, private_data = 0, public_data = 0;
+              if (data && nzl::plausible_ptr(*data)) {
+                const auto c = mem.ptr(*data + 0x20);
+                const auto p = mem.ptr(*data + 0x28);
+                const auto u = mem.ptr(*data + 0x30);
+                if (c && nzl::plausible_ptr(*c)) common = *c;
+                if (p && nzl::plausible_ptr(*p)) private_data = *p;
+                if (u && nzl::plausible_ptr(*u)) public_data = *u;
+              }
+              // A description field is a wrapper whose +0x18 is the description
+              // object; the id string of every *Description is at +0x10.
+              auto description_of = [&](uint64_t base, uint32_t offset,
+                                        uint64_t& wrapper_out) -> uint64_t {
+                wrapper_out = 0;
+                if (!nzl::plausible_ptr(base) || base > UINT64_MAX - offset) return 0;
+                const auto wrapper = mem.ptr(base + offset);
+                if (!wrapper || !nzl::plausible_ptr(*wrapper)) return 0;
+                wrapper_out = *wrapper;
+                if (*wrapper > UINT64_MAX - 0x18) return 0;
+                const auto value = mem.ptr(*wrapper + 0x18);
+                return value && nzl::plausible_ptr(*value) ? *value : 0;
+              };
+              auto id_of = [&](uint64_t description, char* out, size_t size) {
+                out[0] = '\0';
+                if (!nzl::plausible_ptr(description) ||
+                    description > UINT64_MAX - 0x10)
+                  return;
+                const auto pointer = mem.ptr(description + 0x10);
+                if (!pointer || !nzl::plausible_ptr(*pointer)) return;
+                const auto length = mem.i32(*pointer + 0x10);
+                if (!length || *length <= 0 || *length > 60) return;
+                uint16_t chars[61]{};
+                if (!mem.read(*pointer + 0x14, chars,
+                              sizeof(uint16_t) * static_cast<size_t>(*length)))
+                  return;
+                for (int i = 0; i < *length && i + 1 < static_cast<int>(size); ++i)
+                  out[i] = (chars[i] >= 0x20 && chars[i] < 0x7f)
+                               ? static_cast<char>(chars[i])
+                               : '?';
+              };
+              uint64_t role_wrapper = 0, hands_wrapper = 0, shot_wrapper = 0;
+              const uint64_t role_description = description_of(common, 0x20, role_wrapper);
+              const uint64_t hands_description = description_of(common, 0xB8, hands_wrapper);
+              const uint64_t shot_description =
+                  description_of(public_data, 0x30, shot_wrapper);
+              char role_id[48]{}, hands_id[48]{}, shot_id[48]{};
+              id_of(role_description, role_id, sizeof(role_id));
+              id_of(hands_description, hands_id, sizeof(hands_id));
+              id_of(shot_description, shot_id, sizeof(shot_id));
+              // Inline numbers: the wrapper's +0x18 holds the value itself.
+              auto inline_i32 = [&](uint64_t base, uint32_t offset) -> int {
+                if (!nzl::plausible_ptr(base) || base > UINT64_MAX - offset) return -999;
+                const auto wrapper = mem.ptr(base + offset);
+                if (!wrapper || !nzl::plausible_ptr(*wrapper) ||
+                    *wrapper > UINT64_MAX - 0x18)
+                  return -999;
+                const auto value = mem.i32(*wrapper + 0x18);
+                return value ? *value : -999;
+              };
+              const int hp = inline_i32(private_data, 0x38);
+              const int armour = inline_i32(public_data, 0x38);
+              const int dead = inline_i32(common, 0xE0);
+              const int crouch = inline_i32(common, 0xA8);
+              const int vehicle = inline_i32(common, 0xF0);
+              const auto maxhp = config && nzl::plausible_ptr(*config)
+                                     ? mem.i32(*config + 0x28) : std::nullopt;
+              logf("[esp] id=%d char=0x%llX data=0x%llX common=0x%llX priv=0x%llX "
+                   "pub=0x%llX cfg=0x%llX\n",
+                   id ? *id : -1, static_cast<unsigned long long>(*entry),
+                   static_cast<unsigned long long>(data && nzl::plausible_ptr(*data) ? *data : 0),
+                   static_cast<unsigned long long>(common),
+                   static_cast<unsigned long long>(private_data),
+                   static_cast<unsigned long long>(public_data),
+                   static_cast<unsigned long long>(config && nzl::plausible_ptr(*config) ? *config : 0));
+              logf("[esp]   role wrap=0x%llX desc=0x%llX id=\"%s\"\n",
+                   static_cast<unsigned long long>(role_wrapper),
+                   static_cast<unsigned long long>(role_description), role_id);
+              logf("[esp]   hands wrap=0x%llX desc=0x%llX id=\"%s\"\n",
+                   static_cast<unsigned long long>(hands_wrapper),
+                   static_cast<unsigned long long>(hands_description), hands_id);
+              logf("[esp]   shot wrap=0x%llX desc=0x%llX id=\"%s\"\n",
+                   static_cast<unsigned long long>(shot_wrapper),
+                   static_cast<unsigned long long>(shot_description), shot_id);
+              logf("[esp]   hp=%d max=%d armor=%d dead=%d crouch=%d vehicle=%d\n",
+                   hp, maxhp ? *maxhp : -1, armour, dead, crouch, vehicle);
+            }
+          }
+        }
+
+        // ---- updater inventory -----------------------------------------------
+        // MapMarkersUpdater and PartyMemberMarkerUpdater are IUpdater, and the list
+        // this dump already walks is the updater registry: the map and the party
+        // are in it. Their own class names often read back as garbage, so this
+        // prints, for every entry, the class names of its first twenty fields -
+        // a MapConfigModel or an IParties behind an unnamed updater is enough to
+        // pin it down without guessing.
+        if (nzl::plausible_ptr(live_chain.game)) {
+          const auto list = mem.ptr(live_chain.game + 0x20);
+          const auto array = (list && nzl::plausible_ptr(*list)) ? mem.ptr(*list + 0x10)
+                                                                : std::nullopt;
+          const auto list_count = (list && nzl::plausible_ptr(*list)) ? mem.i32(*list + 0x18)
+                                                                     : std::nullopt;
+          if (array && nzl::plausible_ptr(*array) && list_count && *list_count > 0 &&
+              *list_count <= 128) {
+            logf("[upd] list=0x%llX count=%d\n",
+                 static_cast<unsigned long long>(*array), *list_count);
+            for (int i = 0; i < *list_count; ++i) {
+              const uint64_t element_address = *array + 0x20 + static_cast<uint64_t>(i) * 8;
+              if (element_address > UINT64_MAX - 8) break;
+              const auto element = mem.ptr(element_address);
+              if (!element || !nzl::plausible_ptr(*element)) continue;
+              const auto a = mem.ptr(*element + 0x50);
+              if (!a || !nzl::plausible_ptr(*a)) continue;
+              const auto b = mem.ptr(*a + 0x18);
+              if (!b || !nzl::plausible_ptr(*b)) continue;
+              const auto updater = mem.ptr(*b + 0x90);
+              if (!updater || !nzl::plausible_ptr(*updater)) continue;
+              char own_name[NA_KLASS_MAX_NAME_BYTES]{};
+              walk_class(*updater, own_name, sizeof(own_name));
+              logf("[upd] #%d 0x%llX %s\n", i,
+                   static_cast<unsigned long long>(*updater),
+                   own_name[0] ? own_name : "<unnamed>");
+              uint64_t fields[20]{};
+              if (!mem.read(*updater + 0x10, fields, sizeof(fields))) continue;
+              int shown = 0;
+              for (int f = 0; f < 20 && shown < 14; ++f) {
+                if (!nzl::plausible_ptr(fields[f])) continue;
+                char child[NA_KLASS_MAX_NAME_BYTES]{};
+                if (!walk_class(fields[f], child, sizeof(child)) || !child[0]) continue;
+                // Only the names that matter: the registry is full of arrays and
+                // strings, and eighty lines per updater helps nobody.
+                if (std::strstr(child, "[]") != nullptr || std::strcmp(child, "String") == 0)
+                  continue;
+                logf("[upd]     +0x%02X -> %s\n", 0x10 + f * 8, child);
+                ++shown;
+              }
+            }
           }
         }
 
