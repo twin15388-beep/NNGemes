@@ -432,6 +432,13 @@ struct Ctx {
   bool radar_players_only = true;
   // The lobby panel: every name the match knows, positioned or not.
   bool show_lobby = true;
+  // The big map. `show_big_map` is "always on", `map_on_m` follows the game's own
+  // map key (watched, never pressed), `big_map_open` is the live state the worker
+  // publishes so the paint knows whether the map is up right now.
+  bool show_big_map = false;
+  bool map_on_m = true;
+  float map_range_m = 300.0f;
+  bool big_map_open = false;
   // The owner wants the screen clean: the debug block in the top-left corner is
   // off unless he asks for it or the menu is open.
   bool show_status = false;
@@ -503,6 +510,34 @@ enum RoleKind {
 };
 static const char* kRoleNames[] = {"SETTLER", "CITIZEN", "ROBBER", "COP",
                                    "CLAN",    "PRISONER", "HUBBER"};
+// InventoryItemType (build 26866884): the category of an item, used when the id
+// string is not there. Only the categories a player can hold are named; the rest
+// (houses, workbenches, upgrades) return nullptr and the label stays empty
+// rather than claiming something wrong.
+static const wchar_t* item_type_label(uint8_t type) {
+  switch (type) {
+    case 0: return L"AMMO";
+    case 1: return L"ARMOR";
+    case 2: return L"PLATE";
+    case 3: return L"RIFLE";
+    case 4: return L"BACKPACK";
+    case 5: return L"BELT";
+    case 6: return L"PISTOL";
+    case 7:
+    case 8: return L"KEYS";
+    case 9: return L"LOCKPICK";
+    case 10: return L"RADIO";
+    case 11: return L"MEDKIT";
+    case 13: return L"SHOTGUN";
+    case 14: return L"SMG";
+    case 15: return L"CASH";
+    case 16: return L"GRENADE";
+    case 34: return L"BADGE";
+    case 39: return L"BOLT CUTTER";
+    case 40: return L"CONSUMABLE";
+    default: return nullptr;
+  }
+}
 static int32_t role_kind_from_id(const std::wstring& id) {
   std::wstring text;
   text.reserve(id.size());
@@ -539,6 +574,239 @@ static COLORREF role_slot_color(int slot) {
     case 6: return RGB(0, 232, 128);
     default: return RGB(216, 160, 255);
   }
+}
+// Loot rarity (RarityItem in build 26866884: 0 none, 1 common, 2 uncommon,
+// 3 rare, 4 epic, 5 legendary, 6 exotic). One palette for the ESP labels and the
+// map, so "orange" means the same thing in both places.
+static COLORREF loot_rarity_color(uint8_t rarity) {
+  static const COLORREF palette[7] = {RGB(0, 0, 0),       RGB(198, 204, 214),
+                                      RGB(118, 232, 138), RGB(108, 178, 255),
+                                      RGB(198, 130, 255), RGB(255, 176, 72),
+                                      RGB(255, 92, 118)};
+  return rarity >= 1 && rarity <= 6 ? palette[rarity] : RGB(255, 226, 130);
+}
+// The big map. The game draws its own map and the overlay never presses M for
+// anybody - it watches the key the owner already presses and puts this on the
+// screen for as long as he is looking at the game's map. It is north-up, centred
+// on the owner, and it is not culled by distance or by the camera: a map that
+// only shows what is in front of you is a radar, and there already is one.
+static void draw_big_map(HDC dc, const Ctx& c) {
+  const int width = c.width, height = c.height;
+  if (width < 240 || height < 240) return;
+  int side = static_cast<int>(static_cast<float>(std::min(width, height)) * 0.86f);
+  if (side < 240) side = 240;
+  const int cx = width / 2, cy = height / 2;
+  const int left = cx - side / 2, top = cy - side / 2;
+  const int right = left + side, bottom = top + side;
+  // The owner is the centre of the map: his replicated body when it exists, the
+  // camera when it does not (first frames after a respawn).
+  float mx = c.radar_cam.x, mz = c.radar_cam.z;
+  bool have_self = false;
+  for (const auto& player : c.lobby) {
+    if (!player.self || !player.positioned) continue;
+    mx = player.pos.x;
+    mz = player.pos.z;
+    have_self = true;
+    break;
+  }
+  if (!have_self) {
+    for (const auto& entity : c.render) {
+      if (!entity.self_player) continue;
+      mx = entity.pos.x;
+      mz = entity.pos.z;
+      have_self = true;
+      break;
+    }
+  }
+  const float range = std::clamp(c.map_range_m, 100.0f, 2000.0f);
+  const float scale = (static_cast<float>(side) * 0.5f - 12.0f) / range;
+  const auto px_of = [&](float wx) {
+    return cx + static_cast<int>((wx - mx) * scale);
+  };
+  const auto py_of = [&](float wz) {
+    return cy - static_cast<int>((wz - mz) * scale);
+  };
+  SaveDC(dc);
+  HBRUSH back = CreateSolidBrush(RGB(10, 12, 18));
+  RECT panel{left, top, right, bottom};
+  FillRect(dc, &panel, back);
+  DeleteObject(back);
+  HPEN rim = CreatePen(PS_SOLID, 2, RGB(150, 96, 210));
+  HGDIOBJ old_pen = SelectObject(dc, rim);
+  HGDIOBJ old_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+  Rectangle(dc, left, top, right, bottom);
+  SelectObject(dc, old_brush);
+  SelectObject(dc, old_pen);
+  DeleteObject(rim);
+  IntersectClipRect(dc, left + 3, top + 3, right - 3, bottom - 3);
+  // Grid: metres per line, chosen so the panel never turns into graph paper.
+  float grid_m = 25.0f;
+  if (range > 120.0f) grid_m = 50.0f;
+  if (range > 250.0f) grid_m = 100.0f;
+  if (range > 600.0f) grid_m = 250.0f;
+  HPEN grid_pen = CreatePen(PS_SOLID, 1, RGB(34, 40, 54));
+  SelectObject(dc, grid_pen);
+  const float first_x = std::floor((mx - range) / grid_m) * grid_m;
+  const float first_z = std::floor((mz - range) / grid_m) * grid_m;
+  for (float gx = first_x; gx <= mx + range; gx += grid_m) {
+    const int x = px_of(gx);
+    MoveToEx(dc, x, top + 3, nullptr);
+    LineTo(dc, x, bottom - 3);
+  }
+  for (float gz = first_z; gz <= mz + range; gz += grid_m) {
+    const int y = py_of(gz);
+    MoveToEx(dc, left + 3, y, nullptr);
+    LineTo(dc, right - 3, y);
+  }
+  SelectObject(dc, old_pen);
+  DeleteObject(grid_pen);
+  // Axis numbers on the top and left edges: a map without numbers is a picture.
+  SetTextColor(dc, RGB(104, 112, 130));
+  for (float gx = first_x; gx <= mx + range; gx += grid_m * 2.0f) {
+    char label[24];
+    std::snprintf(label, sizeof(label), "%.0f", gx);
+    TextOutA(dc, px_of(gx) + 2, top + 4, label, static_cast<int>(std::strlen(label)));
+  }
+  for (float gz = first_z; gz <= mz + range; gz += grid_m * 2.0f) {
+    char label[24];
+    std::snprintf(label, sizeof(label), "%.0f", gz);
+    TextOutA(dc, left + 5, py_of(gz) + 1, label, static_cast<int>(std::strlen(label)));
+  }
+  // Houses: filled squares. Protection modules on them: small red pips.
+  if (c.show_buildings) {
+    for (const auto& structure : c.structures) {
+      if (!structure.on && structure.pos.x == 0.0f && structure.pos.z == 0.0f) continue;
+      const int x = px_of(structure.pos.x), y = py_of(structure.pos.z);
+      if (x < left || x > right || y < top || y > bottom) continue;
+      const int size = structure.kind == 0 ? 5 : 2;
+      HBRUSH brush = CreateSolidBrush(structure.kind == 0 ? RGB(76, 84, 102)
+                                                         : RGB(255, 104, 104));
+      RECT pip{x - size, y - size, x + size, y + size};
+      FillRect(dc, &pip, brush);
+      DeleteObject(brush);
+    }
+  }
+  if (c.show_cars) {
+    for (const auto& car : c.cars) {
+      if (!car.on) continue;
+      const int x = px_of(car.pos.x), y = py_of(car.pos.z);
+      if (x < left || x > right || y < top || y > bottom) continue;
+      HBRUSH brush = CreateSolidBrush(RGB(255, 190, 90));
+      RECT pip{x - 4, y - 3, x + 4, y + 3};
+      FillRect(dc, &pip, brush);
+      DeleteObject(brush);
+    }
+  }
+  if (c.show_loot) {
+    int drawn = 0;
+    for (const auto& loot : c.loot) {
+      if (!loot.on || drawn >= 400) continue;
+      const int x = px_of(loot.pos.x), y = py_of(loot.pos.z);
+      if (x < left || x > right || y < top || y > bottom) continue;
+      HBRUSH brush = CreateSolidBrush(loot_rarity_color(loot.rarity));
+      RECT pip{x - 2, y - 2, x + 2, y + 2};
+      FillRect(dc, &pip, brush);
+      DeleteObject(brush);
+      ++drawn;
+    }
+  }
+  // Everybody the match knows, positioned or not. An unpositioned player is
+  // listed as "?" in the corner instead of being silently dropped.
+  int plotted = 0, unplaced = 0;
+  for (const auto& player : c.lobby) {
+    if (player.self) continue;
+    if (!player.positioned) {
+      ++unplaced;
+      continue;
+    }
+    const int x = px_of(player.pos.x), y = py_of(player.pos.z);
+    if (x < left || x > right || y < top || y > bottom) continue;
+    const int slot = (player.friend_of_mine && c.friend_colors)
+                         ? 6
+                         : (player.dead ? 5 : (c.role_colors ? role_slot(player.role) : 4));
+    const COLORREF colour = role_slot_color(slot);
+    HBRUSH dot = CreateSolidBrush(colour);
+    HGDIOBJ old = SelectObject(dc, dot);
+    HGDIOBJ pen_old = SelectObject(dc, GetStockObject(NULL_PEN));
+    if (slot == 6) {
+      POINT tri[3] = {POINT{x, y - 6}, POINT{x + 5, y + 4}, POINT{x - 5, y + 4}};
+      Polygon(dc, tri, 3);
+    } else if (slot == 5) {
+      SelectObject(dc, pen_old);
+      HPEN cross = CreatePen(PS_SOLID, 2, colour);
+      HGDIOBJ pen_back = SelectObject(dc, cross);
+      MoveToEx(dc, x - 4, y - 4, nullptr); LineTo(dc, x + 4, y + 4);
+      MoveToEx(dc, x + 4, y - 4, nullptr); LineTo(dc, x - 4, y + 4);
+      SelectObject(dc, pen_back);
+      DeleteObject(cross);
+    } else {
+      Ellipse(dc, x - 5, y - 5, x + 5, y + 5);
+    }
+    SelectObject(dc, old);
+    DeleteObject(dot);
+    // Name and distance to the right of the marker; the role sits under it when
+    // the role label is on.
+    SetTextColor(dc, colour);
+    int ty = y - 7;
+    if (!player.nickname.empty()) {
+      TextOutW(dc, x + 8, ty, player.nickname.c_str(),
+               static_cast<int>(player.nickname.size()));
+      ty += 13;
+    } else if (player.role_name[0]) {
+      TextOutA(dc, x + 8, ty, player.role_name,
+               static_cast<int>(std::strlen(player.role_name)));
+      ty += 13;
+    }
+    char info[64];
+    if (player.dist >= 0.0f)
+      std::snprintf(info, sizeof(info), "%.0fm%s%s", player.dist,
+                    player.armor ? " ARM" : "", player.in_vehicle ? " CAR" : "");
+    else
+      std::snprintf(info, sizeof(info), "%s", player.role_name);
+    TextOutA(dc, x + 8, ty, info, static_cast<int>(std::strlen(info)));
+    ++plotted;
+  }
+  // The owner: a white cross plus the wedge the camera is looking down, so the
+  // map answers "where am I pointing" as well as "where is everybody".
+  {
+    HPEN self_pen = CreatePen(PS_SOLID, 2, RGB(250, 250, 250));
+    HGDIOBJ pen_back = SelectObject(dc, self_pen);
+    MoveToEx(dc, cx - 7, cy, nullptr); LineTo(dc, cx + 7, cy);
+    MoveToEx(dc, cx, cy - 7, nullptr); LineTo(dc, cx, cy + 7);
+    const float yaw = std::atan2(c.cam_fwd.x, c.cam_fwd.z);
+    const float cone = 34.0f * 0.01745329252f;
+    const int reach = static_cast<int>(80.0f * scale * 4.0f) + 40;
+    MoveToEx(dc, cx, cy, nullptr);
+    LineTo(dc, cx + static_cast<int>(std::sin(yaw - cone) * reach),
+           cy - static_cast<int>(std::cos(yaw - cone) * reach));
+    MoveToEx(dc, cx, cy, nullptr);
+    LineTo(dc, cx + static_cast<int>(std::sin(yaw + cone) * reach),
+           cy - static_cast<int>(std::cos(yaw + cone) * reach));
+    SelectObject(dc, pen_back);
+    DeleteObject(self_pen);
+  }
+  // Frame text: what this is, at what scale, and how many people it is showing.
+  SetTextColor(dc, RGB(214, 218, 230));
+  {
+    char header[160];
+    std::snprintf(header, sizeof(header), "MAP   range %.0f m   %d players on map%s",
+                  range, plotted,
+                  unplaced ? "  (+ names without a body)" : "");
+    TextOutA(dc, left + 10, top + side - 40, header, static_cast<int>(std::strlen(header)));
+    // Scale bar: one grid step, labelled. It is the only way to trust a distance
+    // on a map that is not the game's own.
+    const int bar_px = static_cast<int>(grid_m * scale);
+    MoveToEx(dc, left + 10, top + side - 22, nullptr);
+    LineTo(dc, left + 10 + bar_px, top + side - 22);
+    char bar[32];
+    std::snprintf(bar, sizeof(bar), "%.0f m", grid_m);
+    TextOutA(dc, left + 14 + bar_px, top + side - 30, bar, static_cast<int>(std::strlen(bar)));
+    SetTextColor(dc, RGB(150, 96, 210));
+    static const char* const kLegend =
+        "robber red  cop blue  citizen green  settler white  teammate green  dead grey  M closes";
+    TextOutA(dc, left + 10, top + side - 12, kLegend, static_cast<int>(std::strlen(kLegend)));
+  }
+  RestoreDC(dc, -1);
 }
 // ---- friends / team ---------------------------------------------------------
 // The nickname is the only per-player string this build gives us, so that is the
@@ -1491,7 +1759,11 @@ static constexpr uint32_t kCommonItemInHandsOffset = 0xB8; // IPrimitiveData<Inv
 static constexpr uint32_t kCommonVehicleIdOffset = 0xF0;   // IPrimitiveData<int>
 static constexpr uint32_t kPublicArmorOffset = 0x38;       // IPrimitiveData<bool> HasArmor
 static constexpr uint32_t kPrimitiveValueOffset = 0x18;    // BasePrimitiveData<T>._value
-static constexpr uint32_t kDescriptionIdOffset = 0x10;     // Identified.Id (string)
+static constexpr uint32_t kDescriptionIdOffset = 0x10;
+// EnumItem (base of every *Description) puts its numeric Index behind the id
+// string, and InventoryItemDescription adds the item category at +0x20.
+static constexpr uint32_t kEnumIndexOffset = 0x18;
+static constexpr uint32_t kItemTypeOffset = 0x20;     // Identified.Id (string)
 static constexpr uint32_t kBattleEntitiesPlayerOffset = 0xD0;  // PlayerEntityModel*
 static constexpr uint32_t kPlayerEntityIdOffset = 0x10;        // int
 static constexpr uint32_t kPlayerEntityCharacterOffset = 0x20; // BattleCharacterModel*
@@ -1639,6 +1911,18 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
           }
         }
       }
+      if (kind < 0 && role_description <= UINT64_MAX - kEnumIndexOffset) {
+        // EnumItem.Index sits directly behind the id string: the same answer
+        // without a string read, for a description whose id pointer has not
+        // arrived yet.
+        if (const auto index = c.mem->i32(role_description + kEnumIndexOffset)) {
+          if (*index >= 0 && *index < kRoleCount) {
+            kind = *index;
+            if (cache.role_by_description.size() < 512)
+              cache.role_by_description.emplace(role_description, kind);
+          }
+        }
+      }
       if (kind >= 0) {
         e.role = kind;
         std::snprintf(e.role_name, sizeof(e.role_name), "%s", kRoleNames[kind]);
@@ -1663,6 +1947,15 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
               cache.item_by_description.emplace(item_description, item_id);
           }
         }
+      }
+    }
+    if (item_id.empty() && item_description &&
+        item_description <= UINT64_MAX - kItemTypeOffset) {
+      // No id string yet, but every description also carries InventoryItemType
+      // at +0x20 (a byte). A category beats an empty label: "SMG" instead of
+      // nothing while the reference arrives.
+      if (const auto type = c.mem->u8(item_description + kItemTypeOffset)) {
+        if (const wchar_t* label = item_type_label(*type)) item_id = label;
       }
     }
     if (!item_id.empty()) {
@@ -3794,9 +4087,11 @@ static void save_settings(Ctx& c) {
   std::fprintf(f, "buildings=%d\nsecurity=%d\nfriend_colors=%d\nhide_self=%d\n",
                c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0,
                c.hide_self ? 1 : 0);
-  std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\nlobby_list=%d\n",
+  std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\nlobby_list=%d\n"
+               "big_map=%d\nmap_on_m=%d\nmap_range=%.0f\n",
                c.show_npcs ? 1 : 0, c.radar_players_only ? 1 : 0, c.diag_log ? 1 : 0,
-               c.show_lobby ? 1 : 0);
+               c.show_lobby ? 1 : 0, c.show_big_map ? 1 : 0, c.map_on_m ? 1 : 0,
+               c.map_range_m);
   std::fprintf(f, "show_status=%d\n", c.show_status ? 1 : 0);
   // One line per friend: the list is a nickname list, so it cannot go into the
   // numeric block above.
@@ -3872,6 +4167,9 @@ static void load_settings(Ctx& c) {
     else if (k == "npcs") c.show_npcs = val != 0;
     else if (k == "radar_players_only") c.radar_players_only = val != 0;
     else if (k == "lobby_list") c.show_lobby = val != 0;
+    else if (k == "big_map") c.show_big_map = val != 0;
+    else if (k == "map_on_m") c.map_on_m = val != 0;
+    else if (k == "map_range") c.map_range_m = (float)val;
     else if (k == "diag_log") c.diag_log = val != 0;
     else if (k == "show_status") c.show_status = val != 0;
   }
@@ -3880,6 +4178,7 @@ static void load_settings(Ctx& c) {
   c.aim_fov = std::clamp(c.aim_fov, 30.0f, 600.0f);
   c.aim_smooth = std::clamp(c.aim_smooth, 1.0f, 20.0f);
   c.radar_range = std::clamp(c.radar_range, 30.0f, 500.0f);
+  c.map_range_m = std::clamp(c.map_range_m, 100.0f, 1500.0f);
   c.aim_bone = std::clamp(c.aim_bone, 0, 3);
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
@@ -3993,7 +4292,8 @@ enum class OptionId {
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
-  Npcs, RadarPlayers, DiagLog, StatusText, LobbyList
+  Npcs, RadarPlayers, DiagLog, StatusText, LobbyList,
+  BigMap, MapOnM, MapRange
 };
 // Action rows run once per click (mark / clear) instead of holding a state; the
 // click path already calls activate_option for anything that is not a slider.
@@ -4102,6 +4402,13 @@ static const MenuOption kRadarOptions[] = {
    "distance from the centre to the rim", "RADAR"},
   {OptionId::LobbyList, "Lobby list", OptionKind::Toggle, 0, 0, 0, "",
    "every name the match knows, including players whose model is far away", "RADAR"},
+  {OptionId::BigMap, "Big map", OptionKind::Toggle, 0, 0, 0, "",
+   "north-up map of the whole match: players, cars, loot, houses, own view cone", "MAP"},
+  {OptionId::MapOnM, "Big map on M", OptionKind::Toggle, 0, 0, 0, "",
+   "show it while the game's own map is open; the key is only watched, never pressed",
+   "MAP"},
+  {OptionId::MapRange, "Map range", OptionKind::Slider, 100, 1500, 50, " m",
+   "distance from the centre to the edge of the big map", "MAP"},
 };
 static const MenuOption kMiscOptions[] = {
   {OptionId::BasisQuat, "Prefer quaternion", OptionKind::Toggle, 0, 0, 0, "",
@@ -4145,6 +4452,8 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.show_status = src.show_status;
   dst.radar_players_only = src.radar_players_only;
   dst.show_lobby = src.show_lobby;
+  dst.show_big_map = src.show_big_map; dst.map_on_m = src.map_on_m;
+  dst.map_range_m = src.map_range_m; dst.big_map_open = src.big_map_open;
   // The worker owns the list and publishes it back every frame, so copying it in
   // here only carries a menu-side change; the two click counters are compared,
   // never reset, so every click is seen exactly once.
@@ -4188,6 +4497,8 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::StatusText: return c.show_status;
     case OptionId::RadarPlayers: return c.radar_players_only;
     case OptionId::LobbyList: return c.show_lobby;
+    case OptionId::BigMap: return c.show_big_map;
+    case OptionId::MapOnM: return c.map_on_m;
     default: return false;
   }
 }
@@ -4198,6 +4509,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::AimFov: return c.aim_fov;
     case OptionId::AimSmooth: return c.aim_smooth;
     case OptionId::RadarRange: return c.radar_range;
+    case OptionId::MapRange: return c.map_range_m;
     case OptionId::HeadHeight: return c.head_height_m;
     case OptionId::FootOffset: return c.foot_offset_m;
     case OptionId::LootRange: return c.loot_range_m;
@@ -4214,6 +4526,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::AimFov: c.aim_fov = value; break;
     case OptionId::AimSmooth: c.aim_smooth = value; break;
     case OptionId::RadarRange: c.radar_range = value; break;
+    case OptionId::MapRange: c.map_range_m = value; break;
     case OptionId::HeadHeight: c.head_height_m = value; break;
     case OptionId::FootOffset: c.foot_offset_m = value; break;
     case OptionId::LootRange: c.loot_range_m = value; break;
@@ -4272,6 +4585,8 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::StatusText: c.show_status = !c.show_status; break;
     case OptionId::RadarPlayers: c.radar_players_only = !c.radar_players_only; break;
     case OptionId::LobbyList: c.show_lobby = !c.show_lobby; break;
+    case OptionId::BigMap: c.show_big_map = !c.show_big_map; break;
+    case OptionId::MapOnM: c.map_on_m = !c.map_on_m; break;
     // One-shot requests: the worker owns the player list, so the menu only asks.
     case OptionId::FriendMark: ++c.friend_mark_seq; break;
     case OptionId::FriendClear: ++c.friend_clear_seq; break;
@@ -5012,13 +5327,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                                     RGB(255, 170, 90), RGB(180, 255, 200)};
             // Rarity wins over the kind colour: orange "LEGENDARY" tells the
             // owner something, "NODE" does not.
-            static const COLORREF rarity_colour[7] = {
-                RGB(0, 0, 0),           RGB(198, 204, 214), RGB(118, 232, 138),
-                RGB(108, 178, 255),     RGB(198, 130, 255), RGB(255, 176, 72),
-                RGB(255, 92, 118)};
             static const char* kind_name[4] = {"LOOT", "NODE", "BOX", "HIDE"};
             SetTextColor(dc, loot.rarity >= 1 && loot.rarity <= 6
-                                 ? rarity_colour[loot.rarity]
+                                 ? loot_rarity_color(loot.rarity)
                                  : kind_colour[loot.kind < 4 ? loot.kind : 0]);
             const int x = static_cast<int>(loot.sx), y = static_cast<int>(loot.sy);
             // Diamond, like a ground item marker rather than another box.
@@ -5099,6 +5410,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
           SelectObject(dc, oldbrush);
         }
+        if (g_ctx->show_big_map || g_ctx->big_map_open) draw_big_map(dc, *g_ctx);
         if (g_ctx->show_radar) {
           // Round, north-stable-under-camera radar: rings, cross hairs, a sweep
           // arm, role coloured blips and an arrow for the owner.
@@ -6737,6 +7049,17 @@ static void esp_worker(Ctx* ui) {
       int aim_key = kAimKeys[std::clamp(work.aim_key, 0, 3)];
       HWND foreground = GetForegroundWindow(); DWORD foreground_pid = 0;
       if (foreground) GetWindowThreadProcessId(foreground, &foreground_pid);
+      // The game's map key. Only watched: nothing here ever presses M, so the
+      // game map opens exactly when the owner opens it, and the big map comes up
+      // with it and goes away with it.
+      static bool map_key_down = false;
+      const bool map_down = (GetAsyncKeyState('M') & 0x8000) != 0;
+      if (work.map_on_m && map_down && !map_key_down && !work.menu &&
+          foreground_pid == pid) {
+        work.big_map_open = !work.big_map_open;
+        log_line("[map] big map %s (M)\n", work.big_map_open ? "shown" : "hidden");
+      }
+      map_key_down = map_down;
       const bool aim_held = work.aim && !work.menu && foreground_pid == pid &&
                             (GetAsyncKeyState(aim_key) & 0x8000) != 0;
       if (!aim_held) {
@@ -6979,6 +7302,7 @@ static void esp_worker(Ctx* ui) {
         include_rect(0, 90, 288, 96 + 30 + 24 * 15);  // lobby panel
       if (work.show_radar)
         include_rect(work.width - 220, 0, work.width, 220);
+      if (work.show_big_map || work.big_map_open) include_rect(0, 0, work.width, work.height);
       if (work.tracers) include_rect(0, 0, work.width, work.height);
       HWND menu_wnd = nullptr;
       bool menu_open = false;
@@ -6988,6 +7312,7 @@ static void esp_worker(Ctx* ui) {
         ui->structures = work.structures;
         ui->lobby = work.lobby;
         ui->lobby_slots = work.lobby_slots;
+        ui->big_map_open = work.big_map_open;
         // The friend list and the click counters are the worker's copy; the menu
         // only reads them.
         ui->friends = work.friends;
