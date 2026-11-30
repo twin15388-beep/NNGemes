@@ -110,8 +110,8 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-4 (graph walk, role chain, loot ids + rarity ints,\n");
-  logf("[probe]   all 64 rig bones; aim target and view angles)\n");
+  logf("[probe] dump build: deep-5 (graph walk, role chain, loot ids + rarity ints,\n");
+  logf("[probe]   skeleton models from the character, all 64 rig bones, aim target)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
   if (argc > 1) { pid = (DWORD)std::strtoul(argv[1], nullptr, 10); }
@@ -1924,6 +1924,38 @@ int main(int argc, char** argv) {
                   walk("role description", description);
                   ++walked_roles;
                 }
+              }
+            }
+          }
+        }
+
+        // 2c) The skeleton straight off the character model, not from the view
+        // dictionary: +0x130 SkeletonAnimationModel, +0x138 SkeletonModel. The
+        // overlay reports skel=0 for every player, which is why boxes fall back
+        // to a constant height - this prints what those two models actually hold.
+        if (nzl::plausible_ptr(live_chain.dict)) {
+          const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+          int walked_skins = 0;
+          if (roster) {
+            for (uint32_t index = 0;
+                 index < roster->array_length && walked_skins < 2; ++index) {
+              const auto entry =
+                  nzl::dict_value_at(mem, *roster, static_cast<int>(index), offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              ++walked_skins;
+              for (uint32_t field : {0x130u, 0x138u}) {
+                if (*entry > UINT64_MAX - field) continue;
+                const auto skeleton = mem.ptr(*entry + field);
+                if (!skeleton || !nzl::plausible_ptr(*skeleton)) {
+                  logf("[skel] char+0x%X -> none\n", field);
+                  continue;
+                }
+                char name[NA_KLASS_MAX_NAME_BYTES]{};
+                walk_class(*skeleton, name, sizeof(name));
+                logf("[skel] char+0x%X -> 0x%llX %s\n", field,
+                     static_cast<unsigned long long>(*skeleton),
+                     name[0] ? name : "<no-class>");
+                walk("skeleton", *skeleton);
               }
             }
           }

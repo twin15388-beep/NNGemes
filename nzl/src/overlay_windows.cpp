@@ -249,7 +249,11 @@ struct NpcEnt { nzl::Vec3f pos{}; float dist = 0; float hx = 0, hy = 0, fx = 0, 
 // static objects; the other three are the protection modules standing on them,
 // which is what the owner asked to see ("дома и модули на них").
 struct StructEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
-                   uint8_t kind = 0; uint64_t addr = 0; };
+                   uint8_t kind = 0; uint64_t addr = 0;
+                   // The object's own id ("cupboard_small_interactive_2"), not a
+                   // model-type label: the owner's screenshots were full of
+                   // "CONTAINER" boxes that all looked identical.
+                   char name[20] = {0}; };
 // Loot. The two live dictionaries are WorldEntitiesModel+0xA0
 // (RandomLootObjectModel, 19 in the owner's run) and +0xB0 (LootNodeModel, 59).
 // Neither model carries the transform directly - the probe found BoolData,
@@ -2365,6 +2369,43 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
     if (scan_fields(child, 0x60)) return;
   }
 }
+// Every replicated description in this game hangs off the same three objects:
+// PrimitiveModel -> (+0x10) ReferenceData -> (+0x18) the description itself.
+// The role chain uses it (PlayerRoleDescription), and a container keeps its
+// InventoryItemDescription the same way, which is how "cupboard_small_interactive_2"
+// turned up inside the loot walk. Scanning for a field whose class is a
+// PrimitiveModel keeps this cheap: a handful of reads per model, and containers
+// are static, so the answer is cached with the structure.
+static std::optional<std::wstring> primitive_description_id(Ctx& c, uint64_t object) {
+  if (!c.mem || !nzl::plausible_ptr(object)) return std::nullopt;
+  const uint32_t unwrap = c.off.primitive_data ? c.off.primitive_data : 0x10;
+  if (object > UINT64_MAX - 0x140) return std::nullopt;
+  std::vector<uint8_t> window(0x130, 0);
+  if (!c.mem->read(object + 0x10, window.data(), window.size())) return std::nullopt;
+  for (uint32_t field = 0; field + 8 <= window.size(); field += 8) {
+    uint64_t primitive = 0;
+    std::memcpy(&primitive, window.data() + field, sizeof(primitive));
+    if (!nzl::plausible_ptr(primitive)) continue;
+    const auto klass = read_klass_name(*c.mem, primitive, c.off.il2cpp_class_name);
+    if (!klass) continue;
+    if (klass->find("PrimitiveModel") == std::string::npos) continue;
+    if (primitive > UINT64_MAX - unwrap) continue;
+    const auto reference = c.mem->ptr(primitive + unwrap);
+    if (!reference || !nzl::plausible_ptr(*reference)) continue;
+    if (*reference > UINT64_MAX - 0x18) continue;
+    const auto description = c.mem->ptr(*reference + 0x18);
+    if (!description || !nzl::plausible_ptr(*description)) continue;
+    if (!object_klass_name_is(*c.mem, *description, c.off.il2cpp_class_name,
+                              "InventoryItemDescription"))
+      continue;
+    if (*description > UINT64_MAX - 0x10) continue;
+    const auto id_pointer = c.mem->ptr(*description + 0x10);
+    if (!id_pointer) continue;
+    return read_system_string(*c.mem, *id_pointer, c.off, 40);
+  }
+  return std::nullopt;
+}
+
 // A short, log-safe copy of a UTF-16 string: names and keys only, no quotes.
 static void narrow_text(const std::wstring& text, char* out, size_t size) {
   size_t written = 0;
@@ -3052,6 +3093,31 @@ static std::vector<StructEnt> snapshot_structures(Ctx& c, const nzl::Vec3f& loca
     // layout search never ran, which is the normal case on a plot map.
     (void)position_models;
   }
+  // Name a container after itself instead of leaving "CONTAINER" on every box.
+  // The id sits in the same PrimitiveModel -> ReferenceData -> Description place
+  // as the role, containers are static, and the count is capped so a full
+  // warehouse cannot turn one snapshot into thousands of driver reads.
+  int named_structures = 0;
+  for (auto& entity : out) {
+    if (named_structures >= 60) break;
+    if (entity.kind != 4 && entity.kind != 5) continue;
+    if (entity.name[0] || !nzl::plausible_ptr(entity.addr)) continue;
+    ++named_structures;
+    const auto id = primitive_description_id(c, entity.addr);
+    if (!id || id->empty()) continue;
+    size_t written = 0;
+    for (wchar_t ch : *id) {
+      if (written + 1 >= sizeof(entity.name)) break;
+      const wchar_t upper =
+          (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
+      entity.name[written++] = upper == L'_' ? ' ' : (upper < 128 ? static_cast<char>(upper) : '?');
+    }
+    entity.name[written] = '\0';
+    if (written + 1 >= sizeof(entity.name)) {
+      for (int i = static_cast<int>(written) - 1; i > 0; --i)
+        if (entity.name[i] == ' ') { entity.name[i] = '\0'; break; }
+    }
+  }
   return out;
 }
 // Settings persistence: nzl_settings.ini next to the exe, written on
@@ -3322,6 +3388,19 @@ static void load_settings(Ctx& c) {
   // screenshot instead of guessed, and the owner's ini still carried the old
   // 1.80/0.36 values because an ini always wins over a default. One rewrite, and
   // the numbers he sees from now on are the measured ones.
+  if (c.settings_rev < 4) {
+    // Revision 4: the projection is read straight from the game's own matrix
+    // now, so the old calibration multipliers have to be neutral. An ini from an
+    // earlier build still carried proj_scale_y ~1.7, which shrank every box to
+    // 58% of the body - "то меньше человека то больше".
+    c.proj_scale_x = 1.0f;
+    c.proj_scale_y = 1.0f;
+    c.auto_fov = 1;
+    c.fov_mode = 1;
+    c.settings_rev = 4;
+    log_line("[settings] revision 4: projection scale reset to 1.000 (the lens is "
+             "read from the game), auto FOV on\n");
+  }
   if (c.settings_rev < 3) {
     // Revision 3 is what the owner asked for after using revision 2: the feet
     // point is the model position itself, the head sits 2.02 above it.
@@ -4491,7 +4570,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             LineTo(dc, x - half, y + half);
             LineTo(dc, x - half, y - half);
             char text[48];
-            std::snprintf(text, sizeof(text), "%s %.0fm", struct_name[kind], structure.dist);
+            std::snprintf(text, sizeof(text), "%s %.0fm",
+                          structure.name[0] ? structure.name : struct_name[kind],
+                          structure.dist);
             TextOutA(dc, x + half + 4, y - 6, text, static_cast<int>(std::strlen(text)));
           }
           SelectObject(dc, oldbrush);
@@ -5853,15 +5934,22 @@ static void esp_worker(Ctx* ui) {
                  fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
                  static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
                  static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
+        // proj and px/m are here so the box size can be checked from a log alone:
+        // a 2 m player at 10 m should be about (px_per_m * 2) pixels tall.
+        const double focal_px =
+            view.proj_y > 1e-6f ? static_cast<double>(view.height) * 0.5 / view.proj_y : 0.0;
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
-                 "pitch=%.1f eye_off=%.2f head_h=%.2f foot_off=%.2f entities=%zu\n",
+                 "pitch=%.1f eye_off=%.2f head_h=%.2f foot_off=%.2f entities=%zu "
+                 "proj=(%.3f,%.3f) focal=%.0fpx px_per_m@10m=%.1f\n",
                     view.width, view.height, view.fov_deg,
                     fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
                     cfwd.x, cfwd.y, cfwd.z,
                     static_cast<double>(std::asin(std::clamp(cfwd.y, -1.0f, 1.0f)) * 57.2957795f),
                     static_cast<double>(work.eye_offset_m),
                     work.head_height_m, work.foot_offset_m,
-                    work.render.size());
+                    work.render.size(),
+                    static_cast<double>(view.proj_x), static_cast<double>(view.proj_y),
+                    focal_px, focal_px / 10.0);
         for (const auto& e : work.render) {
           if (!e.on_screen) continue;
           // The nickname and the weapon go in as well: "не показывает ник" and

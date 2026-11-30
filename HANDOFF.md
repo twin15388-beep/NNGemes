@@ -3350,3 +3350,43 @@ System.String на `+0x10`. Найдено вживую: `lockpick_1`, `t3_casin
 
 Проверки: `OVERLAY_COMPILE_OK`, `STRUCT_MEMBERS_OK`, `WIN_TYPES_OK`,
 `OVERLAY_MEMBERS_OK`, `OVERLAY_OPTIONS_OK`, `OVERLAY_SCOPES_OK`, `PS1_CHECKS_OK`.
+
+## Девятнадцатый заход: имена лута работают, боксы маленькие, skel=0
+
+Владелец прислал `nzl_overlay-12.txt` и скриншот: на нём `CONTAINER 19m`,
+`ALARM 11m` — то есть подписи **структур**, а не лута.
+
+**Лут.** В логе `[loot] 825 objects, 825 named (100%), names: "LOCKPICK 1" "POI x3"`
+— цепочка `InventoryItemDescription+0x10` работает, 0% стало 100%. Значит
+«ничего не поменялось» относилось к контейнерам: они идут отдельным списком
+`structures` с фиксированными подписями `struct_name[6]`.
+
+**Контейнеры.** У них тот же приём, что у роли: `PrimitiveModel → (+0x10)
+ReferenceData → (+0x18) описание`. Добавлен `primitive_description_id()` и
+`StructEnt::name`; в `snapshot_structures` до 60 объектов за снимок получают своё
+id (`CUPBOARD SMALL`, `T3 CASINO SAFE`), остальные — старую подпись. Ограничение
+по количеству обязательно: контейнеры статичны, но их сотни.
+
+**Почему боксы «то меньше, то больше».** Считаем по его же логу:
+`dist=7.13`, `feet=(928,745)`, `head=(926,586)` → высота 159 px. Для человека
+2.05 м на 7.13 м при fov 58.8° и 1080p должно быть ≈274 px. Отношение 0.58 —
+это ровно множитель `proj_scale_y≈1.7` из старого калибровочного ini: проекция
+делится на него (`view.proj_y /= work.proj_scale_y`). Теперь матрица читается из
+игры, и множитель только вредит.
+
+- `settings_rev` 4: `proj_scale_x/y = 1.0`, `auto_fov=1`, `fov_mode=1` один раз
+  перезаписываются в ini.
+- В `[geom]` добавлены `proj=(x,y)`, `focal=…px`, `px_per_m@10m=…`, чтобы размер
+  бокса проверялся по логу без догадок: человек 2 м на 10 м = `2 × px_per_m@10m`.
+
+**Скелет остаётся корнем проблемы.** В логе у всех `skel=0`, поэтому высота
+падает на константу `head_h=2.05`, а aim целится в центр этого бокса. Rig в
+оверлее берётся из словаря view (`BattleEntitiesUpdater+0x110`), и он не
+разрешается. В `deep-5` добавлен обход скелета **прямо с модели персонажа**:
+`char+0x130` (SkeletonAnimationModel) и `char+0x138` (SkeletonModel) с печатью
+классов и полей — по нему станет видно, где лежит массив матриц, и rig можно
+будет читать без view-словаря.
+
+Проверки: `OVERLAY_COMPILE_OK`, `STRUCT_MEMBERS_OK (324 члена)`,
+`OVERLAY_MEMBERS_OK`, `OVERLAY_OPTIONS_OK`, `OVERLAY_SCOPES_OK`, `PS1_CHECKS_OK`,
+`WIN_TYPES_OK`.
