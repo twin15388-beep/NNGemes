@@ -176,7 +176,11 @@ static std::optional<std::wstring> read_string_data(
     return std::wstring{};
   return nickname;
 }
-inline constexpr int kSkelMaxJoints = 96;
+// A real rig in this game is 216-257 joints (deep-3 dump: 217, 257, 216).
+// The old cap of 96 silently dropped every skeleton, including the local
+// player's, which is why the log said skel=0 while [rigraw] read all 226 joints
+// of the same body.
+inline constexpr int kSkelMaxJoints = 320;
 struct RenderEnt {
   float hx = 0, hy = 0, fx = 0, fy = 0; // head / feet screen
   // Box edges taken from the shoulder line in WORLD space, then projected.
@@ -221,12 +225,24 @@ struct RenderEnt {
   // elbows and the knees. "Nearest" aim picks whichever sits closest to the
   // crosshair, so the reticle lands on an arm that is poking out of cover instead
   // of pulling to a fixed height above it.
-  float point_x[7]{}, point_y[7]{};
+  // 0..6 are the box fractions, 7..9 are the real bones (head, chest, pelvis)
+  // when the rig resolved. Both lists exist so a player whose hierarchy is
+  // missing still aims the old way instead of aiming at nothing.
+  float point_x[10]{}, point_y[10]{};
   uint8_t point_count = 0;
+  uint8_t bone_count = 0;
   // Real skeleton, projected: joints and the parent link of each one.
   float skel_x[kSkelMaxJoints]{}, skel_y[kSkelMaxJoints]{};
-  int8_t skel_parent[kSkelMaxJoints]{};
-  uint8_t skel_count = 0;
+  // int16: a parent index above 125 does not fit in int8, and the old clamp
+  // moved every such bone to bone 125.
+  int16_t skel_parent[kSkelMaxJoints]{};
+  uint16_t skel_count = 0;
+  // Screen points of the three joints the aim actually targets (head, chest,
+  // pelvis). Filled only when the rig resolved into a real body, so the reticle
+  // lands on a bone instead of the middle of a constant-height box.
+  float bone_x[3]{}, bone_y[3]{};
+  nzl::Vec3f bone_world[3]{};   // same three joints in world space, for the lead
+  bool bone_ok[3]{};
   // Which of the seven points the aim actually uses. Kept between frames so the
   // reticle does not hop from the chest to an elbow and back on consecutive
   // frames, which is what "аим легко срывается" feels like in practice.
@@ -767,6 +783,10 @@ struct PlayerCacheEntry {
   std::vector<nzl::Vec3f> rig_world;
   std::vector<int16_t> rig_parent;
   int16_t rig_head = -1;
+  // Chest and pelvis are not named in the native hierarchy: they are the joints
+  // on the spine that sit at the right height of this body. Derived once per rig
+  // so the aim can use bones instead of box fractions.
+  int16_t rig_chest = -1, rig_pelvis = -1;
   // Vertical span of the resolved rig. Its length does not depend on whether the
   // bones are in world space or relative to the character, so it is the one
   // trustworthy measurement of how tall that model actually is.
@@ -1184,6 +1204,48 @@ static bool weapon_text_ok(const std::wstring& text) {
   }
   return true;
 }
+// The weapon's own description chain, assembled from the 2026-11-30 deep-3
+// dump instead of a blind string scan:
+//   BattleCharacterModel +0x150 -> WeaponModel   (the same object is at
+//                                 SkeletonAnimationModel+0x38)
+//   WeaponModel         +0x90  -> ReferenceData`1
+//   ReferenceData`1     +0x18  -> *Description    (PrimitiveModel+0x10 ->
+//                                 ReferenceData`1+0x18 is the shape the loot
+//                                 and container ids already use)
+//   *Description        +0x10  -> System.String id, e.g. "kl545"
+// The old code looked for any string within two levels of the model and found
+// none in every run; the id was one hop past the level it searched.
+static bool weapon_id_from(Ctx& c, uint64_t character, std::wstring& out) {
+  out.clear();
+  if (!c.mem || !c.off.profile_configured || !nzl::plausible_ptr(character))
+    return false;
+  auto field = [&](uint64_t base, uint32_t offset) -> uint64_t {
+    if (!nzl::plausible_ptr(base) || base > UINT64_MAX - offset) return 0;
+    const auto value = c.mem->ptr(base + offset);
+    return value && nzl::plausible_ptr(*value) ? *value : 0;
+  };
+  auto is_weapon_model = [&](uint64_t object) {
+    return object != 0 &&
+           object_klass_name_is(*c.mem, object, c.off.il2cpp_class_name,
+                                "WeaponModel", &c.class_name_cache);
+  };
+  uint64_t model = field(character, kWeaponModelOffset);
+  if (!is_weapon_model(model)) {
+    const uint64_t animation = field(character, 0x130);
+    model = animation ? field(animation, 0x38) : 0;
+    if (!is_weapon_model(model)) return false;
+  }
+  const uint64_t reference = field(model, 0x90);
+  if (!reference) return false;
+  const uint64_t description = field(reference, 0x18);
+  if (!description) return false;
+  const uint64_t string_object = field(description, 0x10);
+  if (!string_object) return false;
+  const auto text = read_system_string(*c.mem, string_object, c.off, 40);
+  if (!text || !weapon_text_ok(*text)) return false;
+  out = *text;
+  return true;
+}
 // One driver call for a whole object. The overlay used to issue one NaRead per
 // field, and that is what made the weapon scan cost ~90 ms per character: two
 // model roots, thirty children, thirty fields - nearly two thousand single
@@ -1209,6 +1271,25 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
     if (budget-- <= 0) break;
     e.weapon_state = 1;
     ++diag_players;
+    // Verified chain first: four pointer hops, no scanning.
+    {
+      std::wstring id;
+      if (weapon_id_from(c, e.character, id)) {
+        // "kl545" -> "KL545", "fukurou_spark_8" -> "FUKUROU SPARK 8": the label
+        // is drawn as it comes, so the shape is fixed here.
+        std::wstring display;
+        display.reserve(id.size());
+        for (wchar_t ch : id) {
+          if (ch == L'_') { display.push_back(L' '); continue; }
+          display.push_back((ch >= L'a' && ch <= L'z')
+                                ? static_cast<wchar_t>(ch - L'a' + L'A')
+                                : ch);
+        }
+        e.weapon = std::move(display);
+        ++diag_found;
+        continue;
+      }
+    }
     // Two places to look: ItemInHandsModel (what the hands hold right now) and
     // WeaponModel (the character's own weapon component). Item ids in this build
     // look like "lockpick_1" / "fukurou_spark_8" and sit one level below either
@@ -1802,6 +1883,51 @@ static uint64_t find_view_dictionary(Ctx& c) {
   }
   return 0;
 }
+// One view of the entities-updater dictionary, resolved down to the native
+// transform hierarchy. Joint 0 is the root and its position is world space - it
+// equals the position the game reports for that character - which is what makes
+// a view matchable to a player even when the dictionary key is not that
+// player's entity id.
+struct RigViewChain {
+  uint64_t view = 0;
+  int32_t id = 0;
+  int32_t count = 0;
+  int32_t head_index = -1;
+  uint64_t matrices = 0, parents = 0;
+  nzl::Vec3f root{};
+  bool used = false;
+};
+constexpr uint32_t kRigMaxJoints = 512;
+static bool resolve_rig_chain(Ctx& c, uint64_t view, int32_t id,
+                              RigViewChain& out) {
+  out = RigViewChain{};
+  out.view = view;
+  out.id = id;
+  if (!nzl::plausible_ptr(view)) return false;
+  const auto head = c.mem->ptr(view + 0xE8);
+  if (!head || !nzl::plausible_ptr(*head)) return false;
+  const auto native = c.mem->ptr(*head + 0x10);
+  if (!native || !nzl::plausible_ptr(*native)) return false;
+  const auto hierarchy = c.mem->ptr(*native + 0x28);
+  if (!hierarchy || !nzl::plausible_ptr(*hierarchy)) return false;
+  const auto head_index = c.mem->i32(*native + 0x30);
+  const auto count = c.mem->i32(*hierarchy + 0x38);
+  const auto matrices = c.mem->ptr(*hierarchy + 0x18);
+  const auto parents = c.mem->ptr(*hierarchy + 0x20);
+  if (!count || *count <= 0 || static_cast<uint32_t>(*count) > kRigMaxJoints ||
+      !matrices || !nzl::plausible_ptr(*matrices) || !parents ||
+      !nzl::plausible_ptr(*parents))
+    return false;
+  out.count = *count;
+  out.head_index = head_index ? *head_index : -1;
+  out.matrices = *matrices;
+  out.parents = *parents;
+  RigTrs first{};
+  if (!c.mem->read(out.matrices, &first, sizeof(first))) return false;
+  out.root = {first.pos[0], first.pos[1], first.pos[2]};
+  return std::isfinite(out.root.x) && std::isfinite(out.root.y) &&
+         std::isfinite(out.root.z);
+}
 static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
   if (!c.mem) return;
   static uint64_t view_dictionary = 0;
@@ -1810,54 +1936,81 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     last_resolve = now;
     view_dictionary = find_view_dictionary(c);
   }
+  auto drop_rig = [](PlayerCacheEntry& e) {
+    e.rig_world.clear();
+    e.rig_parent.clear();
+    e.rig_head = -1;
+    e.rig_chest = -1;
+    e.rig_pelvis = -1;
+    e.rig_state = 2;
+  };
   if (!view_dictionary) {
-    for (auto& e : cache.entries) {
-      e.rig_world.clear();
-      e.rig_parent.clear();
-      e.rig_state = 2;
-    }
+    for (auto& e : cache.entries) drop_rig(e);
     return;
   }
   const auto views = dict_int_entries(c, view_dictionary);
   if (views.empty()) return;
-  constexpr uint32_t kMaxJoints = 512;
+
+  // Resolve every view once per pass. The old code only ever matched a view by
+  // dictionary key, so exactly one player - the local one - got a skeleton and
+  // every remote player logged skel=0. The key is not the entity id for remote
+  // characters, but the root joint is their position, so the same view can be
+  // found by proximity without another dump.
+  std::vector<RigViewChain> chains;
+  chains.reserve(views.size());
+  for (const auto& entry : views) {
+    RigViewChain chain;
+    if (resolve_rig_chain(c, entry.value, entry.key, chain))
+      chains.push_back(chain);
+  }
+  size_t by_id = 0, by_position = 0, matched = 0, missing = 0;
   for (auto& e : cache.entries) {
-    if (e.id <= 0) continue;
-    uint64_t view = 0;
-    for (const auto& entry : views)
-      if (entry.key == e.id) { view = entry.value; break; }
-    if (!view || !nzl::plausible_ptr(view)) {
-      e.rig_state = 2;
+    RigViewChain* chain = nullptr;
+    if (e.id > 0) {
+      for (auto& candidate : chains) {
+        if (candidate.used || candidate.id != e.id) continue;
+        chain = &candidate;
+        break;
+      }
+      if (chain) ++by_id;
+    }
+    if (!chain) {
+      const bool have_position =
+          e.pos.x != 0.0f || e.pos.y != 0.0f || e.pos.z != 0.0f;
+      float best = 2.0f * 2.0f;
+      if (have_position) {
+        for (auto& candidate : chains) {
+          if (candidate.used) continue;
+          const float dx = candidate.root.x - e.pos.x;
+          const float dy = candidate.root.y - e.pos.y;
+          const float dz = candidate.root.z - e.pos.z;
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 >= best) continue;
+          best = d2;
+          chain = &candidate;
+        }
+      }
+      if (chain) ++by_position;
+    }
+    if (!chain) {
+      ++missing;
+      drop_rig(e);
       continue;
     }
-    const auto head = c.mem->ptr(view + 0xE8);
-    if (!head || !nzl::plausible_ptr(*head)) { e.rig_state = 2; continue; }
-    const auto native = c.mem->ptr(*head + 0x10);
-    if (!native || !nzl::plausible_ptr(*native)) { e.rig_state = 2; continue; }
-    const auto hierarchy = c.mem->ptr(*native + 0x28);
-    if (!hierarchy || !nzl::plausible_ptr(*hierarchy)) { e.rig_state = 2; continue; }
-    const auto head_index = c.mem->i32(*native + 0x30);
-    const auto count = c.mem->i32(*hierarchy + 0x38);
-    const auto matrices = c.mem->ptr(*hierarchy + 0x18);
-    const auto parents = c.mem->ptr(*hierarchy + 0x20);
-    if (!count || *count <= 0 || static_cast<uint32_t>(*count) > kMaxJoints ||
-        !matrices || !nzl::plausible_ptr(*matrices) || !parents ||
-        !nzl::plausible_ptr(*parents)) {
-      e.rig_state = 2;
-      continue;
-    }
-    const uint32_t n = static_cast<uint32_t>(*count);
+    ++matched;
+    chain->used = true;
+    const uint32_t n = static_cast<uint32_t>(chain->count);
     std::vector<RigTrs> local(n);
     std::vector<int32_t> parent(n, -1);
     // One batched driver read per character instead of 216 round trips.
     std::vector<NaItem> items;
     items.reserve(2);
-    items.push_back(NaItem{*matrices, 0, static_cast<uint32_t>(n * sizeof(RigTrs))});
-    items.push_back(NaItem{*parents, static_cast<uint32_t>(n * sizeof(RigTrs)), n * 4});
+    items.push_back(NaItem{chain->matrices, 0, static_cast<uint32_t>(n * sizeof(RigTrs))});
+    items.push_back(NaItem{chain->parents, static_cast<uint32_t>(n * sizeof(RigTrs)), n * 4});
     std::vector<uint8_t> buffer(static_cast<size_t>(n) * sizeof(RigTrs) + n * 4, 0);
     if (!NaBatchRead(c.pid, items.data(), static_cast<uint32_t>(items.size()),
                      buffer.data(), static_cast<uint32_t>(buffer.size()))) {
-      e.rig_state = 2;
+      drop_rig(e);
       continue;
     }
     std::memcpy(local.data(), buffer.data(), n * sizeof(RigTrs));
@@ -1877,12 +2030,15 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
           if (p < 0 || static_cast<uint32_t>(p) >= n || static_cast<uint32_t>(p) > i) ++roots;
           else ++in_range;
         }
-        log_line("[rigraw] #%d n=%u head_index=%d parents=%d,%d,%d,%d roots=%d "
+        log_line("[rigraw] #%d n=%u head_index=%d match=%s parents=%d,%d,%d,%d roots=%d "
                  "chained=%d local0=(%.2f,%.2f,%.2f)\n",
-                 e.id, n, head_index ? *head_index : -1,
+                 e.id, n, chain->head_index,
+                 chain->id == e.id ? "id" : "pos",
                  n > 0 ? parent[0] : -1, n > 1 ? parent[1] : -1, n > 2 ? parent[2] : -1,
-                 n > 3 ? parent[3] : -1, roots, in_range, static_cast<double>(local[0].pos[0]),
-                 static_cast<double>(local[0].pos[1]), static_cast<double>(local[0].pos[2]));
+                 n > 3 ? parent[3] : -1, roots, in_range,
+                 static_cast<double>(local[0].pos[0]),
+                 static_cast<double>(local[0].pos[1]),
+                 static_cast<double>(local[0].pos[2]));
       }
     }
     std::vector<nzl::Vec3f> world(n);
@@ -1929,8 +2085,8 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
       e.rig_parent[static_cast<size_t>(remap[i])] =
           (p >= 0 && static_cast<uint32_t>(p) < n && remap[p] >= 0) ? remap[p] : -1;
     }
-    e.rig_head = (head_index && *head_index >= 0 && static_cast<uint32_t>(*head_index) < n)
-                     ? remap[*head_index]
+    e.rig_head = (chain->head_index >= 0 && static_cast<uint32_t>(chain->head_index) < n)
+                     ? remap[chain->head_index]
                      : -1;
     if (!e.rig_world.empty()) {
       e.rig_y_min = e.rig_y_max = e.rig_world[0].y;
@@ -1941,7 +2097,42 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     } else {
       e.rig_y_min = e.rig_y_max = 0.0f;
     }
+    // Chest and pelvis: walk up the spine from the head joint and keep the joint
+    // closest to the wanted height of this body. Bones, so a crouch or a seated
+    // player moves the aim point with him.
+    e.rig_chest = e.rig_pelvis = -1;
+    if (e.rig_head >= 0 && e.rig_world.size() > 4) {
+      const float span = e.rig_y_max - e.rig_y_min;
+      const float chest_target = e.rig_y_max - span * 0.30f;
+      const float pelvis_target = e.rig_y_max - span * 0.52f;
+      float chest_best = 1.0e9f, pelvis_best = 1.0e9f;
+      int at = e.rig_head;
+      for (int hop = 0; hop < 12 && at >= 0 &&
+                        static_cast<size_t>(at) < e.rig_world.size();
+           ++hop) {
+        const float y = e.rig_world[static_cast<size_t>(at)].y;
+        const float dc = std::fabs(y - chest_target);
+        const float dp = std::fabs(y - pelvis_target);
+        if (dc < chest_best) { chest_best = dc; e.rig_chest = static_cast<int16_t>(at); }
+        if (dp < pelvis_best) { pelvis_best = dp; e.rig_pelvis = static_cast<int16_t>(at); }
+        const int16_t parent_index = e.rig_parent[static_cast<size_t>(at)];
+        if (parent_index < 0 || parent_index == at) break;
+        at = parent_index;
+      }
+    }
     e.rig_state = e.rig_world.size() > 4 ? 1 : 2;
+  }
+  {
+    // The one line that answers "why is there no skeleton on some players":
+    // views that do not resolve, players whose view was matched by position
+    // because the key was not their id, and players with no view at all.
+    static ULONGLONG last_summary = 0;
+    if (!last_summary || now - last_summary >= 10000) {
+      last_summary = now;
+      log_line("[rig] views=%zu resolved=%zu by-id=%zu by-pos=%zu matched=%zu "
+               "unmatched=%zu\n",
+               views.size(), chains.size(), by_id, by_position, matched, missing);
+    }
   }
 }
 static void refresh_player_skeletons(Ctx& c, PlayerCache& cache,
@@ -3199,6 +3390,28 @@ static void open_overlay_log() {
 #endif
   );
   std::fprintf(g_overlay_log, "[log] %s\n", path.c_str());
+  {
+    // "build=dev" is what the owner's logs always say, because CMake only finds
+    // git when it is in PATH on his machine. The exe's own write time is the one
+    // fact that ties a log to a binary: it can be compared with the file on disk
+    // without asking anybody which copy ran.
+    wchar_t module[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, module, MAX_PATH)) {
+      std::string narrow;
+      for (const wchar_t* ch = module; *ch && narrow.size() < MAX_PATH; ++ch)
+        narrow.push_back(*ch < 128 ? static_cast<char>(*ch) : '?');
+      WIN32_FILE_ATTRIBUTE_DATA info{};
+      if (GetFileAttributesExW(module, GetFileExInfoStandard, &info)) {
+        SYSTEMTIME built{};
+        FILETIME local{};
+        if (FileTimeToLocalFileTime(&info.ftLastWriteTime, &local) &&
+            FileTimeToSystemTime(&local, &built))
+          std::fprintf(g_overlay_log, "[exe] %s built %04u-%02u-%02u %02u:%02u\n",
+                       narrow.c_str(), built.wYear, built.wMonth, built.wDay,
+                       built.wHour, built.wMinute);
+      }
+    }
+  }
   std::fflush(g_overlay_log);
 }
 static void log_line(const char* fmt, ...);
@@ -4434,6 +4647,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
               LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
             }
             for (int j = 0; j < e.skel_count; ++j) {
+              if (e.skel_parent[j] == -2) continue;  // finger/prop: no dot
               RECT joint{static_cast<int>(e.skel_x[j]) - 1, static_cast<int>(e.skel_y[j]) - 1,
                          static_cast<int>(e.skel_x[j]) + 1, static_cast<int>(e.skel_y[j]) + 1};
               HBRUSH jb = CreateSolidBrush(col);
@@ -5423,7 +5637,11 @@ static void esp_worker(Ctx* ui) {
         for (const auto& cached : player_cache.entries) {
           if (cached.character != p.addr) continue;
           const float span = cached.rig_y_max - cached.rig_y_min;
-          if (cached.rig_world.size() >= 20 && span > 1.8f && span < 3.2f) head_m = span;
+          // A crouching body is ~1.4 long units, so the floor is 1.2: the constant
+          // 2.05 this replaces is what made a croucher's box taller than he is.
+          // Twenty joints plus a chain-consistent hierarchy keep half-read rigs
+          // out, which is what "у некоторых багается вниз" was.
+          if (cached.rig_world.size() >= 20 && span > 1.2f && span < 3.4f) head_m = span;
           break;
         }
         // The reported position is not on the ground - the owner's screenshots
@@ -5528,7 +5746,43 @@ static void esp_worker(Ctx* ui) {
               }
               e.skel_x[j] = sx;
               e.skel_y[j] = sy;
-              e.skel_parent[j] = static_cast<int8_t>(std::min<int>(cached.rig_parent[j], 125));
+              // A joint closer than 6 cm to its parent is a finger or a prop:
+              // drawn, 226 of those turn the skeleton into a hairball, so the
+              // line (and the dot) is skipped while the joint still serves as a
+              // parent for its own children.
+              const int16_t parent_index = cached.rig_parent[j];
+              bool short_link = false;
+              if (parent_index >= 0 &&
+                  static_cast<size_t>(parent_index) < cached.rig_world.size()) {
+                const nzl::Vec3f& pw = cached.rig_world[static_cast<size_t>(parent_index)];
+                const float dx = cached.rig_world[j].x - pw.x;
+                const float dy = cached.rig_world[j].y - pw.y;
+                const float dz = cached.rig_world[j].z - pw.z;
+                short_link = dx * dx + dy * dy + dz * dz < 0.06f * 0.06f;
+              }
+              e.skel_parent[j] =
+                  short_link ? -2
+                             : static_cast<int16_t>(std::min<int>(parent_index,
+                                                                  kSkelMaxJoints - 1));
+            }
+            // Head, chest and pelvis as screen points: these are the aim target,
+            // so bone mode is no longer a fraction of a box.
+            const int16_t aim_joints[3] = {cached.rig_head, cached.rig_chest,
+                                           cached.rig_pelvis};
+            for (int b = 0; b < 3; ++b) {
+              e.bone_ok[b] = false;
+              const int16_t index = aim_joints[b];
+              if (index < 0 || static_cast<size_t>(index) >= cached.rig_world.size())
+                continue;
+              const nzl::Vec3f world{cached.rig_world[index].x + rig_offset.x,
+                                     cached.rig_world[index].y + rig_offset.y,
+                                     cached.rig_world[index].z + rig_offset.z};
+              float sx = 0, sy = 0, depth = 0;
+              e.bone_world[b] = world;
+              if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
+              e.bone_x[b] = sx;
+              e.bone_y[b] = sy;
+              e.bone_ok[b] = true;
             }
           }
           e.role_desc = cached.role_desc;
@@ -5863,14 +6117,42 @@ static void esp_worker(Ctx* ui) {
           e.point_y[e.point_count] = sy;
           ++e.point_count;
         }
+        // Bone points go into slots 7..9. They are the game's own joints, so a
+        // crouching, running or seated target is hit where the body is instead
+        // of at 94%/70%/50% of a box whose top is a constant.
+        e.bone_count = 0;
+        for (int b = 0; b < 3; ++b) {
+          if (!e.bone_ok[b]) continue;
+          e.point_x[7 + b] = e.bone_x[b];
+          e.point_y[7 + b] = e.bone_y[b];
+          // The lead is applied in world space here too, so a bone point on a
+          // running target is predicted the same way the box points are.
+          if (lead_s > 0.0f) {
+            const nzl::Vec3f aim_world{e.bone_world[b].x + e.vel.x * lead_s,
+                                       e.bone_world[b].y + e.vel.y * lead_s,
+                                       e.bone_world[b].z + e.vel.z * lead_s};
+            float sx = 0, sy = 0, depth = 0;
+            if (nzl::world_to_screen_loose(view, aim_world, sx, sy, depth)) {
+              e.point_x[7 + b] = sx;
+              e.point_y[7 + b] = sy;
+            }
+          }
+        }
+        if (e.bone_ok[0] && e.bone_ok[1] && e.bone_ok[2]) e.bone_count = 3;
+        const uint8_t point_total =
+            static_cast<uint8_t>(e.point_count + (e.bone_count ? 3 : 0));
         int chosen = -1;
-        if (bone == 0 && e.point_count > 0) chosen = 0;              // head
+        if (e.bone_count == 3) {
+          // 0 head, 1 chest, 2 pelvis: all three are rig joints.
+          if (bone >= 0 && bone <= 2) chosen = 7 + bone;
+        } else if (bone == 0 && e.point_count > 0) chosen = 0;       // head
         else if (bone == 1 && e.point_count > 2) chosen = 2;         // chest
         else if (bone == 2 && e.point_count > 3) chosen = 3;         // pelvis
         if (chosen < 0) {
           // Nearest: whatever the crosshair is already closest to.
+          const uint8_t first = e.bone_count ? 7 : 0;
           float best_d2 = 1.0e18f;
-          for (uint8_t i = 0; i < e.point_count; ++i) {
+          for (uint8_t i = first; i < point_total; ++i) {
             const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
             const float d2 = dx * dx + dy * dy;
             if (d2 >= best_d2) continue;
@@ -5883,7 +6165,7 @@ static void esp_worker(Ctx* ui) {
           // was held. It now stays on the captured point until the target is lost
           // or the key is released (aim_state is cleared then).
           if (aim_state.target == e.id && aim_state.point >= 0 &&
-              aim_state.point < static_cast<int>(e.point_count)) {
+              aim_state.point < static_cast<int>(point_total)) {
             chosen = aim_state.point;
           }
         }
@@ -5957,13 +6239,14 @@ static void esp_worker(Ctx* ui) {
           // "the model has no string at that offset".
           log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
                    "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                   "armor=%d skel=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
+                   "armor=%d skel=%d bones=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
                       // Real bones actually projected for this player, not "the
                       // feature is switched on": 0 means the rig never resolved.
                       static_cast<int>(e.skel_count),
+                      static_cast<int>(e.bone_count),
                       e.nickname.c_str(), static_cast<int>(e.nick_source),
                       e.weapon.c_str());
           log_line("        rdesc=0x%llX raw=%d\n",
