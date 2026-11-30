@@ -400,7 +400,8 @@ struct Ctx {
   bool role_colors = true;
   bool box_corners = false;
   bool aim_random = true;
-  bool aim_skip_vehicle = true;
+  bool aim_skip_vehicle = false;
+  bool aim_vehicles = false;
   // Height of the box: the profile's 1.80 m guess is adjustable in the menu so
   // the box can be fitted to the body instead of floating above or cutting feet.
   // Measured from the owner's own screenshot (2026-11-29): the drawn box bottom
@@ -574,6 +575,20 @@ static COLORREF role_slot_color(int slot) {
     case 6: return RGB(0, 232, 128);
     default: return RGB(216, 160, 255);
   }
+}
+// One ESP font for the whole overlay, built on first use. Segoe UI Semibold is
+// the same face the menu uses, so the ESP and the menu look like one product.
+static HFONT overlay_esp_font() {
+  static HFONT font = CreateFontA(15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+  return font ? font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+}
+static HFONT overlay_small_font() {
+  static HFONT font = CreateFontA(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+  return font ? font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 }
 // Loot rarity (RarityItem in build 26866884: 0 none, 1 common, 2 uncommon,
 // 3 rare, 4 epic, 5 legendary, 6 exotic). One palette for the ESP labels and the
@@ -1150,6 +1165,11 @@ struct PlayerCache {
     std::wstring clan;
   };
   std::vector<LobbySlot> lobby_slots;
+  // The owner's own clan tag, read from his own slot, and every entity id that
+  // shares it. The game knows who is in the clan; guessing from a box colour or
+  // a name list never could.
+  std::wstring own_clan;
+  std::unordered_set<int32_t> teammates;
   ULONGLONG last_roster_check = 0, last_record_refresh = 0, last_meta_refresh = 0;
   ULONGLONG last_weapon_refresh = 0;
   ULONGLONG last_rig_refresh = 0;
@@ -2217,6 +2237,40 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
     cache.lobby_slots.push_back(std::move(row));
   }
 
+  // ---- the clan group ------------------------------------------------------
+  // BattleCharacterSlotData.ClanTag is replicated for the whole lobby, so the
+  // team is a fact, not a guess: everybody whose tag equals the owner's is a
+  // teammate, coloured green and never aimed at.
+  {
+    int32_t own_id = -1;
+    if (nzl::plausible_ptr(c.chain.battle_entities) &&
+        c.chain.battle_entities <= UINT64_MAX - kBattleEntitiesPlayerOffset) {
+      const auto player = c.mem->ptr(c.chain.battle_entities + kBattleEntitiesPlayerOffset);
+      if (player && nzl::plausible_ptr(*player) &&
+          *player <= UINT64_MAX - kPlayerEntityIdOffset) {
+        if (const auto id = c.mem->i32(*player + kPlayerEntityIdOffset)) own_id = *id;
+      }
+    }
+    cache.own_clan.clear();
+    if (own_id >= 0) {
+      for (const auto& slot : cache.lobby_slots) {
+        if (slot.id != own_id) continue;
+        std::wstring tag = slot.clan;
+        while (!tag.empty() && (tag.front() == L' ' || tag.front() == L'\t')) tag.erase(tag.begin());
+        while (!tag.empty() && (tag.back() == L' ' || tag.back() == L'\t')) tag.pop_back();
+        cache.own_clan = tag;
+        break;
+      }
+    }
+    cache.teammates.clear();
+    if (!cache.own_clan.empty()) {
+      for (const auto& slot : cache.lobby_slots) {
+        if (slot.clan != cache.own_clan || slot.id == own_id) continue;
+        cache.teammates.insert(slot.id);
+      }
+    }
+  }
+
   size_t named = 0;
   NameStage worst = NameStage::Ok;
   auto fail = [&](NameStage stage) {
@@ -2918,7 +2972,7 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
     row.crouching = e.crouching;
     row.self = (self_addr && e.character == self_addr) ||
                (self_id >= 0 && e.id == self_id);
-    row.friend_of_mine = is_friend(c, e.nickname, e.id);
+    row.friend_of_mine = is_friend(c, e.nickname, e.id) || cache.teammates.count(e.id) != 0;
     for (const auto& snap : players) {
       if (snap.addr != e.character) continue;
       row.dist = snap.dist;
@@ -2944,7 +2998,8 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
     row.nickname = slot.clan.empty() ? slot.nickname
                                      : L"[" + slot.clan + L"] " + slot.nickname;
     row.self = self_id >= 0 && slot.id == self_id;
-    row.friend_of_mine = is_friend(c, slot.nickname, slot.id);
+    row.friend_of_mine = is_friend(c, slot.nickname, slot.id) ||
+                         cache.teammates.count(slot.id) != 0;
     out.push_back(std::move(row));
   }
   std::stable_sort(out.begin(), out.end(), [](const LobbyPlayer& a, const LobbyPlayer& b) {
@@ -4075,11 +4130,11 @@ static void save_settings(Ctx& c) {
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nshoulder_half=%.3f\nloot_range=%.0f\n",
                c.foot_offset_m, static_cast<double>(c.shoulder_half_m), c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_vehicles=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
                static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
                static_cast<double>(c.eye_offset_m), c.settings_rev, c.role_colors,
-               c.box_corners, c.aim_random, c.aim_skip_vehicle,
+               c.box_corners, c.aim_random, c.aim_skip_vehicle, c.aim_vehicles ? 1 : 0,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
                c.show_dead, c.show_boxes, c.show_skeleton, c.show_text, c.show_hp, c.show_armor,
                c.show_roles, c.show_loot, c.show_cars, c.show_radar, c.tracers, c.aim,
@@ -4153,6 +4208,7 @@ static void load_settings(Ctx& c) {
     else if (k == "box_corners") c.box_corners = val != 0;
     else if (k == "aim_random") c.aim_random = val != 0;
     else if (k == "aim_skip_vehicle") c.aim_skip_vehicle = val != 0;
+    else if (k == "aim_vehicles") c.aim_vehicles = val != 0;
     else if (k == "aim_react_ms") c.aim_react_ms = std::clamp((float)val, 0.0f, 1000.0f);
     else if (k == "aim_jitter_px") c.aim_jitter_px = std::clamp((float)val, 0.0f, 20.0f);
     else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
@@ -4289,6 +4345,7 @@ static int nav_index_of(int tab) {
 
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead, AimVisibleOnly,
+  AimVehicles,
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
@@ -4324,6 +4381,9 @@ static const MenuOption kAimOptions[] = {
    "aim where the body will be: velocity x this window", "AIM"},
   {OptionId::AimVisibleOnly, "Only visible targets", OptionKind::Toggle, 0, 0, 0, "",
    "never lock a body that is outside the frame", "AIM"},
+  {OptionId::AimVehicles, "Aim at cars", OptionKind::Toggle, 0, 0, 0, "",
+   "lock the vehicle itself when no body is under the crosshair - through the glass",
+   "ZONE"},
   {OptionId::AimSkipVehicle, "Skip targets in cars", OptionKind::Toggle, 0, 0, 0, "",
    "leave alone anyone behind vehicle glass", "AIM"},
   {OptionId::AimFov, "Capture radius", OptionKind::Slider, 30, 600, 10, " px",
@@ -4436,6 +4496,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.cam_lead_frames = src.cam_lead_frames; dst.eye_offset_m = src.eye_offset_m;
   dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
+  dst.aim_vehicles = src.aim_vehicles;
   dst.head_height_m = src.head_height_m; dst.foot_offset_m = src.foot_offset_m;
   dst.shoulder_half_m = src.shoulder_half_m;
   dst.loot_range_m = src.loot_range_m;
@@ -4483,6 +4544,7 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::CornerBox: return c.box_corners;
     case OptionId::AimRandom: return c.aim_random;
     case OptionId::AimSkipVehicle: return c.aim_skip_vehicle;
+    case OptionId::AimVehicles: return c.aim_vehicles;
     // Missing from this switch, the toggle was drawn off forever: the state did
     // change on click, but the switch never showed it, which is exactly the
     // owner's "only visible не включается".
@@ -4574,6 +4636,7 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::CornerBox: c.box_corners = !c.box_corners; break;
     case OptionId::AimRandom: c.aim_random = !c.aim_random; break;
     case OptionId::AimSkipVehicle: c.aim_skip_vehicle = !c.aim_skip_vehicle; break;
+    case OptionId::AimVehicles: c.aim_vehicles = !c.aim_vehicles; break;
     case OptionId::AimVisibleOnly: c.aim_visible_only = !c.aim_visible_only; break;
     case OptionId::BasisQuat: c.basis_quat = !c.basis_quat; break;
     case OptionId::Buildings: c.show_buildings = !c.show_buildings; break;
@@ -4825,19 +4888,21 @@ static void draw_menu(HDC dc, const RECT& client, const Ctx& c) {
   DeleteObject(divider_brush);
   SetBkMode(dc, TRANSPARENT);
 
-  HFONT f_title = CreateFontA(25, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+  // Menu fonts are process-lifetime objects: creating six fonts per repaint at
+  // 60 Hz was pure GDI churn.
+  static HFONT f_title = CreateFontA(25, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT f_head = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+  static HFONT f_head = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT f_body = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+  static HFONT f_body = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT f_small = CreateFontA(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+  static HFONT f_small = CreateFontA(12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-  HFONT f_tiny = CreateFontA(10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+  static HFONT f_tiny = CreateFontA(10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
   HGDIOBJ old_font = SelectObject(dc, f_body);
@@ -5096,8 +5161,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
       } else {
         HPEN pen = CreatePen(PS_SOLID, 2, RGB(216, 160, 255));
         HPEN thin = CreatePen(PS_SOLID, 1, RGB(177, 106, 244));
-        HFONT font = CreateFontA(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-        HGDIOBJ oldpen = SelectObject(dc, pen); HGDIOBJ oldfont = SelectObject(dc, font);
+        HGDIOBJ oldpen = SelectObject(dc, pen); HGDIOBJ oldfont = SelectObject(dc, overlay_esp_font());
         // The debug block is opt-in: only the menu (or the toggle) brings it back.
         if (g_ctx->show_status || g_ctx->menu) {
           RECT status_rect{12, 12, std::max(static_cast<int>(rc.right) - 12, 13), 68};
@@ -5150,8 +5214,16 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
                            : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
           const COLORREF col = role_slot_color(slot);
-          const int top = static_cast<int>(e.hy);
-          const int bottom = static_cast<int>(e.fy);
+          int top = static_cast<int>(e.hy);
+          int bottom = static_cast<int>(e.fy);
+          // The box is anchored on the body, not on the camera: when the rig
+          // resolved, the head joint is the real top of the player, and the
+          // projected head fraction is only a fallback. This is what stops the
+          // frame from floating above a crouching or seated target.
+          if (e.bone_ok[0] && e.bone_y[0] > 0.0f &&
+              e.bone_y[0] < static_cast<float>(g_ctx->height))
+            top = std::min(top, static_cast<int>(e.bone_y[0]));
+          if (top >= bottom) continue;
           // The box comes from the projected shoulder line when that worked;
           // the fallback only exists so a single bad projection cannot blank a
           // player completely.
@@ -5231,14 +5303,33 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             DeleteObject(plate);
           }
           if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
+            // Magazine-style segmented bar: 3 px lit, 1 px gap. A solid block
+            // tells the same number but reads as a progress bar from a desktop
+            // app, not as something that belongs in this game.
+            const int bar_x = left - 9;
+            RECT frame{bar_x, top, bar_x + 6, bottom};
+            HBRUSH frame_brush = CreateSolidBrush(RGB(8, 6, 10));
+            FillRect(dc, &frame, frame_brush);
+            DeleteObject(frame_brush);
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
-            RECT bar{left - 6, top, left - 3, bottom};
-            HBRUSH bgb = CreateSolidBrush(RGB(20, 14, 24));
-            FillRect(dc, &bar, bgb); DeleteObject(bgb);
-            RECT fill = bar;
-            fill.top = bottom - static_cast<int>((bottom - top) * frac);
-            HBRUSH fgb = CreateSolidBrush(frac > 0.5f ? RGB(80, 240, 110) : frac > 0.25f ? RGB(255, 200, 60) : RGB(255, 70, 70));
-            FillRect(dc, &fill, fgb); DeleteObject(fgb);
+            const COLORREF fill_col = frac > 0.55f ? RGB(84, 236, 120)
+                                     : frac > 0.25f ? RGB(255, 202, 64)
+                                                    : RGB(255, 78, 78);
+            HBRUSH fill_brush = CreateSolidBrush(fill_col);
+            const int filled = static_cast<int>((bottom - top) * frac);
+            for (int y = bottom - 1; y > bottom - 1 - filled; y -= 4) {
+              RECT seg{bar_x + 1, y - 2, bar_x + 5, y + 1};
+              if (seg.top < top) seg.top = top;
+              FillRect(dc, &seg, fill_brush);
+            }
+            DeleteObject(fill_brush);
+          }
+          if (g_ctx->show_armor && e.armor) {
+            const int armour_x = left - 13;
+            RECT plate{armour_x, top, armour_x + 3, bottom};
+            HBRUSH plate_brush = CreateSolidBrush(RGB(96, 168, 234));
+            FillRect(dc, &plate, plate_brush);
+            DeleteObject(plate_brush);
           }
           // Real skeleton: the game's own Transform hierarchy, forward-kinematics
           // to world space and projected with the same camera as the box. Every
@@ -5262,37 +5353,54 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
               DeleteObject(jb);
             }
           }
-          const int text_y = top - 15;
           if (g_ctx->show_text) {
-            std::wstring text = e.nickname;
-            if (text.empty()) text = L"#" + std::to_wstring(e.id);
-            text += L"  " + std::to_wstring(static_cast<int>(std::lround(e.dist))) + L"m";
+            // Two lines in a rounded chip: the nickname as the headline, and
+            // role / distance / weapon / health as a quieter second line. One
+            // long line of tags was unreadable at a glance and grew into the
+            // next player's box.
+            std::wstring headline = e.nickname;
+            if (headline.empty()) headline = L"#" + std::to_wstring(e.id);
+            if (e.friend_of_mine && g_ctx->friend_colors) headline += L"  TEAM";
+            std::wstring meta;
             if (g_ctx->show_roles && e.role >= 0 && e.role < kRoleCount) {
-              text.push_back(L' ');
               for (const char* ch = kRoleNames[e.role]; *ch; ++ch)
-                text.push_back(static_cast<wchar_t>(*ch));
+                meta.push_back(static_cast<wchar_t>(*ch));
             }
-            if (g_ctx->show_armor && e.armor) text += L" ARM";
+            if (!meta.empty()) meta += L"   ";
+            meta += std::to_wstring(static_cast<int>(std::lround(e.dist))) + L" m";
+            if (!e.weapon.empty()) { meta += L"   "; meta += e.weapon; }
+            if (e.in_vehicle) meta += L"   CAR";
             if (g_ctx->show_hp && e.hp >= 0) {
-              // "HP 67/100" says more than "HP 67": the bar alone cannot show
-              // whether 67 out of 100 is half dead or barely scratched.
-              text += L" HP " + std::to_wstring(e.hp);
-              if (e.maxhp > 0) text += L"/" + std::to_wstring(e.maxhp);
+              meta += L"   HP " + std::to_wstring(e.hp);
+              if (e.maxhp > 0) meta += L"/" + std::to_wstring(e.maxhp);
             }
-            if (!e.weapon.empty()) { text += L" ["; text += e.weapon; text += L"]"; }
-            if (e.friend_of_mine && g_ctx->friend_colors) text += L" TEAM";
-            if (e.in_vehicle) text += L" [car]";
-            SIZE text_size{};
-            GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &text_size);
-            // A dark chip behind the label: text over a bright sky was unreadable.
-            RECT chip{static_cast<int>(cx) - text_size.cx / 2 - 4, text_y - 1,
-                      static_cast<int>(cx) + text_size.cx / 2 + 4, text_y + text_size.cy};
-            HBRUSH chip_brush = CreateSolidBrush(RGB(16, 10, 22));
-            FillRect(dc, &chip, chip_brush);
+            SIZE head_size{}, meta_size{};
+            SelectObject(dc, overlay_esp_font());
+            GetTextExtentPoint32W(dc, headline.c_str(), static_cast<int>(headline.size()), &head_size);
+            SelectObject(dc, overlay_small_font());
+            GetTextExtentPoint32W(dc, meta.c_str(), static_cast<int>(meta.size()), &meta_size);
+            const int chip_w = std::max<int>(head_size.cx, meta_size.cx) + 12;
+            const int chip_h = head_size.cy + meta_size.cy + 4;
+            const int chip_x = static_cast<int>(cx) - chip_w / 2;
+            const int chip_y = top - 6 - chip_h;
+            HBRUSH chip_brush = CreateSolidBrush(RGB(9, 7, 12));
+            HPEN chip_pen = CreatePen(PS_SOLID, 1, col);
+            HGDIOBJ old_chip_brush = SelectObject(dc, chip_brush);
+            HGDIOBJ old_chip_pen = SelectObject(dc, chip_pen);
+            SetBkMode(dc, TRANSPARENT);
+            RoundRect(dc, chip_x, chip_y, chip_x + chip_w, chip_y + chip_h, 8, 8);
+            SelectObject(dc, old_chip_brush);
+            SelectObject(dc, old_chip_pen);
             DeleteObject(chip_brush);
+            DeleteObject(chip_pen);
             SetTextColor(dc, col);
-            TextOutW(dc, static_cast<int>(cx) - text_size.cx / 2, text_y,
-                     text.c_str(), static_cast<int>(text.size()));
+            SelectObject(dc, overlay_esp_font());
+            TextOutW(dc, static_cast<int>(cx) - head_size.cx / 2, chip_y + 1,
+                     headline.c_str(), static_cast<int>(headline.size()));
+            SetTextColor(dc, RGB(206, 212, 226));
+            SelectObject(dc, overlay_small_font());
+            TextOutW(dc, static_cast<int>(cx) - meta_size.cx / 2, chip_y + head_size.cy + 1,
+                     meta.c_str(), static_cast<int>(meta.size()));
           }
         }
         if (g_ctx->show_cars) {
@@ -5625,7 +5733,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         for (HPEN palette_pen : role_pens) DeleteObject(palette_pen);
         DeleteObject(outline_pen);
         DeleteObject(guide_pen);
-        SelectObject(dc, oldfont); SelectObject(dc, oldpen); DeleteObject(pen); DeleteObject(thin); DeleteObject(font);
+        SelectObject(dc, oldfont); SelectObject(dc, oldpen); DeleteObject(pen); DeleteObject(thin);
       }
     }
     if (paint_buffer) {
@@ -5967,6 +6075,9 @@ static void esp_worker(Ctx* ui) {
   nzl::Offsets off(profile);
   nzl::ChainResult chain;
   PlayerCache player_cache;
+  // The clan group lives in the cache and is read from several blocks below
+  // (ESP entity colouring, aim filtering, the friend-mark hotkey).
+  const std::unordered_set<int32_t>& teammates = player_cache.teammates;
   // Velocity per target: the ESP reads positions 60 times a second, so a
   // two-sample difference is enough to lead a sprinting player. Tracked by id in
   // a fixed table because the roster is small and this runs every frame.
@@ -5993,8 +6104,18 @@ static void esp_worker(Ctx* ui) {
   struct AimState {
     int target = 0;
     int point = -1;  // body point currently held on the target
-    ULONGLONG acquired = 0, jitter_at = 0;
+    ULONGLONG acquired = 0, jitter_at = 0, last_move = 0;
     float jitter_x = 0, jitter_y = 0;
+    // Sub-pixel carry: the mouse takes whole pixels, so whatever is left of a
+    // 0.4 px step has to survive to the next frame. Dropping it was the
+    // staircase the owner felt as a jerking crosshair.
+    float carry_x = 0, carry_y = 0;
+    // The aim point is smoothed itself, not only its distance to the centre:
+    // the bone projection wobbles by a pixel or two every frame even on a
+    // standing player, and dividing that wobble by the smoothing factor still
+    // leaves a ripple.
+    float aim_x = 0, aim_y = 0;
+    bool have_aim = false;
   } aim_state{};
   while (!g_stop.load()) {
     DWORD pid = find_pid(L"ROB RUN.exe");
@@ -6509,7 +6630,8 @@ static void esp_worker(Ctx* ui) {
           e.role_desc = cached.role_desc;
           e.role_raw = cached.role_raw;
           e.crouching = cached.crouching;
-          e.friend_of_mine = is_friend(work, cached.nickname, e.id);
+          e.friend_of_mine = is_friend(work, cached.nickname, e.id) ||
+                             teammates.count(e.id) != 0;
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
         }
@@ -7043,7 +7165,8 @@ static void esp_worker(Ctx* ui) {
         if (changed) {
           save_settings(work);
           // Apply at once so the box is green (or normal again) on this frame.
-          for (auto& e : work.render) e.friend_of_mine = is_friend(work, e.nickname, e.id);
+          for (auto& e : work.render)
+            e.friend_of_mine = is_friend(work, e.nickname, e.id) || teammates.count(e.id) != 0;
         }
       }
       int aim_key = kAimKeys[std::clamp(work.aim_key, 0, 3)];
@@ -7113,15 +7236,36 @@ static void esp_worker(Ctx* ui) {
           pending_target = 0;
           pending_frames = 0;
         }
-        if (!target) {
+        // A car is a target as well. The driver sits behind glass with no bones
+        // exposed, so the only place worth aiming at is the vehicle itself.
+        const CarEnt* car_target = nullptr;
+        if (!target && work.aim_vehicles && !work.cars.empty()) {
+          float best_car = work.aim_fov;
+          for (const auto& car : work.cars) {
+            if (!car.on || car.behind) continue;
+            const float dx = car.sx - cx, dy = car.sy - cy;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            if (d >= best_car) continue;
+            best_car = d;
+            car_target = &car;
+          }
+        }
+        if (!target && !car_target) {
           aim_state = {};
         } else {
-          if (aim_state.target != target->id) {
+          // One id space for both kinds: a player uses his entity id, a car uses
+          // a negative index, so the lock hysteresis works the same for both.
+          const int target_id =
+              target ? target->id
+                     : -(1000 + static_cast<int>(car_target - work.cars.data()));
+          const float target_ax = target ? target->ax : car_target->sx;
+          const float target_ay = target ? target->ay : car_target->sy;
+          if (aim_state.target != target_id) {
             aim_state = {};
-            aim_state.target = target->id;
+            aim_state.target = target_id;
             aim_state.acquired = aim_now;
           }
-          if (target->point_pick >= 0) aim_state.point = target->point_pick;
+          if (target && target->point_pick >= 0) aim_state.point = target->point_pick;
           // Reaction delay: a human does not move the crosshair on the first
           // frame a head appears.
           const bool locked =
@@ -7137,19 +7281,44 @@ static void esp_worker(Ctx* ui) {
               jitter_x = aim_state.jitter_x;
               jitter_y = aim_state.jitter_y;
             }
+            // The point being chased: the selected bone when the rig resolved,
+            // the projected body point otherwise. Both are filtered, and the
+            // filter is reset when the target changes so a switch snaps instead
+            // of sliding through the old target.
+            const float want_x = target_ax + jitter_x;
+            const float want_y = target_ay + jitter_y;
+            if (!aim_state.have_aim) {
+              aim_state.aim_x = want_x;
+              aim_state.aim_y = want_y;
+              aim_state.have_aim = true;
+              aim_state.last_move = aim_now;
+            } else {
+              // Time-based filter: at 60 Hz this is a 0.45 weight on the new
+              // sample; a dropped frame does not make the aim jump twice as far.
+              const float dt = std::clamp(static_cast<float>(aim_now - aim_state.last_move), 1.0f, 50.0f);
+              aim_state.last_move = aim_now;
+              const float k = std::clamp(dt / 22.0f, 0.15f, 0.85f);
+              aim_state.aim_x += (want_x - aim_state.aim_x) * k;
+              aim_state.aim_y += (want_y - aim_state.aim_y) * k;
+            }
+            const float smooth = std::max(work.aim_smooth, 1.0f);
+            const float err_x = aim_state.aim_x - cx;
+            const float err_y = aim_state.aim_y - cy;
+            // Dead zone: inside two pixels the crosshair is already on the bone.
+            // Without it every tiny residual produced a one-pixel twitch.
+            const float dead_zone = 2.0f;
+            float step_x = 0.0f, step_y = 0.0f;
+            if (std::fabs(err_x) > dead_zone) step_x = std::clamp(err_x / smooth, -240.0f, 240.0f);
+            if (std::fabs(err_y) > dead_zone) step_y = std::clamp(err_y / smooth, -240.0f, 240.0f);
+            aim_state.carry_x += step_x;
+            aim_state.carry_y += step_y;
             INPUT in{};
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_MOVE;
-            const float smooth = std::max(work.aim_smooth, 1.0f);
-            // A target that jumps (respawn, a dropped frame, a car seat) used to
-            // produce one gigantic mouse move and the reticle flew past. Cap the
-            // per-frame step so the worst case is a fast, but controlled, sweep.
-            auto limited_move = [smooth](float delta) {
-              const float limited = std::clamp(delta, -240.0f, 240.0f);
-              return static_cast<LONG>(limited / smooth);
-            };
-            in.mi.dx = limited_move(target->ax + jitter_x - cx);
-            in.mi.dy = limited_move(target->ay + jitter_y - cy);
+            in.mi.dx = static_cast<LONG>(aim_state.carry_x);
+            in.mi.dy = static_cast<LONG>(aim_state.carry_y);
+            aim_state.carry_x -= static_cast<float>(in.mi.dx);
+            aim_state.carry_y -= static_cast<float>(in.mi.dy);
             if (in.mi.dx || in.mi.dy) SendInput(1, &in, sizeof(INPUT));
           }
         }
@@ -7320,20 +7489,20 @@ static void esp_worker(Ctx* ui) {
         ui->friend_clear_seq = work.friend_clear_seq;
         ui->cam_fwd = work.cam_fwd; ui->cam_right = work.cam_right; ui->radar_cam = work.radar_cam;
         ui->attached_pid = pid; ui->esp_ready = true; ui->status = status;
-        if (ui->dirty_valid && has_frame_bounds) {
-          frame_bounds.left = std::min(frame_bounds.left, ui->dirty.left);
-          frame_bounds.top = std::min(frame_bounds.top, ui->dirty.top);
-          frame_bounds.right = std::max(frame_bounds.right, ui->dirty.right);
-          frame_bounds.bottom = std::max(frame_bounds.bottom, ui->dirty.bottom);
-        }
-        ui->dirty = has_frame_bounds ? frame_bounds : RECT{};
-        ui->dirty_valid = has_frame_bounds;
+        // Partial repaints are gone. A box that moved out of the dirty rect left
+        // its old pixels on screen, and the next full repaint 30 frames later
+        // wiped them: that is the ghosting/pulsing the owner called flicker. The
+        // overlay is one full frame per worker tick now, and the whole screen is
+        // erased and redrawn in the same blit.
+        frame_bounds = RECT{};
+        ui->dirty = RECT{};
+        ui->dirty_valid = false;
         menu_wnd = ui->menu_wnd;
         menu_open = ui->menu;
       }
       if (ui->overlay_wnd) {
-        const bool full_repaint = !has_frame_bounds || (++ui->dirty_frames % 30) == 0;
-        InvalidateRect(ui->overlay_wnd, full_repaint ? nullptr : &ui->dirty, FALSE);
+        ui->dirty_frames = 0;
+        InvalidateRect(ui->overlay_wnd, nullptr, FALSE);
       }
       if (menu_wnd && menu_open && sample_time - last_menu_status_invalidate >= 250) {
         last_menu_status_invalidate = sample_time;
