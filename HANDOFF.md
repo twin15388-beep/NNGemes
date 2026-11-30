@@ -3288,3 +3288,65 @@ x86_64-windows-gnu -std=c++20 -Wall -Wextra -c` для `nzl_launcher.cpp` → ч
 `OVERLAY_COMPILE_OK (overlay, probe, studio, driver memory, client)`. На живой игре
 `[walk]` ещё не запускался — это следующий шаг владельца: `.\NZL.bat probe` в
 матче и приложить `nzl_probe.txt`.
+
+## Восемнадцатый заход: дамп deep-3 пришёл — что он доказал
+
+Владелец прогнал `deep-3` в матче (`nzl_probe-26.txt`, 22 619 строк). Дамп
+ответил на главный вопрос про лут и уточнил цепочку роли.
+
+**Лут.** Имя предмета — первый слот класса `InventoryItemDescription`, строка
+System.String на `+0x10`. Найдено вживую: `lockpick_1`, `t3_casino_safe`,
+`cupboard_small_interactive_2`, `Room_Medium`, `Room_Parking_2`, `scin_centr`,
+`VendorTree`. До объекта-описания два проверенных шага:
+
+- `LootNodeModel +0x68` → `InventoryItemDescription`
+- `LootNodeModel +0x128` → `InventoryItemDescription`
+- `LootNodeResetModel +0xA8` → `InventoryItemDescription`
+- `RandomLootObjectModel +0x108` → `LootNodeModel` (+0x68 → описание)
+
+Правило игры подтверждено на четырёх независимых классах: у каждого
+`*Description` идентификатор лежит в `+0x10` строкой
+(`RandomLootObjectDescription` = "4", `LocationPointOfInterestDescription` = "1",
+`LocationLootNodeDescription` = "1", `InventoryItemDescription` = "lockpick_1").
+Поэтому `loot_name_from` переписан: сначала проверенная цепочка (две-три проверки
+класса, одно чтение строки), старый скан строк оставлен запасным путём. Фильтр
+`loot_id_ok` расширен с 22 до 40 символов, метка режется по границе слова:
+`cupboard_small_interactive_2` → `CUPBOARD SMALL`. В логе до правки было
+`[loot] 384 objects, 0 named (0%)` — причина именно в глубине скана.
+
+**Роль.** Цепочка в структуре верная, но вход не тот:
+
+`char+0x40` → `BattleCharacterData+0x20` → `BattleCharacterCommonData+0x20` →
+`PrimitiveModel`1` → (`+0x10`) `ReferenceData`1` → `+0x18` → `PlayerRoleDescription`
+
+Старый код входил в `char+0x208` и читал int по `+0x18` от `ReferenceData`, то есть
+на уровень выше нужного объекта. Дамп подтвердил: `CommonData+0x20` — указатель
+(его младшие 32 бита = адрес обёртки), а `+0x18` у `ReferenceData` — объект
+`PlayerRoleDescription`, не индекс. Сами описания ролей в дамп не попали
+(глубина 5 > лимита 3), поэтому в `deep-4` добавлен `[rolechain]` + обход
+`PlayerRoleDescription` для трёх персонажей и `[lootid]` для 40 объектов лута с
+двумя кандидатами в редкость (`+0x28`, `+0x30`).
+
+**Карта `BattleCharacterModel` из обхода** (полезно для остальных функций):
+`+0x10` PrivateModel, `+0x40` Data, `+0x48` Config, `+0x50` BodyId,
+`+0x58` CharacterTransformModel, `+0x60` ReplicatedTransform, `+0x70` LookDirection,
+`+0x78` ReplicatedLookDirection, `+0x90` InputsModel, `+0xB8` Velocity,
+`+0xC0` FireModel, `+0xF8` ShotArgsModel, `+0x100` ShotResultModel,
+`+0x130` SkeletonAnimationModel, `+0x138` SkeletonModel.
+
+**Скелет.** `[rig]` печатает 217–257 костей, `head_index` 14…26, массив родителей
+по `hierarchy+0x20`, кость 48 байт = позиция (3 float) + кватернион (4) + масштаб
+(3). При этом в логе оверлея `skel=0` у всех — скелет по-прежнему не рисуется;
+это следующая задача, данные для неё уже есть.
+
+**Aim.** `BattleModel+0x198` → `AimTargetModel` (только int-поля), `+0x1A0`/`+0x1A8`
+→ `TargetModel`, `+0x1B0` → `InteractAreasNearPlayerModel`. `BattleModel+0x40`
+(PlayerRotationInput) читается нулями, значит углы берутся не оттуда — целить надо
+по костям, а не по этим полям.
+
+**Замечено в логе оверлея:** `[geom] ... foot_off=-0.40` — у владельца всё ещё
+старый `nzl_settings.ini`, миграция до rev 3 не применилась. Сказать ему проверить
+строку `[settings]` после `.\NZL.bat update -Apply`.
+
+Проверки: `OVERLAY_COMPILE_OK`, `STRUCT_MEMBERS_OK`, `WIN_TYPES_OK`,
+`OVERLAY_MEMBERS_OK`, `OVERLAY_OPTIONS_OK`, `OVERLAY_SCOPES_OK`, `PS1_CHECKS_OK`.

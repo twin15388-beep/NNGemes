@@ -2232,7 +2232,9 @@ static std::optional<nzl::Vec3f> loot_position_from(const Ctx& c, uint64_t objec
 // like "empty", "icon_hold" and full sprite paths, so the filter is strict: no
 // path separators, no dots, no spaces, no known placeholder words.
 static bool loot_id_ok(const std::wstring& text) {
-  if (text.size() < 3 || text.size() > 22) return false;
+  // 40, not 22: the real ids include "cupboard_small_interactive_2" (29) and
+  // "t3_casino_safe" (14). The label is shortened later, the filter is not.
+  if (text.size() < 3 || text.size() > 40) return false;
   const wchar_t first = text[0];
   const bool starts_letter = (first >= L'a' && first <= L'z') || (first >= L'A' && first <= L'Z');
   if (!starts_letter) return false;
@@ -2255,6 +2257,42 @@ static bool loot_id_ok(const std::wstring& text) {
     if (std::strcmp(narrow, word) == 0) return false;
   return true;
 }
+// The item description is reachable, not guessable. Verified against the
+// owner's deep-3 dump (2026-11-30):
+//   LootNodeModel         +0x68  -> InventoryItemDescription
+//   RandomLootObjectModel +0x108 -> LootNodeModel (+0x68 -> the description)
+//   LootNodeResetModel    +0xA8  -> InventoryItemDescription
+// and every *Description class in this game starts with its id as a
+// System.String at +0x10 ("lockpick_1", "t3_casino_safe",
+// "cupboard_small_interactive_2"). The previous version scanned two levels of
+// every pointer for any string and reported 0 named in every single run: the
+// field it needed was one hop further than the scan went.
+static uint64_t loot_item_description(Ctx& c, uint64_t object) {
+  if (!c.mem || !nzl::plausible_ptr(object)) return 0;
+  const auto ptr = [&](uint64_t base) -> uint64_t {
+    if (!nzl::plausible_ptr(base)) return 0;
+    const auto value = c.mem->ptr(base);
+    return value && nzl::plausible_ptr(*value) ? *value : 0;
+  };
+  const auto is_item = [&](uint64_t address) {
+    return address != 0 &&
+           object_klass_name_is(*c.mem, address, c.off.il2cpp_class_name,
+                                "InventoryItemDescription");
+  };
+  for (uint32_t field : {0x68u, 0x128u, 0xA8u}) {
+    if (object > UINT64_MAX - field) continue;
+    const uint64_t candidate = ptr(object + field);
+    if (is_item(candidate)) return candidate;
+  }
+  for (uint32_t field : {0x108u, 0x48u}) {
+    if (object > UINT64_MAX - field) continue;
+    const uint64_t node = ptr(object + field);
+    if (!node || node > UINT64_MAX - 0x68) continue;
+    const uint64_t candidate = ptr(node + 0x68);
+    if (is_item(candidate)) return candidate;
+  }
+  return 0;
+}
 static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
   out[0] = '\0';
   if (!c.mem || !nzl::plausible_ptr(object)) return;
@@ -2270,6 +2308,36 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
     }
     out[written] = '\0';
   };
+  // Fast path: the verified chain. One description read and one string read.
+  const uint64_t description = loot_item_description(c, object);
+  if (description && description <= UINT64_MAX - 0x10) {
+    const auto id = c.mem->ptr(description + 0x10);
+    if (id) {
+      if (const auto text = read_system_string(*c.mem, *id, c.off, 40);
+          text && loot_id_ok(*text)) {
+        // Underscores become spaces and the label is cut on a word boundary:
+        // "cupboard_small_interactive_2" -> "CUPBOARD SMALL".
+        size_t written = 0;
+        for (wchar_t ch : *text) {
+          const wchar_t upper =
+              (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
+          const char plain = upper == L'_' ? ' ' : (upper < 128 ? static_cast<char>(upper) : '?');
+          if (written + 1 >= sizeof(out)) break;
+          out[written++] = plain;
+        }
+        out[written] = '\0';
+        // Cut at the last space that still fits, so a long id does not end in
+        // the middle of a word.
+        if (written >= sizeof(out) - 1) {
+          int cut = -1;
+          for (int i = static_cast<int>(written) - 1; i > 0; --i)
+            if (out[i] == ' ') { cut = i; break; }
+          if (cut > 0) out[cut] = '\0';
+        }
+        if (out[0]) return;
+      }
+    }
+  }
   auto scan_fields = [&](uint64_t base, uint32_t bytes) -> bool {
     std::vector<uint8_t> window(bytes, 0);
     if (base > UINT64_MAX - 0x10 - bytes) return false;

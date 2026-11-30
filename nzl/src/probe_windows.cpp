@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-3 (graph walk: class names, strings, enum ints;\n");
+  logf("[probe] dump build: deep-4 (graph walk, role chain, loot ids + rarity ints,\n");
   logf("[probe]   all 64 rig bones; aim target and view angles)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
@@ -1803,6 +1803,70 @@ int main(int argc, char** argv) {
           }
         }
 
+        // 1b) Loot ids for many objects, not four. The id is the first field of
+        // InventoryItemDescription (+0x10), and two small ints sit next to it -
+        // one of them should be the rarity. Printing 40 of them in one run is
+        // what turns "which int is the rarity" into a fact.
+        {
+          const auto chain_ptr = [&](uint64_t base) -> uint64_t {
+            if (!nzl::plausible_ptr(base)) return 0;
+            const auto value = mem.ptr(base);
+            return value && nzl::plausible_ptr(*value) ? *value : 0;
+          };
+          const auto item_description = [&](uint64_t object) -> uint64_t {
+            char name[NA_KLASS_MAX_NAME_BYTES]{};
+            const auto is_item = [&](uint64_t address) {
+              if (!address) return false;
+              name[0] = 0;
+              walk_class(address, name, sizeof(name));
+              return std::strcmp(name, "InventoryItemDescription") == 0;
+            };
+            for (uint32_t field : {0x68u, 0x128u, 0xA8u}) {
+              if (object > UINT64_MAX - field) continue;
+              const uint64_t candidate = chain_ptr(object + field);
+              if (is_item(candidate)) return candidate;
+            }
+            for (uint32_t field : {0x108u, 0x48u}) {
+              if (object > UINT64_MAX - field) continue;
+              const uint64_t node = chain_ptr(object + field);
+              if (!node || node > UINT64_MAX - 0x68) continue;
+              const uint64_t candidate = chain_ptr(node + 0x68);
+              if (is_item(candidate)) return candidate;
+            }
+            return 0;
+          };
+          int printed = 0;
+          for (uint32_t dict_offset : loot_dicts) {
+            if (printed >= 40) break;
+            if (!dict_offset || !nzl::plausible_ptr(live_chain.world_entities) ||
+                live_chain.world_entities > UINT64_MAX - dict_offset)
+              continue;
+            const auto dict_pointer = mem.ptr(live_chain.world_entities + dict_offset);
+            if (!dict_pointer || !nzl::plausible_ptr(*dict_pointer)) continue;
+            const auto loot = nzl::read_dict(mem, *dict_pointer, offsets);
+            if (!loot) continue;
+            for (uint32_t index = 0; index < loot->array_length && printed < 40; ++index) {
+              const auto entry =
+                  nzl::dict_value_at(mem, *loot, static_cast<int>(index), offsets);
+              if (!entry || !nzl::plausible_ptr(*entry)) continue;
+              const uint64_t description = item_description(*entry);
+              char id[48]{};
+              if (description) {
+                const auto value = mem.ptr(description + 0x10);
+                if (value && nzl::plausible_ptr(*value)) walk_string(*value, id, sizeof(id));
+              }
+              const auto first = description ? mem.i32(description + 0x28) : std::nullopt;
+              const auto second = description ? mem.i32(description + 0x30) : std::nullopt;
+              logf("[lootid] #%d entry=0x%llX desc=0x%llX id=\"%s\" int28=%d int30=%d\n",
+                   printed, static_cast<unsigned long long>(*entry),
+                   static_cast<unsigned long long>(description), id, first.value_or(-999),
+                   second.value_or(-999));
+              ++printed;
+            }
+          }
+          logf("[lootid] printed %d entries\n", printed);
+        }
+
         // 2) Players: the character model carries role, health and the nickname.
         if (nzl::plausible_ptr(live_chain.dict)) {
           const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
@@ -1815,6 +1879,52 @@ int main(int argc, char** argv) {
               if (!entry || !nzl::plausible_ptr(*entry)) continue;
               walk("player character", *entry);
               ++walked_players;
+            }
+          }
+        }
+
+        // 2b) The role chain, one hop at a time, and then the description
+        // object itself. Five levels is deeper than the walk goes, which is why
+        // the last dump printed "PlayerRoleDescription" and never expanded it.
+        // Every *Description class in this game starts with its id string at
+        // +0x10, so this should print the role name outright.
+        {
+          const auto chain_ptr = [&](uint64_t base) -> uint64_t {
+            if (!nzl::plausible_ptr(base)) return 0;
+            const auto value = mem.ptr(base);
+            return value && nzl::plausible_ptr(*value) ? *value : 0;
+          };
+          int walked_roles = 0;
+          if (nzl::plausible_ptr(live_chain.dict) && offsets.primitive_value) {
+            const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
+            if (roster) {
+              for (uint32_t index = 0;
+                   index < roster->array_length && walked_roles < 3; ++index) {
+                const auto entry =
+                    nzl::dict_value_at(mem, *roster, static_cast<int>(index), offsets);
+                if (!entry || !nzl::plausible_ptr(*entry)) continue;
+                const uint64_t data = chain_ptr(*entry + 0x40);
+                const uint64_t common = data ? chain_ptr(data + 0x20) : 0;
+                const uint64_t wrapper = common ? chain_ptr(common + 0x20) : 0;
+                const uint64_t reference =
+                    wrapper ? chain_ptr(wrapper + offsets.primitive_value) : 0;
+                const uint64_t description = reference ? chain_ptr(reference + 0x18) : 0;
+                char name[NA_KLASS_MAX_NAME_BYTES]{};
+                if (description) walk_class(description, name, sizeof(name));
+                logf("[rolechain] char=0x%llX data=0x%llX common=0x%llX wrapper=0x%llX "
+                     "reference=0x%llX description=0x%llX %s\n",
+                     static_cast<unsigned long long>(*entry),
+                     static_cast<unsigned long long>(data),
+                     static_cast<unsigned long long>(common),
+                     static_cast<unsigned long long>(wrapper),
+                     static_cast<unsigned long long>(reference),
+                     static_cast<unsigned long long>(description),
+                     name[0] ? name : "<none>");
+                if (description) {
+                  walk("role description", description);
+                  ++walked_roles;
+                }
+              }
             }
           }
         }
