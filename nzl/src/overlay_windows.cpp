@@ -399,7 +399,7 @@ struct Ctx {
   int settings_rev = 0;
   bool role_colors = true;
   bool box_corners = false;
-  bool aim_random = true;
+  bool aim_random = false;
   bool aim_skip_vehicle = false;
   bool aim_vehicles = false;
   // Height of the box: the profile's 1.80 m guess is adjustable in the menu so
@@ -421,7 +421,7 @@ struct Ctx {
   float foot_offset_m = 0.0f;
   float loot_range_m = 200.0f;  // world items and cars, separate from players
   float aim_react_ms = 120.0f;
-  float aim_jitter_px = 3.0f;
+  float aim_jitter_px = 0.0f;
   float aim_lead_ms = 60.0f;  // ping/velocity prediction window
   bool aim_visible_only = true; // only lock people actually inside the frame
   bool show_dead = false, show_boxes = true, show_skeleton = true,
@@ -494,14 +494,15 @@ static const char* kBoneNames[] = {"Head", "Chest", "Pelvis", "Nearest"};
 // Body points for the aim: fraction of the box height, metres to the side. Elbow
 // and knee points matter because a target behind cover often shows only a limb.
 struct AimBodyPoint { float up; float side; };
-inline constexpr AimBodyPoint kAimBodyPoints[7] = {
-    {0.94f, 0.00f},   // 0 head
-    {0.84f, 0.00f},   // 1 neck
-    {0.70f, 0.00f},   // 2 chest
-    {0.50f, 0.00f},   // 3 pelvis
-    {0.62f, -0.26f},  // 4 left elbow
-    {0.62f, 0.26f},   // 5 right elbow
-    {0.26f, 0.00f},   // 6 knees
+// Three points, not seven. Elbows and knees were in the list so the aim could
+// take an arm poking out of cover, but the crosshair then had five candidates
+// within a few pixels of each other and the "nearest" rule kept re-picking
+// between them: that is the jerking the owner feels every single engagement.
+// Head, chest and pelvis are far enough apart to be unambiguous.
+inline constexpr AimBodyPoint kAimBodyPoints[3] = {
+    {0.94f, 0.00f},  // 0 head
+    {0.70f, 0.00f},  // 1 chest
+    {0.50f, 0.00f},  // 2 pelvis
 };
 // PlayerRoleDescription Index, documented by zerubeus on unknowncheats
 // (2026-11-09) and read straight out of the model: -1 None, 0 Settler,
@@ -1754,7 +1755,11 @@ static void refresh_in_vehicle(Ctx& c, PlayerCache& cache) {
     if (*model > UINT64_MAX - 0x10) continue;
     const auto vehicle = c.mem->i32(*model + 0x10);
     if (!vehicle || *vehicle <= 0) continue;
-    e.in_vehicle = true;
+    // This used to set the flag. In the owner's log it set it for all 25 players
+    // at once, because the int at +0x10 is not always the entity id - so it is
+    // only allowed to leave the flag alone now. CommonData.VehicleEntityId plus a
+    // real vehicle type is the authority.
+    (void)vehicle;
   }
 }
 
@@ -1892,6 +1897,8 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     const uint64_t crouch_wrapper = l3[i * kFields + 1];
     const uint64_t armor_wrapper = l3[i * kFields + 6];
     const uint64_t vehicle_wrapper = l3[i * kFields + 4];
+    const uint64_t public_data_for_vehicle =
+        nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
     const uint64_t health_wrapper = l3[i * kFields + 5];
     if (dead_wrapper) {
       const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 3] & 0xFF);
@@ -1909,7 +1916,22 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
       // VehicleEntityId is replicated for every player, unlike the
       // InVehicleModel child that needed a model walk. 0 = on foot.
       const int32_t vehicle_id = static_cast<int32_t>(l4[i * 8 + 4] & 0xFFFFFFFFu);
-      if (vehicle_id >= 0 && vehicle_id <= 1000000) e.in_vehicle = vehicle_id > 0;
+      // Non-zero is not enough: a primitive read that lands on a pointer gives a
+      // huge number, and that is how every player in the match ended up tagged
+      // CAR. An entity id is small and positive, and the public vehicle type has
+      // to be there as well before anything is printed.
+      bool in_vehicle = false;
+      if (vehicle_id > 0 && vehicle_id <= 2000000) {
+        if (public_data_for_vehicle && public_data_for_vehicle <= UINT64_MAX - 0x40) {
+          const auto type_wrapper = c.mem->ptr(public_data_for_vehicle + 0x40);
+          if (type_wrapper && nzl::plausible_ptr(*type_wrapper)) {
+            const auto type_description = c.mem->ptr(*type_wrapper + kPrimitiveValueOffset);
+            in_vehicle = type_description && nzl::plausible_ptr(*type_description) &&
+                         *type_description != 0;
+          }
+        }
+      }
+      e.in_vehicle = in_vehicle;
     }
     {
       const int32_t maxhp = static_cast<int32_t>(l3[i * kFields + 8] & 0xFFFFFFFFu);
@@ -4347,6 +4369,16 @@ static void load_settings(Ctx& c) {
     c.settings_rev = 4;
     log_line("[settings] revision 4: projection scale reset to 1.000 (the lens is "
              "read from the game), auto FOV on\n");
+  }
+  if (c.settings_rev < 5) {
+    // Revision 5: the humanise switch was on by default with a three-pixel
+    // drift re-rolled every 90 ms. That is a deliberately shaking crosshair, and
+    // the owner read it as a broken aim - which it is, when it is on by default.
+    // Old inis carried it because an ini always wins over a default.
+    c.aim_random = false;
+    c.aim_jitter_px = 0.0f;
+    c.settings_rev = 5;
+    log_line("[settings] revision 5: humanise drift off by default (jitter 0 px)\n");
   }
   if (c.settings_rev < 3) {
     // Revision 3 is what the owner asked for after using revision 2: the feet
@@ -7243,15 +7275,18 @@ static void esp_worker(Ctx* ui) {
           }
         }
         if (e.bone_ok[0] && e.bone_ok[1] && e.bone_ok[2]) e.bone_count = 3;
-        const uint8_t point_total =
-            static_cast<uint8_t>(e.point_count + (e.bone_count ? 3 : 0));
+        // Bone points live in slots 7..9, so the range has to end at 10 - it used
+        // to end at point_count + 3, which with three points made the "nearest"
+        // loop run from 7 to 6 and never look at a bone at all. Aiming in auto
+        // mode therefore fell back to the middle of the box every time.
+        const uint8_t point_total = e.bone_count ? static_cast<uint8_t>(10) : e.point_count;
         int chosen = -1;
         if (e.bone_count == 3) {
           // 0 head, 1 chest, 2 pelvis: all three are rig joints.
           if (bone >= 0 && bone <= 2) chosen = 7 + bone;
         } else if (bone == 0 && e.point_count > 0) chosen = 0;       // head
-        else if (bone == 1 && e.point_count > 2) chosen = 2;         // chest
-        else if (bone == 2 && e.point_count > 3) chosen = 3;         // pelvis
+        else if (bone == 1 && e.point_count > 1) chosen = 1;         // chest
+        else if (bone == 2 && e.point_count > 2) chosen = 2;         // pelvis
         if (chosen < 0) {
           // Nearest: whatever the crosshair is already closest to.
           const uint8_t first = e.bone_count ? 7 : 0;
@@ -7280,6 +7315,66 @@ static void esp_worker(Ctx* ui) {
         } else {
           e.ax = e.hx;
           e.ay = e.hy + 4.0f;
+        }
+      }
+      // ---- stability latch -------------------------------------------------
+      // player_cache is rebuilt on a timer, and for a frame or two an entry comes
+      // back with no role, no rig and no flags. The ESP drew that as a purple box
+      // with no skeleton and then the right colours again: the blinking the owner
+      // reported, on every dictionary tick. The last good look of each player is
+      // kept here by entity id and reused for up to 1.5 s, so a single failed read
+      // can no longer change what is on screen.
+      {
+        struct PlayerLatch {
+          int role = -2;
+          bool armor = false, dead = false, in_vehicle = false, crouching = false;
+          uint16_t skel_count = 0;
+          float skel_x[kSkelMaxJoints]{}, skel_y[kSkelMaxJoints]{};
+          int16_t skel_parent[kSkelMaxJoints]{};
+          int hp = -1, maxhp = 0;
+          ULONGLONG at = 0;
+        };
+        static std::unordered_map<int, PlayerLatch> latches;
+        const ULONGLONG latch_now = GetTickCount64();
+        if (latches.size() > 128) latches.clear();
+        for (auto& e : work.render) {
+          if (e.id <= 0) continue;
+          PlayerLatch& latch = latches[e.id];
+          const bool fresh = e.role >= 0 || e.skel_count > 1 || e.hp >= 0;
+          if (fresh) {
+            latch.role = e.role >= 0 ? e.role : latch.role;
+            latch.armor = e.armor;
+            latch.dead = e.dead;
+            latch.in_vehicle = e.in_vehicle;
+            latch.crouching = e.crouching;
+            if (e.hp >= 0) { latch.hp = e.hp; latch.maxhp = e.maxhp; }
+            if (e.skel_count > 1 &&
+                e.skel_count <= static_cast<uint16_t>(kSkelMaxJoints)) {
+              latch.skel_count = e.skel_count;
+              for (uint16_t j = 0; j < e.skel_count; ++j) {
+                latch.skel_x[j] = e.skel_x[j];
+                latch.skel_y[j] = e.skel_y[j];
+                latch.skel_parent[j] = e.skel_parent[j];
+              }
+            }
+            latch.at = latch_now;
+            continue;
+          }
+          if (!latch.at || latch_now - latch.at > 1500) continue;
+          if (e.role < 0) e.role = latch.role;
+          e.armor = latch.armor;
+          e.dead = latch.dead;
+          e.in_vehicle = latch.in_vehicle;
+          e.crouching = latch.crouching;
+          if (e.hp < 0 && latch.hp >= 0) { e.hp = latch.hp; e.maxhp = latch.maxhp; }
+          if (e.skel_count <= 1 && latch.skel_count > 1) {
+            e.skel_count = latch.skel_count;
+            for (uint16_t j = 0; j < latch.skel_count; ++j) {
+              e.skel_x[j] = latch.skel_x[j];
+              e.skel_y[j] = latch.skel_y[j];
+              e.skel_parent[j] = latch.skel_parent[j];
+            }
+          }
         }
       }
       // Geometry log, AFTER the box geometry: it used to be printed before the
