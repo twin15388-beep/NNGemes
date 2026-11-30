@@ -476,6 +476,9 @@ struct Ctx {
   // a calibration knob on purpose: how far behind the camera really is cannot be
   // read out of the process, only compared against the picture.
   int cam_lead_frames = 0;
+  // Camera latency compensation (see the late camera sample in the worker).
+  bool cam_predict = true;
+  float cam_lead_bias_ms = 0.0f;
   // Metres along the view direction to move the ray origin. The camera object can
   // sit behind the point the picture is drawn from, and a constant offset of that
   // kind changes a body's projected height with distance: right far away, sliding
@@ -902,6 +905,12 @@ static float aim_random_span(float span) {
 static std::mutex g_state_mutex;
 static std::atomic_bool g_stop{false};
 static std::atomic<uint32_t> g_overlay_paint_millifps{0};
+// How long it takes from the worker publishing a frame to Windows painting it.
+// The camera is sampled before the frame is published, so this is exactly the
+// age of the pose the boxes are drawn from - and it is what the prediction in
+// the worker replaces the old "cam_lead_frames" guess with.
+static std::atomic<uint64_t> g_esp_publish_ms{0};
+static std::atomic<uint32_t> g_paint_lag_ms{0};
 struct DictionaryStats {
   uint32_t count = 0, capacity = 0;
   size_t active_values = 0, class_matches = 0, read_failures = 0;
@@ -4228,9 +4237,10 @@ static void save_settings(Ctx& c) {
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nshoulder_half=%.3f\nloot_range=%.0f\n",
                c.foot_offset_m, static_cast<double>(c.shoulder_half_m), c.loot_range_m);
-  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_vehicles=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
+  std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\ncam_predict=%d\ncam_lead_bias_ms=%.1f\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_vehicles=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
                static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
+               c.cam_predict ? 1 : 0, static_cast<double>(c.cam_lead_bias_ms),
                static_cast<double>(c.eye_offset_m), c.settings_rev, c.role_colors,
                c.box_corners, c.aim_random, c.aim_skip_vehicle, c.aim_vehicles ? 1 : 0,
                c.aim_react_ms, c.aim_jitter_px, c.aim_lead_ms, c.aim_visible_only ? 1 : 0,
@@ -4302,6 +4312,8 @@ static void load_settings(Ctx& c) {
     else if (k == "proj_scale_x") c.proj_scale_x = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "proj_scale_y") c.proj_scale_y = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "cam_lead_frames") c.cam_lead_frames = (int)std::clamp((float)val, 0.0f, 3.0f);
+    else if (k == "cam_predict") c.cam_predict = val != 0;
+    else if (k == "cam_lead_bias_ms") c.cam_lead_bias_ms = (float)std::clamp((float)val, -30.0f, 30.0f);
     else if (k == "eye_offset_m") c.eye_offset_m = std::clamp((float)val, -4.0f, 4.0f);
     else if (k == "settings_rev") c.settings_rev = (int)val;
     else if (k == "shoulder_half") c.shoulder_half_m = std::clamp((float)val, 0.12f, 0.70f);
@@ -4475,7 +4487,7 @@ enum class OptionId {
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
   Npcs, RadarPlayers, DiagLog, StatusText, LobbyList,
   BigMap, MapOnM, MapRange, RadarX, RadarY, RadarSize, LobbyX, LobbyY, LobbyRows,
-  SelfHud
+  SelfHud, CamPredict, CamLeadBias
 };
 // Action rows run once per click (mark / clear) instead of holding a state; the
 // click path already calls activate_option for anything that is not a slider.
@@ -4557,6 +4569,11 @@ static const MenuOption kVisualOptions[] = {
    "line from the bottom of the screen to each box", "INFO"},
   {OptionId::VisibleOnly, "On-screen only", OptionKind::Toggle, 0, 0, 0, "",
    "skip anyone whose head leaves the frame", "INFO"},
+  {OptionId::CamPredict, "Camera prediction", OptionKind::Toggle, 0, 0, 0, "",
+   "project from a camera pose sampled right before the draw - stops the boxes "
+   "sliding sideways while you turn", "RANGE"},
+  {OptionId::CamLeadBias, "Prediction trim", OptionKind::Slider, -30, 30, 1, " ms",
+   "boxes trail while turning: raise; boxes lead: lower", "RANGE"},
 };
 static const MenuOption kLootOptions[] = {
   {OptionId::Loot, "Loot ESP", OptionKind::Toggle, 0, 0, 0, "",
@@ -4633,6 +4650,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.auto_fov = src.auto_fov; dst.fov_mode = src.fov_mode;
   dst.proj_scale_x = src.proj_scale_x; dst.proj_scale_y = src.proj_scale_y;
   dst.cam_lead_frames = src.cam_lead_frames; dst.eye_offset_m = src.eye_offset_m;
+  dst.cam_predict = src.cam_predict; dst.cam_lead_bias_ms = src.cam_lead_bias_ms;
   dst.role_colors = src.role_colors; dst.box_corners = src.box_corners;
   dst.aim_random = src.aim_random; dst.aim_skip_vehicle = src.aim_skip_vehicle;
   dst.aim_vehicles = src.aim_vehicles;
@@ -4698,6 +4716,7 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::HideSelf: return c.hide_self;
     case OptionId::Npcs: return c.show_npcs;
     case OptionId::DiagLog: return c.diag_log;
+    case OptionId::CamPredict: return c.cam_predict;
     case OptionId::StatusText: return c.show_status;
     case OptionId::RadarPlayers: return c.radar_players_only;
     case OptionId::LobbyList: return c.show_lobby;
@@ -4722,6 +4741,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::LobbyY: return static_cast<float>(c.lobby_y);
     case OptionId::LobbyRows: return static_cast<float>(c.lobby_rows);
     case OptionId::HeadHeight: return c.head_height_m;
+    case OptionId::CamLeadBias: return c.cam_lead_bias_ms;
     case OptionId::FootOffset: return c.foot_offset_m;
     case OptionId::LootRange: return c.loot_range_m;
     case OptionId::AimReact: return c.aim_react_ms;
@@ -4745,6 +4765,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::LobbyY: c.lobby_y = static_cast<int>(value); break;
     case OptionId::LobbyRows: c.lobby_rows = static_cast<int>(value); break;
     case OptionId::HeadHeight: c.head_height_m = value; break;
+    case OptionId::CamLeadBias: c.cam_lead_bias_ms = value; break;
     case OptionId::FootOffset: c.foot_offset_m = value; break;
     case OptionId::LootRange: c.loot_range_m = value; break;
     case OptionId::AimReact: c.aim_react_ms = value; break;
@@ -4800,6 +4821,7 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::HideSelf: c.hide_self = !c.hide_self; break;
     case OptionId::Npcs: c.show_npcs = !c.show_npcs; break;
     case OptionId::DiagLog: c.diag_log = !c.diag_log; break;
+    case OptionId::CamPredict: c.cam_predict = !c.cam_predict; break;
     case OptionId::StatusText: c.show_status = !c.show_status; break;
     case OptionId::RadarPlayers: c.radar_players_only = !c.radar_players_only; break;
     case OptionId::LobbyList: c.show_lobby = !c.show_lobby; break;
@@ -5284,6 +5306,15 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
       uint64_t milli_fps = (uint64_t)paint_frames * 1000000ULL / paint_elapsed;
       g_overlay_paint_millifps.store((uint32_t)milli_fps, std::memory_order_relaxed);
       paint_frames = 0; paint_window_start = paint_now;
+    }
+    {
+      const uint64_t published = g_esp_publish_ms.load(std::memory_order_relaxed);
+      if (published && paint_now >= published && paint_now - published < 200) {
+        const uint32_t lag = static_cast<uint32_t>(paint_now - published);
+        const uint32_t previous = g_paint_lag_ms.load(std::memory_order_relaxed);
+        g_paint_lag_ms.store(previous ? (previous * 3 + lag) / 4 : lag,
+                             std::memory_order_relaxed);
+      }
     }
     PAINTSTRUCT ps; HDC target = BeginPaint(h, &ps);
     RECT rc{}; GetClientRect(h, &rc);
@@ -6579,7 +6610,7 @@ static void esp_worker(Ctx* ui) {
       {
         static nzl::Vec3f prev_fwd{}, prev_pos{};
         static bool have_prev_basis = false;
-        if (have_prev_basis && work.cam_lead_frames > 0) {
+        if (have_prev_basis && work.cam_lead_frames > 0 && !work.cam_predict) {
           const float k = static_cast<float>(std::clamp(work.cam_lead_frames, 0, 3));
           nzl::Vec3f predicted{cfwd.x + (cfwd.x - prev_fwd.x) * k,
                                cfwd.y + (cfwd.y - prev_fwd.y) * k,
@@ -6617,31 +6648,179 @@ static void esp_worker(Ctx* ui) {
       const ULONGLONG projection_now = GetTickCount64();
       if (!last_projection_check || projection_now - last_projection_check >= 1000) {
         projection = nzl::find_projection_matrix(*mem, chain.camera_model);
+        // The scan accepts the *shape* of a Unity perspective matrix anywhere in
+        // the camera object, and that object also carries the shadow and UI
+        // cameras' matrices. Binding the wrong one rescales the whole picture at
+        // random, so the found matrix has to agree with the lens the camera
+        // itself reports at +0x58 (both are cot(vFov/2)); a matrix that does not
+        // is dropped and the cot is used instead.
+        float cot_deg = 0.0f;
+        if (projection && nzl::camera_fov_deg_from_cot(cam_fov_cot, cot_deg)) {
+          const float cot_here = 1.0f / std::tan(cot_deg * 0.5f * 0.01745329252f);
+          const float ratio = projection->proj_y / (cot_here > 0.01f ? cot_here : 1.0f);
+          if (!(ratio > 0.65f && ratio < 1.55f)) {
+            std::snprintf(projection_detail, sizeof(projection_detail),
+                          "PROJ rejected @0x%X m11=%.3f vs cot=%.3f (%.2fx)",
+                          projection->offset, projection->proj_y, cot_here, ratio);
+            projection.reset();
+          }
+        }
         last_projection_check = projection_now;
         if (projection)
           std::snprintf(projection_detail, sizeof(projection_detail),
                         "PROJ exact m00=%.4f m11=%.4f @0x%X fovY=%.1f",
                         projection->proj_x, projection->proj_y,
                         projection->offset, projection->fov_y_deg);
-        else
+        else if (projection_detail[0] == 0 || std::strncmp(projection_detail, "PROJ rejected", 13) != 0)
           std::snprintf(projection_detail, sizeof(projection_detail),
                         "PROJ guess fov=%.0f (no matrix found)", work.fov);
       }
       enter_phase("players");
       auto players = snapshot_players(work, cpos, player_cache, now);
+      // ---- A second, late camera sample --------------------------------------
+      // The pose read at the top of the frame is then used to find the players and
+      // to read the loot, the cars and the buildings - tens of milliseconds of
+      // driver round-trips. Projecting the boxes from that pose while the camera
+      // turns puts every box where the camera pointed a moment ago, so at a few
+      // hundred degrees a second the whole screen slides the wrong way and snaps
+      // back the instant the turn stops. That is the "esp улетает при повороте
+      // камерой" report. The same 72 bytes are read once more immediately before
+      // the projection, and everything below is drawn from this sample.
+      enter_phase("camera_late");
+      nzl::Vec3f cam_pos = cpos, cam_view_fwd = cfwd, cam_view_right = cright, cam_view_up = cup;
+      bool cam_fov_ok = camera_fov_valid;
+      float cam_fov = camera_fov_deg;
+      bool cam_late_ok = false;
+      {
+        uint8_t late_buf[72]{};
+        if (NaBatchRead(pid, camera_items, (uint32_t)std::size(camera_items), late_buf,
+                        sizeof(late_buf))) {
+          float lp[3]{}, lq[4]{}, lf[3]{}, lr[3]{}, lu[3]{}, lcot = 0.0f;
+          std::memcpy(lp, late_buf, 12);
+          std::memcpy(lq, late_buf + 12, 16);
+          std::memcpy(lf, late_buf + 28, 12);
+          std::memcpy(lr, late_buf + 40, 12);
+          std::memcpy(lu, late_buf + 52, 12);
+          std::memcpy(&lcot, late_buf + 64, 4);
+          const auto late_basis = nzl::select_camera_basis(
+              lq, {lf[0], lf[1], lf[2]}, {lr[0], lr[1], lr[2]}, {lu[0], lu[1], lu[2]},
+              work.basis_quat);
+          // A sample that lands somewhere else is a respawn, a spectator cut or a
+          // read of a stale object: keeping the pose from the top of the frame is
+          // strictly better than following a jump.
+          const float jump = std::sqrt((lp[0] - cpos.x) * (lp[0] - cpos.x) +
+                                       (lp[1] - cpos.y) * (lp[1] - cpos.y) +
+                                       (lp[2] - cpos.z) * (lp[2] - cpos.z));
+          if (late_basis.source != nzl::CameraBasisSource::Invalid &&
+              std::isfinite(lp[0]) && std::isfinite(lp[1]) && std::isfinite(lp[2]) &&
+              std::isfinite(jump) && jump < 60.0f) {
+            cam_pos = {lp[0], lp[1], lp[2]};
+            cam_view_fwd = late_basis.fwd;
+            cam_view_right = late_basis.right;
+            cam_view_up = late_basis.up;
+            float late_deg = 0.0f;
+            if (nzl::camera_fov_deg_from_cot(lcot, late_deg) && late_deg >= 60.0f &&
+                late_deg <= 110.0f) {
+              cam_fov_ok = true;
+              cam_fov = late_deg;
+            }
+            cam_late_ok = true;
+          }
+        }
+      }
+      // Angular speed from the difference between the previous frame's late
+      // sample and this one. cross(a, b) is axis times sin(angle), so for the few
+      // degrees between two frames it carries axis and angle at once.
+      static nzl::Vec3f cam_omega{};
+      static nzl::Vec3f cam_prev_fwd{};
+      static ULONGLONG cam_prev_ms = 0;
+      static float cam_omega_dps = 0.0f;
+      float cam_lead_ms = 0.0f;
+      {
+        const ULONGLONG cam_now = GetTickCount64();
+        if (cam_prev_ms && cam_now > cam_prev_ms && cam_now - cam_prev_ms <= 250) {
+          const float dt = static_cast<float>(cam_now - cam_prev_ms) / 1000.0f;
+          const nzl::Vec3f axis{
+              cam_prev_fwd.y * cam_view_fwd.z - cam_prev_fwd.z * cam_view_fwd.y,
+              cam_prev_fwd.z * cam_view_fwd.x - cam_prev_fwd.x * cam_view_fwd.z,
+              cam_prev_fwd.x * cam_view_fwd.y - cam_prev_fwd.y * cam_view_fwd.x};
+          const nzl::Vec3f rate{axis.x / dt, axis.y / dt, axis.z / dt};
+          const float magnitude =
+              std::sqrt(rate.x * rate.x + rate.y * rate.y + rate.z * rate.z);
+          // 20 rad/s is 1146 deg/s: past that this is not a mouse, it is a cut.
+          if (std::isfinite(magnitude) && magnitude < 20.0f) {
+            cam_omega = {cam_omega.x * 0.5f + rate.x * 0.5f,
+                         cam_omega.y * 0.5f + rate.y * 0.5f,
+                         cam_omega.z * 0.5f + rate.z * 0.5f};
+            cam_omega_dps = std::sqrt(cam_omega.x * cam_omega.x + cam_omega.y * cam_omega.y +
+                                      cam_omega.z * cam_omega.z) * 57.2957795f;
+          }
+        }
+        cam_prev_fwd = cam_view_fwd;
+        cam_prev_ms = cam_now;
+        if (work.cam_predict) {
+          // Measured publish-to-paint time plus a couple of milliseconds for the
+          // composition itself, plus whatever trim the owner dialled in.
+          const float lag = static_cast<float>(
+              std::min<uint32_t>(g_paint_lag_ms.load(std::memory_order_relaxed), 40u));
+          cam_lead_ms = std::clamp(lag + 2.0f + work.cam_lead_bias_ms, 0.0f, 45.0f);
+        }
+      }
+      // Turn the forward axis forward in time by the lead, then rebuild the basis
+      // from it: this game's camera has no roll, so dropping roll costs nothing
+      // and keeps right/up exactly perpendicular to the new forward.
+      if (cam_lead_ms > 0.01f && cam_omega_dps > 0.5f) {
+        const float t = cam_lead_ms / 1000.0f;
+        const nzl::Vec3f turned{
+            cam_omega.y * cam_view_fwd.z - cam_omega.z * cam_view_fwd.y,
+            cam_omega.z * cam_view_fwd.x - cam_omega.x * cam_view_fwd.z,
+            cam_omega.x * cam_view_fwd.y - cam_omega.y * cam_view_fwd.x};
+        const nzl::Vec3f predicted{cam_view_fwd.x + turned.x * t,
+                                   cam_view_fwd.y + turned.y * t,
+                                   cam_view_fwd.z + turned.z * t};
+        const float length = std::sqrt(predicted.x * predicted.x +
+                                       predicted.y * predicted.y +
+                                       predicted.z * predicted.z);
+        if (std::isfinite(length) && length > 0.5f && length < 1.5f) {
+          cam_view_fwd = {predicted.x / length, predicted.y / length, predicted.z / length};
+          const nzl::Vec3f flat{cam_view_fwd.z, 0.0f, -cam_view_fwd.x};
+          const float flat_length = std::sqrt(flat.x * flat.x + flat.z * flat.z);
+          if (flat_length > 0.2f) {
+            cam_view_right = {flat.x / flat_length, 0.0f, flat.z / flat_length};
+            cam_view_up = {cam_view_right.y * cam_view_fwd.z - cam_view_right.z * cam_view_fwd.y,
+                           cam_view_right.z * cam_view_fwd.x - cam_view_right.x * cam_view_fwd.z,
+                           cam_view_right.x * cam_view_fwd.y - cam_view_right.y * cam_view_fwd.x};
+          }
+        }
+      }
+      work.cam_fwd = cam_view_fwd; work.cam_right = cam_view_right; work.radar_cam = cam_pos;
+      {
+        static ULONGLONG cam_log_last = 0;
+        const ULONGLONG cam_log_now = GetTickCount64();
+        if (work.diag_log && (!cam_log_last || cam_log_now - cam_log_last >= 2000)) {
+          cam_log_last = cam_log_now;
+          log_line("[cam] %s fov=%.1f%s sample=%s omega=%.0f deg/s lead=%.1f ms "
+                   "(paint %.1f + bias %.1f) people=%zu\n",
+                   work.basis_quat ? "quaternion" : "axes", static_cast<double>(cam_fov),
+                   cam_fov_ok ? "" : " (setting)", cam_late_ok ? "late" : "early",
+                   static_cast<double>(cam_omega_dps), static_cast<double>(cam_lead_ms),
+                   static_cast<double>(g_paint_lag_ms.load(std::memory_order_relaxed)),
+                   static_cast<double>(work.cam_lead_bias_ms), players.size());
+        }
+      }
       nzl::CameraView view;
       // The ray origin. eye_offset_m moves it along the view direction when the
       // camera object is not the point the picture is drawn from.
-      nzl::Vec3f eye = cpos;
+      nzl::Vec3f eye = cam_pos;
       if (work.eye_offset_m != 0.0f) {
-        eye.x += cfwd.x * work.eye_offset_m;
-        eye.y += cfwd.y * work.eye_offset_m;
-        eye.z += cfwd.z * work.eye_offset_m;
+        eye.x += cam_view_fwd.x * work.eye_offset_m;
+        eye.y += cam_view_fwd.y * work.eye_offset_m;
+        eye.z += cam_view_fwd.z * work.eye_offset_m;
       }
-      view.pos = eye; view.fwd = cfwd; view.right = cright; view.up = cup;
+      view.pos = eye; view.fwd = cam_view_fwd; view.right = cam_view_right; view.up = cam_view_up;
       view.width = std::max(work.width, 1); view.height = std::max(work.height, 1);
-      const bool fov_from_camera = work.auto_fov && camera_fov_valid;
-      const float fov_source = fov_from_camera ? camera_fov_deg : work.fov;
+      const bool fov_from_camera = work.auto_fov && cam_fov_ok;
+      const float fov_source = fov_from_camera ? cam_fov : work.fov;
       const float fov_aspect = static_cast<float>(std::max(work.width, 1)) /
                                static_cast<float>(std::max(work.height, 1));
       // The single number at cam+0x58 (0.94..0.99 cot = 90..98 degrees) does not
@@ -7812,6 +7991,7 @@ static void esp_worker(Ctx* ui) {
         ui->friend_mark_seq = work.friend_mark_seq;
         ui->friend_clear_seq = work.friend_clear_seq;
         ui->cam_fwd = work.cam_fwd; ui->cam_right = work.cam_right; ui->radar_cam = work.radar_cam;
+        g_esp_publish_ms.store(GetTickCount64(), std::memory_order_relaxed);
         ui->attached_pid = pid; ui->esp_ready = true; ui->status = status;
         // Partial repaints are gone. A box that moved out of the dirty rect left
         // its old pixels on screen, and the next full repaint 30 frames later

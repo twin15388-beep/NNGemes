@@ -113,9 +113,63 @@ foreach ($name in @("nzl_overlay.exe", "nzl_probe.exe")) {
     }
 }
 
+# 7. Which build is running and whether the camera fix is live in it. The log
+# starts with "NZL overlay <time> build=<tag>", and the ESP prints "[cam] ..."
+# once every two seconds while it runs - if that line is there with
+# sample=late, the boxes are projected from a pose taken right before the draw,
+# which is what stops them sliding sideways while the camera turns.
+$log = Join-Path $root "build-nzl\Release\nzl_overlay.txt"
+if (Test-Path $log) {
+    $head = Select-String -Path $log -Pattern "NZL overlay .* build=" | Select-Object -Last 1
+    if ($head) {
+        $stamp = Get-Item $log
+        Write-Ok "лог оверлея: $($head.Line.Trim())  (записан $($stamp.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))"
+        $built = Join-Path $root "build-nzl\Release\nzl_overlay.exe"
+        if (Test-Path $built) {
+            $exeTime = (Get-Item $built).LastWriteTime
+            if ($exeTime -gt $stamp.LastWriteTime.AddMinutes(5)) {
+                Write-Info "nzl_overlay.exe новее лога ($($exeTime.ToString('HH:mm:ss'))) - последний запуск был на старом exe"
+            }
+        }
+    }
+    $cam = Select-String -Path $log -Pattern "^\[cam\] " | Select-Object -Last 1
+    if ($cam) {
+        Write-Ok "камера: $($cam.Line.Trim())"
+        if ($cam.Line -notmatch "sample=late") {
+            Write-Info "сэмпл не late - повторный опрос камеры не сработал, пришли лог"
+        }
+    } else {
+        Write-Info "строк [cam] в логе нет: оверлей ещё не работал после обновления (-> .\NZL.bat overlay)"
+    }
+} else {
+    Write-Info "лог оверлея ещё не создан (-> .\NZL.bat overlay)"
+}
+
 $settings = Join-Path $root "build-nzl\Release\nzl_settings.ini"
 if (Test-Path $settings) {
-    Write-Info "настройки: $settings"
+    $kv = @{}
+    foreach ($line in Get-Content $settings) {
+        if ($line -match "^\s*([A-Za-z_]+)\s*=\s*(.*)$") { $kv[$matches[1]] = $matches[2] }
+    }
+    $rev = 0
+    if ($kv.ContainsKey("settings_rev")) { [void][int]::TryParse($kv["settings_rev"], [ref]$rev) }
+    if ($rev -ge 5) {
+        Write-Ok "настройки ревизии $rev: $settings"
+    } else {
+        Write-Info "настройки ревизии $rev (старая) - оверлей перепишет их на ревизию 5 при первом запуске"
+    }
+    $predict = if ($kv.ContainsKey("cam_predict")) { $kv["cam_predict"] } else { "нет ключа" }
+    $bias = if ($kv.ContainsKey("cam_lead_bias_ms")) { $kv["cam_lead_bias_ms"] } else { "0" }
+    Write-Info "камера: cam_predict=$predict cam_lead_bias_ms=$bias"
+    $jitter = if ($kv.ContainsKey("aim_jitter_px")) { $kv["aim_jitter_px"] } else { "0" }
+    $random = if ($kv.ContainsKey("aim_random")) { $kv["aim_random"] } else { "0" }
+    $jitterValue = 0.0
+    [void][double]::TryParse($jitter, [ref]$jitterValue)
+    if ($random -eq "1" -or $jitterValue -gt 0.5) {
+        Write-Info "humanize включён (aim_random=$random, jitter=$jitter px) - прицел будет дрожать, это намеренно"
+    } else {
+        Write-Ok "humanize выключен: прицел идёт точно (aim_random=0, jitter=0)"
+    }
 } else {
     Write-Info "настроек ещё нет, оверлей создаст их сам при первом запуске"
 }
