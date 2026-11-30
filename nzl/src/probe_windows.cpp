@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.
-  logf("[probe] dump build: deep-5 (graph walk, role chain, loot ids + rarity ints,\n");
+  logf("[probe] dump build: deep-6 (graph walk, role chain, loot ids + rarity ints,\n");
   logf("[probe]   skeleton models from the character, all 64 rig bones, aim target)\n");
   DWORD pid = 0;
   wchar_t proc[128] = L"ROB RUN.exe";
@@ -1686,6 +1686,7 @@ int main(int argc, char** argv) {
         }
         logf("[views] done\n");
         logf("[slots] done\n");
+
       }
 
       // ---- answers walk ---------------------------------------------------
@@ -1782,6 +1783,107 @@ int main(int argc, char** argv) {
           logf("[walk] ---- %s: %d objects, %d strings, %d enum ints ----\n", label, nodes,
                strings, enums);
         };
+
+        // Raw field dump for the map models: qwords from +0x10 with any that
+        // reads as a sane float printed next to it. Enough to tell a Vector2
+        // from a pointer without a class walker.
+        const auto raw_fields = [&](const char* tag, uint64_t object) {
+          uint64_t words[16]{};
+          if (!mem.read(object + 0x10, words, sizeof(words))) return;
+          logf("[map]   %s:", tag);
+          for (int i = 0; i < 16; ++i) {
+            const uint32_t low = static_cast<uint32_t>(words[i]);
+            float f = 0.0f;
+            std::memcpy(&f, &low, sizeof(f));
+            logf(" +0x%02X=0x%llX", 0x10 + i * 8, static_cast<unsigned long long>(words[i]));
+            if (f == f && (f > 0.0001f || f < -0.0001f) && f < 100000.0f && f > -100000.0f)
+              logf("(%.2f)", f);
+          }
+          logf("\n");
+        };
+
+        // ---- the in-game map -------------------------------------------------
+        // "Show players on the map" needs the transform the map itself uses.
+        // build 26866884 (InsideExploit/rob-run-sdk) says:
+        //   MapMarkersUpdater +0x10 MapConfigModel, +0x18 MapMeshView,
+        //                    +0x30 MapMarkersModel, +0x98 _fullmapScale float
+        //   MapConfigModel    +0x18 FullScreen MapConfigVariance (Vector2
+        //                     position 0x10, rotation 0x18, cameraSize 0x1C)
+        //                     +0x20 Minimap, +0x28 MapModel (NormalizedZoom 0x18)
+        // The updater list is the one the view dictionary came from, so the map
+        // updater is reachable without a new chain - this prints what it holds
+        // and whether the location bounds are readable from it.
+        if (nzl::plausible_ptr(live_chain.game)) {
+          const auto list = mem.ptr(live_chain.game + 0x20);
+          const auto array = (list && nzl::plausible_ptr(*list)) ? mem.ptr(*list + 0x10)
+                                                                : std::nullopt;
+          const auto list_count = (list && nzl::plausible_ptr(*list)) ? mem.i32(*list + 0x18)
+                                                                     : std::nullopt;
+          if (array && nzl::plausible_ptr(*array) && list_count && *list_count > 0 &&
+              *list_count <= 64) {
+            int map_dumps = 0;
+            for (int i = 0; i < *list_count && map_dumps < 2; ++i) {
+              const uint64_t element_address = *array + 0x20 + static_cast<uint64_t>(i) * 8;
+              const auto element = element_address > UINT64_MAX - 8
+                                       ? std::nullopt : mem.ptr(element_address);
+              if (!element || !nzl::plausible_ptr(*element)) continue;
+              const auto a = mem.ptr(*element + 0x50);
+              if (!a || !nzl::plausible_ptr(*a)) continue;
+              const auto b = mem.ptr(*a + 0x18);
+              if (!b || !nzl::plausible_ptr(*b)) continue;
+              const auto updater = mem.ptr(*b + 0x90);
+              if (!updater || !nzl::plausible_ptr(*updater)) continue;
+              char updater_name[NA_KLASS_MAX_NAME_BYTES]{};
+              walk_class(*updater, updater_name, sizeof(updater_name));
+              if (!updater_name[0] || std::strstr(updater_name, "Map") == nullptr)
+                continue;
+              ++map_dumps;
+              logf("[map] updater 0x%llX %s\n",
+                   static_cast<unsigned long long>(*updater), updater_name);
+              if (std::strstr(updater_name, "MapMarkersUpdater") != nullptr) {
+                float scales[4]{};
+                mem.read(*updater + 0x98, scales, sizeof(scales));
+                logf("[map]   fullmapScale=%.4f minimapScale=%.4f iconScaleOnBorder=%.4f\n",
+                     scales[0], scales[1], scales[2]);
+              }
+              const auto config = mem.ptr(*updater + 0x10);
+              if (config && nzl::plausible_ptr(*config)) {
+                char config_name[NA_KLASS_MAX_NAME_BYTES]{};
+                walk_class(*config, config_name, sizeof(config_name));
+                logf("[map]   config 0x%llX %s\n",
+                     static_cast<unsigned long long>(*config),
+                     config_name[0] ? config_name : "<no-class>");
+                for (uint32_t slot : {0x18u, 0x20u}) {
+                  const auto variance = mem.ptr(*config + slot);
+                  if (!variance || !nzl::plausible_ptr(*variance)) continue;
+                  float values[8]{};
+                  if (!mem.read(*variance + 0x10, values, sizeof(values))) continue;
+                  logf("[map]   variance@0x%X pos=(%.2f,%.2f) rot=%.2f camSize=%.2f\n",
+                       slot, values[0], values[1], values[2], values[3]);
+                  // RectTransform: the screen rectangle the map is drawn into.
+                  raw_fields("resize container", *variance);
+                }
+                const auto map_model = mem.ptr(*config + 0x28);
+                if (map_model && nzl::plausible_ptr(*map_model)) {
+                  float zoom = 0.0f;
+                  mem.read(*map_model + 0x18, &zoom, sizeof(zoom));
+                  logf("[map]   MapModel zoom=%.4f\n", zoom);
+                }
+              }
+              const auto mesh = mem.ptr(*updater + 0x18);
+              if (mesh && nzl::plausible_ptr(*mesh)) {
+                char mesh_name[NA_KLASS_MAX_NAME_BYTES]{};
+                walk_class(*mesh, mesh_name, sizeof(mesh_name));
+                logf("[map]   mesh 0x%llX %s\n",
+                     static_cast<unsigned long long>(*mesh),
+                     mesh_name[0] ? mesh_name : "<no-class>");
+                raw_fields("mesh", *mesh);
+              }
+              raw_fields("updater", *updater);
+            }
+            if (!map_dumps) logf("[map] no Map* updater in the list\n");
+          }
+        }
 
         // 1) Loot: the first objects of every loot dictionary.
         const uint32_t loot_dicts[] = {offsets.loot_dictionary, offsets.loot_node_dictionary};

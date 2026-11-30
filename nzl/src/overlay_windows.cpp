@@ -199,6 +199,7 @@ struct RenderEnt {
   std::wstring nickname;
   uint8_t nick_source = 0;  // where the nickname came from, for the log
   bool skeleton_valid = false;  // true only when real bones were read
+  bool crouching = false;       // CommonData.IsCrouching for this body
   int hp = -1, maxhp = 0; bool armor = false;
   // ItemInHandsModel's best alphabetic string, e.g. the weapon name. Usually
   // empty: this build stores numeric ids there for everything but the local
@@ -276,6 +277,21 @@ struct StructEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool 
 // descriptions and PrimitiveModel children instead - so the position is located
 // once by scanning those children for a triple of floats that is a real place on
 // the map, and the winning path is then reused for every object.
+// One row of the lobby panel and one blip on the radar. Everyone the lobby
+// knows about lives here, including the players whose model the network did not
+// replicate to us: the slots dictionary carries all the names, the character
+// dictionary only the handful near you. dist < 0 means "name known, no body".
+struct LobbyPlayer {
+  int id = 0;
+  nzl::Vec3f pos{};
+  float dist = -1.0f;
+  int role = -2, hp = -1, maxhp = 0;
+  bool dead = false, armor = false, in_vehicle = false, crouching = false;
+  bool self = false, friend_of_mine = false;
+  bool positioned = false;
+  char role_name[16] = {};
+  std::wstring nickname, weapon;
+};
 struct LootPath {
   uint32_t field = 0;   // loot object -> child
   uint32_t inner = 0;   // child -> grandchild (0 when the vector sits in the child)
@@ -294,6 +310,11 @@ struct Ctx {
   nzl::ChainResult chain;
   uint64_t player_class = 0;
   std::vector<RenderEnt> render;
+  // Everybody in the lobby, positioned or not, sorted by distance. The radar and
+  // the panel read this instead of `render`, which is culled by distance and
+  // only holds bodies close enough for a box.
+  std::vector<LobbyPlayer> lobby;
+  int lobby_slots = 0;
   RECT dirty{};            // union of this and the previous frame's bounds
   bool dirty_valid = false;
   uint32_t dirty_frames = 0;
@@ -403,6 +424,8 @@ struct Ctx {
   // players only, so everything else on it is optional now.
   bool show_npcs = true;
   bool radar_players_only = true;
+  // The lobby panel: every name the match knows, positioned or not.
+  bool show_lobby = true;
   // The owner wants the screen clean: the debug block in the top-left corner is
   // off unless he asks for it or the menu is open.
   bool show_status = false;
@@ -463,16 +486,40 @@ inline constexpr AimBodyPoint kAimBodyPoints[7] = {
 // 1 Robber, 2 Cop, 3 Citizen, 4 Prisoner. The words used to be wrong because the
 // *value* was guessed from description text, not because this table was wrong;
 // role_from_text() is now only a last resort after the model read failed.
-static const char* kRoleNames[] = {"SETTLER", "ROBBER", "COP", "CITIZEN", "PRISONER"};
+// The game's own role list, in the order PlayerRoleDescriptions declares it in
+// build 26866884 (InsideExploit/rob-run-sdk): Settler, Citizen, Robber, Cop,
+// ClanBattleMember, Prisoner, Hubber. The old table had five entries in a
+// different order, so every non-obvious role was mislabelled and "Hub" (the
+// owner's screenshots are full of it) did not exist at all.
+enum RoleKind {
+  kRoleSettler = 0, kRoleCitizen, kRoleRobber, kRoleCop, kRoleClan,
+  kRolePrisoner, kRoleHubber, kRoleCount
+};
+static const char* kRoleNames[] = {"SETTLER", "CITIZEN", "ROBBER", "COP",
+                                   "CLAN",    "PRISONER", "HUBBER"};
+static int32_t role_kind_from_id(const std::wstring& id) {
+  std::wstring text;
+  text.reserve(id.size());
+  for (wchar_t ch : id)
+    text.push_back(ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
+  static const struct { const wchar_t* id; int32_t role; } kIds[] = {
+      {L"settler", kRoleSettler}, {L"citizen", kRoleCitizen},
+      {L"robber", kRoleRobber},   {L"cop", kRoleCop},
+      {L"clan_battle_member", kRoleClan},
+      {L"prisoner", kRolePrisoner}, {L"hubber", kRoleHubber}};
+  for (const auto& entry : kIds)
+    if (text == entry.id) return entry.role;
+  return -1;
+}
 // Role index -> palette slot. Robber and prisoner are the criminals the owner
 // asked to see in red; police blue, citizens green, settlers white.
 static int role_slot(int role) {
   switch (role) {
-    case 1: case 4: return 0;  // robber, prisoner: red
-    case 2: return 1;          // cop: blue
-    case 3: return 2;
-    case 0: return 3;
-    default: return 4;
+    case kRoleRobber: case kRolePrisoner: return 0;  // red
+    case kRoleCop: return 1;                          // blue
+    case kRoleCitizen: return 2;                      // green
+    case kRoleSettler: return 3;                      // white
+    default: return 4;                                // clan / hubber / unknown
   }
 }
 static COLORREF role_slot_color(int slot) {
@@ -763,6 +810,11 @@ struct PlayerCacheEntry {
   uint64_t role_desc = 0;  // description object: the only place strings live
   nzl::Vec3f pos{}; int32_t id = 0, hp = -1, maxhp = 0, role = -2; bool dead = false, armor = false;
   int32_t role_raw = -1;  // the unvalidated integer behind role, for reporting
+  // The game's own role id ("robber", "hubber", ...) read off
+  // PlayerRoleDescription+0x10. The enum index is not trusted for the label:
+  // the id is the string the game itself shows.
+  char role_name[16] = {};
+  bool crouching = false;   // CommonData.IsCrouching, so the box can follow
   uint8_t role_text_state = 0;  // 0 = not scanned, 1 = scanned, 2 = hit
   int32_t role_text = -2;
   std::wstring weapon;          // what the ItemInHandsModel says, if anything
@@ -811,6 +863,19 @@ struct PlayerCache {
   size_t skeleton_description_matches = 0, skeleton_valid = 0;
   int32_t skeleton_bone_count = 0, skeleton_head1_index = -1;
   nzl::SkeletonReadStage skeleton_last_stage = nzl::SkeletonReadStage::ProfileDisabled;
+  // Description objects are shared between players and never change, so the
+  // role / item id is decoded once per pointer instead of once per player per
+  // pass. Bounded: a match cannot invent more than a few hundred of them.
+  std::unordered_map<uint64_t, int32_t> role_by_description;
+  std::unordered_map<uint64_t, std::wstring> item_by_description;
+  // The lobby as the game's own slot dictionary sees it: entity id, nickname and
+  // clan tag for every player in the match, not only the replicated bodies.
+  struct LobbySlot {
+    int32_t id = 0;
+    std::wstring nickname;
+    std::wstring clan;
+  };
+  std::vector<LobbySlot> lobby_slots;
   ULONGLONG last_roster_check = 0, last_record_refresh = 0, last_meta_refresh = 0;
   ULONGLONG last_weapon_refresh = 0;
   ULONGLONG last_rig_refresh = 0;
@@ -1081,8 +1146,10 @@ static int32_t role_from_text(const std::wstring& raw) {
     text.push_back(ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
   struct Keyword { const wchar_t* word; int32_t role; };
   static const Keyword kKeywords[] = {
-      {L"robber", 1}, {L"police", 2}, {L"cop", 2}, {L"citizen", 3},
-      {L"prisoner", 4}, {L"settler", 0},
+      {L"robber", kRoleRobber},   {L"police", kRoleCop},   {L"cop", kRoleCop},
+      {L"citizen", kRoleCitizen}, {L"prisoner", kRolePrisoner},
+      {L"settler", kRoleSettler}, {L"hubber", kRoleHubber},
+      {L"clan_battle_member", kRoleClan},
   };
   for (const auto& keyword : kKeywords)
     if (text.find(keyword.word) != std::wstring::npos) return keyword.role;
@@ -1403,6 +1470,22 @@ static constexpr uint32_t kDataPrivateOffset = 0x28;    // BattleCharacterPrivat
 static constexpr uint32_t kCommonDeadOffset = 0xE0;     // bool
 static constexpr uint32_t kPrivateHealthOffset = 0x38;  // float
 static constexpr uint32_t kConfigMaxHealthOffset = 0x28;  // float
+// Field layout of build 26866884, straight out of
+// github.com/InsideExploit/rob-run-sdk/blob/main/26866884/dump.cs - the same
+// build the profile fingerprints. Every IPrimitiveData<T> in this game is a
+// BasePrimitiveData<T>: _serializer at 0x10, _value at 0x18, so a field at
+// CommonData+0xB8 is a pointer to a wrapper whose value sits another 0x18 in.
+// The previous code read the *field* and treated its low byte as the value,
+// which is why the death flag was noise and the role had to be guessed from
+// free text.
+static constexpr uint32_t kDataPublicOffset = 0x30;        // BattleCharacterPublicData*
+static constexpr uint32_t kCommonRoleOffset = 0x20;        // IPrimitiveData<PlayerRoleDescription>
+static constexpr uint32_t kCommonCrouchOffset = 0xA8;      // IPrimitiveData<bool>
+static constexpr uint32_t kCommonItemInHandsOffset = 0xB8; // IPrimitiveData<InventoryItemDescription>
+static constexpr uint32_t kCommonVehicleIdOffset = 0xF0;   // IPrimitiveData<int>
+static constexpr uint32_t kPublicArmorOffset = 0x38;       // IPrimitiveData<bool> HasArmor
+static constexpr uint32_t kPrimitiveValueOffset = 0x18;    // BasePrimitiveData<T>._value
+static constexpr uint32_t kDescriptionIdOffset = 0x10;     // Identified.Id (string)
 static constexpr uint32_t kBattleEntitiesPlayerOffset = 0xD0;  // PlayerEntityModel*
 static constexpr uint32_t kPlayerEntityIdOffset = 0x10;        // int
 static constexpr uint32_t kPlayerEntityCharacterOffset = 0x20; // BattleCharacterModel*
@@ -1418,9 +1501,9 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
   if (!c.mem || cache.entries.empty()) return;
   const size_t count = cache.entries.size();
 
-  // Round 1: the three first-level pointers of every character.
+  // Round 1: character -> Data / Config.
   std::vector<BatchField> level1;
-  level1.reserve(count * 3);
+  level1.reserve(count * 2);
   for (const auto& e : cache.entries) {
     const bool ok = nzl::plausible_ptr(e.character);
     level1.push_back({ok && e.character <= UINT64_MAX - kCharDataOffset
@@ -1429,85 +1512,170 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     level1.push_back({ok && e.character <= UINT64_MAX - kCharConfigOffset
                           ? e.character + kCharConfigOffset
                           : 0, 8});
-    level1.push_back({ok && e.character <= UINT64_MAX - kRolePrimitiveOffset
-                          ? e.character + kRolePrimitiveOffset
-                          : 0, 8});
   }
   const std::vector<uint64_t> l1 = batch_read_fields(c.pid, level1);
 
-  // Round 2: data -> common / private, primitive -> description.
+  // Round 2: Data -> CommonData / PrivateData / PublicData.
   std::vector<BatchField> level2;
   level2.reserve(count * 3);
   for (size_t i = 0; i < count; ++i) {
-    const uint64_t data = nzl::plausible_ptr(l1[i * 3]) ? l1[i * 3] : 0;
-    const uint64_t primitive = nzl::plausible_ptr(l1[i * 3 + 2]) ? l1[i * 3 + 2] : 0;
-    level2.push_back({data && data <= UINT64_MAX - kDataCommonOffset
-                          ? data + kDataCommonOffset
-                          : 0, 8});
-    level2.push_back({data && data <= UINT64_MAX - kDataPrivateOffset
-                          ? data + kDataPrivateOffset
-                          : 0, 8});
-    level2.push_back({primitive && primitive <= UINT64_MAX - kRoleUnwrapOffset
-                          ? primitive + kRoleUnwrapOffset
-                          : 0, 8});
+    const uint64_t data = nzl::plausible_ptr(l1[i * 2]) ? l1[i * 2] : 0;
+    for (uint32_t offset : {kDataCommonOffset, kDataPrivateOffset, kDataPublicOffset})
+      level2.push_back({data && data <= UINT64_MAX - offset ? data + offset : 0, 8});
   }
   const std::vector<uint64_t> l2 = batch_read_fields(c.pid, level2);
 
-  // Round 3: the leaf values.
+  // Round 3: the wrapper fields themselves, plus MaxHealth (a plain int here).
+  constexpr int kFields = 8;
   std::vector<BatchField> level3;
-  level3.reserve(count * 4);
+  level3.reserve(count * kFields);
   for (size_t i = 0; i < count; ++i) {
     const uint64_t common = nzl::plausible_ptr(l2[i * 3]) ? l2[i * 3] : 0;
     const uint64_t priv = nzl::plausible_ptr(l2[i * 3 + 1]) ? l2[i * 3 + 1] : 0;
-    const uint64_t config = nzl::plausible_ptr(l1[i * 3 + 1]) ? l1[i * 3 + 1] : 0;
-    const uint64_t description = nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
-    level3.push_back({common && common <= UINT64_MAX - kCommonDeadOffset
-                          ? common + kCommonDeadOffset
-                          : 0, 1});
-    level3.push_back({priv && priv <= UINT64_MAX - kPrivateHealthOffset
-                          ? priv + kPrivateHealthOffset
-                          : 0, 4});
-    level3.push_back({config && config <= UINT64_MAX - kConfigMaxHealthOffset
-                          ? config + kConfigMaxHealthOffset
-                          : 0, 4});
-    // Kept for the log only: the raw int behind the description, next to the
-    // description pointer itself. Two players of the same role share one
-    // description object, so the pointers cluster, and one known role (the
-    // owner's own) is enough to name every cluster without guessing an offset.
-    level3.push_back({description && description <= UINT64_MAX - kRoleIndexOffset
-                          ? description + kRoleIndexOffset
-                          : 0, 4});
+    const uint64_t pub = nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
+    const uint64_t config = nzl::plausible_ptr(l1[i * 2 + 1]) ? l1[i * 2 + 1] : 0;
+    auto field = [&](uint64_t base, uint32_t offset, uint32_t size) {
+      level3.push_back({base && base <= UINT64_MAX - offset ? base + offset : 0, size});
+    };
+    field(common, kCommonRoleOffset, 8);
+    field(common, kCommonCrouchOffset, 8);
+    field(common, kCommonItemInHandsOffset, 8);
+    field(common, kCommonDeadOffset, 8);
+    field(common, kCommonVehicleIdOffset, 8);
+    field(priv, kPrivateHealthOffset, 8);
+    field(pub, kPublicArmorOffset, 8);
+    field(config, kConfigMaxHealthOffset, 4);
   }
   const std::vector<uint64_t> l3 = batch_read_fields(c.pid, level3);
 
+  // Round 4: the value inside each wrapper (all but MaxHealth, which is a field).
+  std::vector<BatchField> level4;
+  level4.reserve(count * (kFields - 1));
+  for (size_t i = 0; i < count; ++i) {
+    for (int slot = 0; slot < kFields - 1; ++slot) {
+      const uint64_t wrapper =
+          nzl::plausible_ptr(l3[i * kFields + slot]) ? l3[i * kFields + slot] : 0;
+      level4.push_back({wrapper && wrapper <= UINT64_MAX - kPrimitiveValueOffset
+                            ? wrapper + kPrimitiveValueOffset
+                            : 0, 8});
+    }
+  }
+  const std::vector<uint64_t> l4 = batch_read_fields(c.pid, level4);
+
+  // The local character, read here instead of through read_self_player(): that
+  // helper is defined further down, and this pass only needs the pointer.
+  uint64_t self_character = 0;
+  if (nzl::plausible_ptr(c.chain.battle_entities) &&
+      c.chain.battle_entities <= UINT64_MAX - kBattleEntitiesPlayerOffset) {
+    const auto player = c.mem->ptr(c.chain.battle_entities + kBattleEntitiesPlayerOffset);
+    if (player && nzl::plausible_ptr(*player) &&
+        *player <= UINT64_MAX - kPlayerEntityCharacterOffset) {
+      const auto character = c.mem->ptr(*player + kPlayerEntityCharacterOffset);
+      if (character && nzl::plausible_ptr(*character)) self_character = *character;
+    }
+  }
   for (size_t i = 0; i < count; ++i) {
     auto& e = cache.entries[i];
-    if (level3[i * 4].address) {
-      const uint8_t dead = static_cast<uint8_t>(l3[i * 4] & 0xFF);
-      if (dead <= 1) e.dead_flags = dead;
+    const uint64_t dead_wrapper = l3[i * kFields + 3];
+    const uint64_t crouch_wrapper = l3[i * kFields + 1];
+    const uint64_t armor_wrapper = l3[i * kFields + 6];
+    const uint64_t vehicle_wrapper = l3[i * kFields + 4];
+    const uint64_t health_wrapper = l3[i * kFields + 5];
+    if (dead_wrapper) {
+      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 3] & 0xFF);
+      if (value <= 1) e.dead = value != 0;   // corpses stop being drawn as alive
     }
-    float hp = 0.0f, maxhp = 0.0f;
-    if (level3[i * 4 + 1].address) {
-      std::memcpy(&hp, &l3[i * 4 + 1], 4);
-      // A reading of exactly 0 means "this path did not resolve", not "dead":
-      // the local player is never at zero health while the ESP draws him.
-      if (std::isfinite(hp) && hp >= 1.0f && hp <= 100000.0f)
-        e.hp = static_cast<int>(std::lround(hp));
+    if (crouch_wrapper) {
+      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 1] & 0xFF);
+      if (value <= 1) e.crouching = value != 0;
     }
-    if (level3[i * 4 + 2].address) {
-      std::memcpy(&maxhp, &l3[i * 4 + 2], 4);
-      if (std::isfinite(maxhp) && maxhp >= 1.0f && maxhp <= 100000.0f)
-        e.maxhp = static_cast<int>(std::lround(maxhp));
+    if (armor_wrapper) {
+      const uint8_t value = static_cast<uint8_t>(l4[i * 7 + 6] & 0xFF);
+      if (value <= 1) e.armor = value != 0;  // HasArmor is replicated for everyone
     }
-    if (level3[i * 4 + 3].address)
-      e.role_raw = static_cast<int32_t>(l3[i * 4 + 3] & 0xFFFFFFFFu);
-    // The role is deliberately NOT taken from this chain: Description Index
-    // reads 0 everywhere, and 0 is a legal role (Settler), so "in range" is not
-    // a validation - it labelled the whole lobby SETTLER including the owner, a
-    // robber. The text scan in refresh_role_text IS measured (it reads the
-    // role name off the description object) and it is the only writer now; the
-    // 2026-11-29 log shows it splitting a lobby into 6 robbers, 4 cops and 7
-    // citizens. Nothing here overwrites it.
+    if (vehicle_wrapper) {
+      // VehicleEntityId is replicated for every player, unlike the
+      // InVehicleModel child that needed a model walk. 0 = on foot.
+      const int32_t vehicle_id = static_cast<int32_t>(l4[i * 7 + 4] & 0xFFFFFFFFu);
+      if (vehicle_id >= 0 && vehicle_id <= 1000000) e.in_vehicle = vehicle_id > 0;
+    }
+    {
+      const int32_t maxhp = static_cast<int32_t>(l3[i * kFields + 7] & 0xFFFFFFFFu);
+      if (l3[i * kFields + 7] && maxhp >= 1 && maxhp <= 100000)
+        e.maxhp = maxhp;
+    }
+    // Health lives in PrivateData: the server sends it only for your own
+    // character, so every other player would show a default. Only the local
+    // body is allowed to write it - a confident "HP 100" on everybody else is
+    // exactly the kind of lie this pass exists to remove.
+    if (health_wrapper && self_character && e.character == self_character) {
+      const int32_t hp = static_cast<int32_t>(l4[i * 7 + 5] & 0xFFFFFFFFu);
+      if (hp >= 0 && hp <= 100000) e.hp = hp;
+    }
+    // Role: CommonData.Role -> wrapper.Value -> PlayerRoleDescription, whose id
+    // string at +0x10 is "robber" / "cop" / "hubber". The name the game itself
+    // uses, not a guess from free text, and the description is shared between
+    // players so the string is read once per pointer.
+    const uint64_t role_description = l4[i * 7 + 0];
+    if (role_description) {
+      e.role_desc = role_description;
+      int32_t kind = -2;
+      const auto known = cache.role_by_description.find(role_description);
+      if (known != cache.role_by_description.end()) {
+        kind = known->second;
+      } else if (role_description <= UINT64_MAX - kDescriptionIdOffset) {
+        const auto id_object = c.mem->ptr(role_description + kDescriptionIdOffset);
+        if (id_object && nzl::plausible_ptr(*id_object)) {
+          if (auto id = read_system_string(*c.mem, *id_object, c.off, 32)) {
+            kind = role_kind_from_id(*id);
+            if (cache.role_by_description.size() < 512)
+              cache.role_by_description.emplace(role_description, kind);
+          }
+        }
+      }
+      if (kind >= 0) {
+        e.role = kind;
+        std::snprintf(e.role_name, sizeof(e.role_name), "%s", kRoleNames[kind]);
+      }
+    }
+    // Item in hands: CommonData.ItemInHands -> InventoryItemDescription+0x10,
+    // the same id the loot labels use. Replicated for every player, so a
+    // remote player's gun no longer depends on his WeaponModel being loaded.
+    const uint64_t item_description = l4[i * 7 + 2];
+    std::wstring item_id;
+    if (item_description) {
+      const auto known = cache.item_by_description.find(item_description);
+      if (known != cache.item_by_description.end()) {
+        item_id = known->second;
+      } else if (item_description <= UINT64_MAX - kDescriptionIdOffset) {
+        const auto id_object = c.mem->ptr(item_description + kDescriptionIdOffset);
+        if (id_object && nzl::plausible_ptr(*id_object)) {
+          if (auto text = read_system_string(*c.mem, *id_object, c.off, 40);
+              text && weapon_text_ok(*text)) {
+            item_id = *text;
+            if (cache.item_by_description.size() < 512)
+              cache.item_by_description.emplace(item_description, item_id);
+          }
+        }
+      }
+    }
+    if (!item_id.empty()) {
+      std::wstring display;
+      display.reserve(item_id.size());
+      for (wchar_t ch : item_id) {
+        if (ch == L'_') { display.push_back(L' '); continue; }
+        display.push_back((ch >= L'a' && ch <= L'z')
+                              ? static_cast<wchar_t>(ch - L'a' + L'A')
+                              : ch);
+      }
+      e.weapon = std::move(display);
+      e.weapon_state = 1;
+      e.weapon_attempts = 3;
+    } else if (item_description == 0) {
+      e.weapon.clear();       // empty hands: drop the stale label
+      e.weapon_state = 1;
+      e.weapon_attempts = 3;
+    }
   }
 }
 // The local player, straight from the battle model: BattleEntitiesModel+0xD0 is
@@ -1721,6 +1889,34 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
   std::unordered_map<int32_t, uint64_t> slot_by_entity_id;
   slot_by_entity_id.reserve(entries.size());
   for (const auto& entry : entries) slot_by_entity_id.emplace(entry.key, entry.value);
+
+  // The whole lobby, not only the bodies whose model the network replicated to
+  // us: this is the same slot dictionary the game draws its own player list
+  // from, eighteen names in a match where three characters exist in the world.
+  cache.lobby_slots.clear();
+  for (const auto& entry : entries) {
+    const uint64_t slot = entry.value;
+    if (!nzl::plausible_ptr(slot) || slot > UINT64_MAX - c.off.character_slot_data)
+      continue;
+    const auto data = c.mem->ptr(slot + c.off.character_slot_data);
+    if (!data || !nzl::plausible_ptr(*data)) continue;
+    auto nickname_data = c.mem->ptr(*data + c.off.character_slot_nickname);
+    if (!nickname_data || !nzl::plausible_ptr(*nickname_data)) continue;
+    auto nickname = read_string_data(*c.mem, *nickname_data, c.off, &c.class_name_cache);
+    if (!nickname || nickname->empty()) continue;
+    PlayerCache::LobbySlot row;
+    row.id = entry.key;
+    row.nickname = std::move(*nickname);
+    // ClanTag sits directly behind Nickname in BattleCharacterSlotData (0x38).
+    if (*data <= UINT64_MAX - 0x38) {
+      const auto clan_data = c.mem->ptr(*data + 0x38);
+      if (clan_data && nzl::plausible_ptr(*clan_data)) {
+        if (auto clan = read_string_data(*c.mem, *clan_data, c.off, &c.class_name_cache))
+          row.clan = std::move(*clan);
+      }
+    }
+    cache.lobby_slots.push_back(std::move(row));
+  }
 
   size_t named = 0;
   NameStage worst = NameStage::Ok;
@@ -2396,6 +2592,66 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     s.in_vehicle = e.in_vehicle;
     out.push_back(s);
   }
+  return out;
+}
+// The lobby as one list: the replicated bodies first (they carry position, role,
+// weapon and armour) and then every name the slot dictionary knows but whose
+// model never reached us. Sorted by distance, unknown positions last, which is
+// the order a player list is actually read in.
+static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cache,
+                                            const std::vector<nzl::PlayerSnap>& players,
+                                            int self_id, uint64_t self_addr) {
+  std::vector<LobbyPlayer> out;
+  out.reserve(cache.entries.size() + cache.lobby_slots.size());
+  for (const auto& e : cache.entries) {
+    LobbyPlayer row;
+    row.id = e.id;
+    row.pos = e.pos;
+    row.nickname = e.nickname;
+    row.weapon = e.weapon;
+    row.role = e.role;
+    std::snprintf(row.role_name, sizeof(row.role_name), "%s", e.role_name);
+    row.hp = e.hp;
+    row.maxhp = e.maxhp;
+    row.dead = e.dead;
+    row.armor = e.armor;
+    row.in_vehicle = e.in_vehicle;
+    row.crouching = e.crouching;
+    row.self = (self_addr && e.character == self_addr) ||
+               (self_id >= 0 && e.id == self_id);
+    row.friend_of_mine = is_friend(c, e.nickname, e.id);
+    for (const auto& snap : players) {
+      if (snap.addr != e.character) continue;
+      row.dist = snap.dist;
+      row.positioned = true;
+      break;
+    }
+    out.push_back(std::move(row));
+  }
+  for (const auto& slot : cache.lobby_slots) {
+    bool present = false;
+    for (auto& row : out) {
+      if (row.id != slot.id) continue;
+      present = true;
+      if (row.nickname.empty()) row.nickname = slot.nickname;
+      if (!slot.clan.empty() && slot.clan.size() <= 6 &&
+          row.nickname.find(slot.clan) == std::wstring::npos)
+        row.nickname = L"[" + slot.clan + L"] " + row.nickname;
+      break;
+    }
+    if (present) continue;
+    LobbyPlayer row;
+    row.id = slot.id;
+    row.nickname = slot.clan.empty() ? slot.nickname
+                                     : L"[" + slot.clan + L"] " + slot.nickname;
+    row.self = self_id >= 0 && slot.id == self_id;
+    row.friend_of_mine = is_friend(c, slot.nickname, slot.id);
+    out.push_back(std::move(row));
+  }
+  std::stable_sort(out.begin(), out.end(), [](const LobbyPlayer& a, const LobbyPlayer& b) {
+    if (a.positioned != b.positioned) return a.positioned;
+    return a.dist < b.dist;
+  });
   return out;
 }
 static std::optional<nzl::Vec3f> loot_position_from(const Ctx& c, uint64_t object,
@@ -3509,8 +3765,9 @@ static void save_settings(Ctx& c) {
   std::fprintf(f, "buildings=%d\nsecurity=%d\nfriend_colors=%d\nhide_self=%d\n",
                c.show_buildings ? 1 : 0, c.show_security ? 1 : 0, c.friend_colors ? 1 : 0,
                c.hide_self ? 1 : 0);
-  std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\n",
-               c.show_npcs ? 1 : 0, c.radar_players_only ? 1 : 0, c.diag_log ? 1 : 0);
+  std::fprintf(f, "npcs=%d\nradar_players_only=%d\ndiag_log=%d\nlobby_list=%d\n",
+               c.show_npcs ? 1 : 0, c.radar_players_only ? 1 : 0, c.diag_log ? 1 : 0,
+               c.show_lobby ? 1 : 0);
   std::fprintf(f, "show_status=%d\n", c.show_status ? 1 : 0);
   // One line per friend: the list is a nickname list, so it cannot go into the
   // numeric block above.
@@ -3585,6 +3842,7 @@ static void load_settings(Ctx& c) {
     else if (k == "hide_self") c.hide_self = val != 0;
     else if (k == "npcs") c.show_npcs = val != 0;
     else if (k == "radar_players_only") c.radar_players_only = val != 0;
+    else if (k == "lobby_list") c.show_lobby = val != 0;
     else if (k == "diag_log") c.diag_log = val != 0;
     else if (k == "show_status") c.show_status = val != 0;
   }
@@ -3706,7 +3964,7 @@ enum class OptionId {
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
-  Npcs, RadarPlayers, DiagLog, StatusText
+  Npcs, RadarPlayers, DiagLog, StatusText, LobbyList
 };
 // Action rows run once per click (mark / clear) instead of holding a state; the
 // click path already calls activate_option for anything that is not a slider.
@@ -3813,6 +4071,8 @@ static const MenuOption kRadarOptions[] = {
    "round radar in the top right corner", "RADAR"},
   {OptionId::RadarRange, "Radar range", OptionKind::Slider, 30, 500, 10, " m",
    "distance from the centre to the rim", "RADAR"},
+  {OptionId::LobbyList, "Lobby list", OptionKind::Toggle, 0, 0, 0, "",
+   "every name the match knows, including players whose model is far away", "RADAR"},
 };
 static const MenuOption kMiscOptions[] = {
   {OptionId::BasisQuat, "Prefer quaternion", OptionKind::Toggle, 0, 0, 0, "",
@@ -3855,6 +4115,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.diag_log = src.diag_log;
   dst.show_status = src.show_status;
   dst.radar_players_only = src.radar_players_only;
+  dst.show_lobby = src.show_lobby;
   // The worker owns the list and publishes it back every frame, so copying it in
   // here only carries a menu-side change; the two click counters are compared,
   // never reset, so every click is seen exactly once.
@@ -3897,6 +4158,7 @@ static bool option_value(const Ctx& c, OptionId id) {
     case OptionId::DiagLog: return c.diag_log;
     case OptionId::StatusText: return c.show_status;
     case OptionId::RadarPlayers: return c.radar_players_only;
+    case OptionId::LobbyList: return c.show_lobby;
     default: return false;
   }
 }
@@ -3980,6 +4242,7 @@ static void activate_option(Ctx& c, OptionId id) {
     case OptionId::DiagLog: c.diag_log = !c.diag_log; break;
     case OptionId::StatusText: c.show_status = !c.show_status; break;
     case OptionId::RadarPlayers: c.radar_players_only = !c.radar_players_only; break;
+    case OptionId::LobbyList: c.show_lobby = !c.show_lobby; break;
     // One-shot requests: the worker owns the player list, so the menu only asks.
     case OptionId::FriendMark: ++c.friend_mark_seq; break;
     case OptionId::FriendClear: ++c.friend_clear_seq; break;
@@ -4660,7 +4923,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             std::wstring text = e.nickname;
             if (text.empty()) text = L"#" + std::to_wstring(e.id);
             text += L"  " + std::to_wstring(static_cast<int>(std::lround(e.dist))) + L"m";
-            if (g_ctx->show_roles && e.role >= 0 && e.role <= 4) {
+            if (g_ctx->show_roles && e.role >= 0 && e.role < kRoleCount) {
               text.push_back(L' ');
               for (const char* ch = kRoleNames[e.role]; *ch; ++ch)
                 text.push_back(static_cast<wchar_t>(*ch));
@@ -4827,14 +5090,36 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             px = cx + rx * scale;
             py = cy - rz * scale;
           };
-          for (auto& e : g_ctx->render) {
+          // The radar draws the lobby, not `render`: the old source was culled by
+          // distance and skipped anyone behind the camera, so the man 300 m away
+          // simply did not exist on it. Far players are pinned to the rim.
+          for (const auto& e : g_ctx->lobby) {
+            if (!e.positioned) continue;
             float px = 0, py = 0;
             plot(e.pos.x, e.pos.z, px, py);
-            const float ox = px - cx, oy = py - cy;
-            if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
+            float ox = px - cx, oy = py - cy;
+            const float rim = radius - 6.0f;
+            const float radius_sq = ox * ox + oy * oy;
+            const bool on_rim = radius_sq > rim * rim;
+            if (on_rim) {
+              const float length = std::sqrt(std::max(radius_sq, 1.0e-6f));
+              px = cx + ox * (rim / length);
+              py = cy + oy * (rim / length);
+              ox = px - cx;
+              oy = py - cy;
+            }
             const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
                              : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
             const int bx = static_cast<int>(px), by = static_cast<int>(py);
+            if (on_rim) {
+              // A rim blip is small and hollow: it says "there, further", not
+              // "right here", which a full-size square would claim.
+              HBRUSH edge = CreateSolidBrush(role_slot_color(slot));
+              RECT blip{bx - 2, by - 2, bx + 2, by + 2};
+              FillRect(dc, &blip, edge);
+              DeleteObject(edge);
+              continue;
+            }
             // Shape carries meaning as well as colour, which is what makes the
             // radar readable at a glance instead of "однотипный": teammates are
             // triangles, the dead are crosses, everyone else a square.
@@ -4906,6 +5191,87 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           TextOutA(dc, cx - 5, cy - radius - 16, "N", 1);
           DeleteObject(rim);
           DeleteObject(grid);
+        }
+        if (g_ctx->show_lobby && !g_ctx->lobby.empty()) {
+          // The players list every one of these cheats has: not the three bodies
+          // near you, but everyone the lobby knows about - the man four hundred
+          // metres away is a row here with his role, his gun and his car.
+          constexpr int kRowH = 15, kMaxRows = 24, kPanelW = 268;
+          const int shown = static_cast<int>(
+              std::min<size_t>(g_ctx->lobby.size(), static_cast<size_t>(kMaxRows)));
+          const int x = 14, y = 96;
+          RECT panel{x, y, x + kPanelW, y + 24 + shown * kRowH + 6};
+          HBRUSH back = CreateSolidBrush(RGB(14, 9, 20));
+          FillRect(dc, &panel, back);
+          DeleteObject(back);
+          HGDIOBJ box_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          HPEN box_pen = CreatePen(PS_SOLID, 1, RGB(104, 70, 140));
+          SelectObject(dc, box_pen);
+          Rectangle(dc, panel.left, panel.top, panel.right, panel.bottom);
+          SelectObject(dc, box_brush);
+          DeleteObject(box_pen);
+          SetBkMode(dc, TRANSPARENT);
+          char header[64];
+          std::snprintf(header, sizeof(header), "PLAYERS %zu / %d",
+                        g_ctx->lobby.size(), std::max(g_ctx->lobby_slots,
+                                                      static_cast<int>(g_ctx->lobby.size())));
+          SetTextColor(dc, RGB(206, 168, 255));
+          TextOutA(dc, x + 8, y + 5, header, static_cast<int>(std::strlen(header)));
+          int row_y = y + 22;
+          for (int i = 0; i < shown; ++i) {
+            const LobbyPlayer& row = g_ctx->lobby[i];
+            const int slot = (row.friend_of_mine && g_ctx->friend_colors)
+                                 ? 6
+                                 : (row.dead ? 5 : (g_ctx->role_colors
+                                                        ? role_slot(row.role)
+                                                        : 4));
+            char tag[16];
+            const char* role_text = row.role_name[0]
+                                        ? row.role_name
+                                        : (row.role >= 0 && row.role < kRoleCount
+                                               ? kRoleNames[row.role]
+                                               : "?");
+            std::snprintf(tag, sizeof(tag), "%.8s", role_text);
+            SetTextColor(dc, role_slot_color(slot));
+            TextOutA(dc, x + 8, row_y, tag, static_cast<int>(std::strlen(tag)));
+            char name[40];
+            if (!row.nickname.empty()) {
+              const int needed = WideCharToMultiByte(
+                  CP_UTF8, 0, row.nickname.c_str(), static_cast<int>(row.nickname.size()),
+                  name, sizeof(name) - 1, nullptr, nullptr);
+              name[needed > 0 ? needed : 0] = '\0';
+            } else {
+              std::snprintf(name, sizeof(name), "#%d", row.id);
+            }
+            char weapon[28] = {};
+            if (!row.weapon.empty()) {
+              const int needed = WideCharToMultiByte(
+                  CP_UTF8, 0, row.weapon.c_str(), static_cast<int>(row.weapon.size()),
+                  weapon, sizeof(weapon) - 1, nullptr, nullptr);
+              weapon[needed > 0 ? needed : 0] = '\0';
+            }
+            char info[96];
+            if (row.positioned)
+              std::snprintf(info, sizeof(info), "%.0fm %s%s%s", row.dist, weapon,
+                            row.armor ? " ARM" : "", row.in_vehicle ? " CAR" : "");
+            else
+              std::snprintf(info, sizeof(info), "far %s", weapon);
+            SetTextColor(dc, row.dead ? RGB(120, 120, 120) : RGB(228, 228, 228));
+            TextOutA(dc, x + 74, row_y, name, static_cast<int>(std::strlen(name)));
+            SetTextColor(dc, row.dead ? RGB(150, 90, 90) : RGB(186, 186, 200));
+            const int info_width = 150;
+            SIZE info_size{};
+            GetTextExtentPoint32A(dc, info, static_cast<int>(std::strlen(info)), &info_size);
+            TextOutA(dc, x + kPanelW - 8 - std::min<int>(info_size.cx, info_width), row_y,
+                     info, static_cast<int>(std::strlen(info)));
+            row_y += kRowH;
+          }
+          if (static_cast<int>(g_ctx->lobby.size()) > shown) {
+            char more[32];
+            std::snprintf(more, sizeof(more), "+%zu more",
+                          g_ctx->lobby.size() - static_cast<size_t>(shown));
+            TextOutA(dc, x + 8, row_y, more, static_cast<int>(std::strlen(more)));
+          }
         }
         for (HPEN palette_pen : role_pens) DeleteObject(palette_pen);
         DeleteObject(outline_pen);
@@ -5134,7 +5500,13 @@ static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& statu
     std::lock_guard<std::mutex> lock(g_state_mutex);
     menu_status_changed = ui->attached_pid != pid || ui->esp_ready != ready || ui->status != status;
     ui->attached_pid = pid; ui->esp_ready = ready; ui->status = status;
-    if (clear_data) { ui->render.clear(); ui->loot.clear(); ui->cars.clear(); }
+    if (clear_data) {
+      ui->render.clear();
+      ui->loot.clear();
+      ui->cars.clear();
+      ui->lobby.clear();
+      ui->lobby_slots = 0;
+    }
     overlay = ui->overlay_wnd; menu = ui->menu_wnd;
   }
   if (menu_status_changed) {
@@ -5787,6 +6159,7 @@ static void esp_worker(Ctx* ui) {
           }
           e.role_desc = cached.role_desc;
           e.role_raw = cached.role_raw;
+          e.crouching = cached.crouching;
           e.friend_of_mine = is_friend(work, cached.nickname, e.id);
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
@@ -6007,6 +6380,28 @@ static void esp_worker(Ctx* ui) {
             log_line("[self] identity not resolved this pass; no entity marked as self\n");
           }
         }
+        // The lobby list the panel and the radar draw from: every replicated
+        // body plus every name the slot dictionary knows, sorted by distance.
+        work.lobby = build_lobby(work, player_cache, players, self_id, self_addr);
+        work.lobby_slots = static_cast<int>(player_cache.lobby_slots.size());
+        {
+          static ULONGLONG last_lobby_log = 0;
+          if (!last_lobby_log || now - last_lobby_log >= 15000) {
+            last_lobby_log = now;
+            size_t positioned = 0, named = 0, roles = 0, weapons = 0, armors = 0;
+            for (const auto& row : work.lobby) {
+              if (row.positioned) ++positioned;
+              if (!row.nickname.empty()) ++named;
+              if (row.role >= 0) ++roles;
+              if (!row.weapon.empty()) ++weapons;
+              if (row.armor) ++armors;
+            }
+            log_line("[lobby] slots=%d rows=%zu positioned=%zu named=%zu role=%zu "
+                     "weapon=%zu armor=%zu\n",
+                     work.lobby_slots, work.lobby.size(), positioned, named, roles,
+                     weapons, armors);
+          }
+        }
       }
       // F6: cycle the field-of-view reading (vertical / horizontal / square).
       // One key, one look: whichever mode puts the boxes on the bodies is the
@@ -6078,7 +6473,11 @@ static void esp_worker(Ctx* ui) {
         if (!e.on_screen) continue;
         // A seated target is lower than a standing one: shorten the box from the
         // top instead of lifting the whole thing.
-        const float height = e.in_vehicle ? std::min(e.hh, 1.30f) : e.hh;
+        // A seated target is shorter than a standing one; a crouching one shorter
+        // still. The crouch flag comes from CommonData.IsCrouching, replicated for
+        // everybody, so this is measured rather than assumed.
+        const float height = e.in_vehicle ? std::min(e.hh, 1.30f)
+                                          : (e.crouching ? e.hh * 0.72f : e.hh);
         const float feet_m = e.pos.y + feet_offset;
         float fx = e.fx, fy = e.fy, fd = 0, hx = e.hx, hy = e.hy, hd = 0;
         if (nzl::world_to_screen_loose(view, {e.pos.x, feet_m, e.pos.z}, fx, fy, fd) &&
@@ -6188,15 +6587,15 @@ static void esp_worker(Ctx* ui) {
       // guessing inside the overlay can replace.
       if (want_shot || (work.diag_log && (!last_diag || now - last_diag >= 4000))) {
         last_diag = now;
-        size_t role_hist[6] = {};
+        size_t role_hist[kRoleCount + 1] = {};
         for (const auto& e : work.render) {
-          const int slot = (e.role >= 0 && e.role <= 4) ? e.role : 5;
-          ++role_hist[slot];
+          const int index = (e.role >= 0 && e.role < kRoleCount) ? e.role : kRoleCount;
+          ++role_hist[index];
         }
-        log_line("[roles] settler=%zu robber=%zu cop=%zu citizen=%zu prisoner=%zu unknown=%zu "
-                 "(tell us how many cops and robbers the match really had)\n",
+        log_line("[roles] settler=%zu citizen=%zu robber=%zu cop=%zu clan=%zu prisoner=%zu "
+                 "hubber=%zu unknown=%zu (compare with the game's own role list)\n",
                  role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
-                 role_hist[5]);
+                 role_hist[5], role_hist[6], role_hist[7]);
         // A skewed basis shows up as boxes that are fine dead ahead and drift
         // off to the sides, because the x/y split of a world offset is wrong.
         log_line("[basis] |fwd|=%.3f |right|=%.3f |up|=%.3f fwd.right=%.3f "
@@ -6471,7 +6870,7 @@ static void esp_worker(Ctx* ui) {
         if (used + 320 < sizeof(status)) {
           int unknown = 0, roles[5] = {0, 0, 0, 0, 0};
           for (const auto& e : work.render) {
-            if (e.role >= 0 && e.role <= 4) ++roles[e.role];
+            if (e.role >= 0 && e.role < kRoleCount) ++roles[e.role];
             else ++unknown;
           }
           const size_t at = std::strlen(status);
@@ -6534,6 +6933,8 @@ static void esp_worker(Ctx* ui) {
                      (long)target.hx + (long)(text_len * 9), (long)target.hy - 10);
       }
       include_rect(0, 0, work.width, 96); // status block, always redrawn
+      if (work.show_lobby)
+        include_rect(0, 90, 288, 96 + 30 + 24 * 15);  // lobby panel
       if (work.show_radar)
         include_rect(work.width - 220, 0, work.width, 220);
       if (work.tracers) include_rect(0, 0, work.width, work.height);
@@ -6543,6 +6944,8 @@ static void esp_worker(Ctx* ui) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         ui->render = work.render; ui->loot = work.loot; ui->cars = work.cars;
         ui->structures = work.structures;
+        ui->lobby = work.lobby;
+        ui->lobby_slots = work.lobby_slots;
         // The friend list and the click counters are the worker's copy; the menu
         // only reads them.
         ui->friends = work.friends;
