@@ -18,7 +18,11 @@ Checks, per file:
   2. no assignment to a name that matches a declared [switch] parameter
      (case-insensitive) - the $Build/$build class. Reassigning a [string]
      parameter is legal PowerShell and is not flagged;
-  3. no duplicate parameter names (also case-insensitive).
+  3. no duplicate parameter names (also case-insensitive);
+  4. no "$name:" inside a string unless the name is a real scope prefix.
+     PowerShell reads "$cd: 1=complete" as a *drive* reference and refuses to
+     parse the whole script (ParserError: InvalidVariableReferenceWithDrive), so
+     `NZL.bat doctor` died on two lines that looked perfectly fine.
 
 Usage:  python3 tools/check_ps1.py [files...]     (default: tools/*.ps1)
 Exit 0 = clean, 1 = at least one violation.
@@ -29,8 +33,14 @@ import re
 import sys
 
 
-def strip_strings_and_comments(text):
-    """Return (code_without_literals, comments_removed_text)."""
+def strip_strings_and_comments(text, keep_strings=False):
+    """Return the text with comments removed.
+
+    Literals are replaced by empty ones, except that double-quoted strings are
+    kept verbatim when keep_strings is set: a "$name:" inside a double-quoted
+    string is a parse error, and it is invisible to any check that strips it.
+    Single-quoted strings are literal in PowerShell, so they are always dropped.
+    """
     out = []
     i, n = 0, len(text)
     while i < n:
@@ -58,6 +68,7 @@ def strip_strings_and_comments(text):
             out.append('""')
             continue
         if c == '"':
+            quoted_start = i
             i += 1
             while i < n:
                 if text[i] == '`':
@@ -70,7 +81,7 @@ def strip_strings_and_comments(text):
                     i += 1
                     break
                 i += 1
-            out.append('""')
+            out.append(text[quoted_start:i] if keep_strings else '""')
             continue
         out.append(c)
         i += 1
@@ -163,6 +174,20 @@ def check_file(path):
     # Assignments: "$name =" (also +=, -=, *=), skipping -eq/-ne/etc.
     # Only [switch] parameters are flagged: they cannot hold a value, so any
     # assignment is the $Build/$build class of runtime failure.
+    # "$name:" is a drive reference to PowerShell unless name is a scope keyword.
+    # This check runs on the text with comments removed but STRINGS INTACT,
+    # because that is exactly where the mistake hides (Write-Host "... $cd: ...").
+    strings_kept = strip_strings_and_comments(raw, keep_strings=True)
+    scopes = {'env', 'global', 'script', 'local', 'private', 'using', 'this', 'variable'}
+    # Only the unbraced form is an error: "${cd}:" is explicit and fine.
+    for match in re.finditer(r'\$(?!\{)([A-Za-z_][A-Za-z0-9_]*):', strings_kept):
+        if match.group(1).lower() in scopes:
+            continue
+        line = strings_kept[:match.start()].count('\n') + 1
+        problems.append('%s:%d: "$%s:" - PowerShell reads this as a drive reference and '
+                        'refuses to parse the file; write "${%s}:"'
+                        % (path, line, match.group(1), match.group(1)))
+
     for match in re.finditer(r'\$([A-Za-z_][A-Za-z0-9_]*)\s*(\+|-|\*|/)?=(?!=)', code):
         name = match.group(1)
         if name.lower() in switches:

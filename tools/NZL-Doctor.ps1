@@ -80,7 +80,7 @@ if ($kdmapper -ne "") {
 try {
     $cd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" -ErrorAction Stop).CrashDumpEnabled
     if ($cd -eq 1 -or $cd -eq 2 -or $cd -eq 7) {
-        Write-Ok "дампы памяти включены (CrashDumpEnabled=$cd: 1=complete, 2=kernel, 7=automatic)"
+        Write-Ok "дампы памяти включены (CrashDumpEnabled=${cd}: 1=complete, 2=kernel, 7=automatic)"
     } elseif ($cd -eq 3) {
         Write-Info "CrashDumpEnabled=3 (small dump): при BSOD стек может быть пустым; .\NZL.bat dump затем перезагрузка"
     } else {
@@ -154,7 +154,7 @@ if (Test-Path $settings) {
     $rev = 0
     if ($kv.ContainsKey("settings_rev")) { [void][int]::TryParse($kv["settings_rev"], [ref]$rev) }
     if ($rev -ge 5) {
-        Write-Ok "настройки ревизии $rev: $settings"
+        Write-Ok "настройки ревизии ${rev}: $settings"
     } else {
         Write-Info "настройки ревизии $rev (старая) - оверлей перепишет их на ревизию 5 при первом запуске"
     }

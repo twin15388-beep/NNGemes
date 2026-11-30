@@ -94,6 +94,13 @@ inline float horizontal_fov_from_vertical(float vfov_deg, float aspect) {
 }
 bool world_to_screen_loose(const CameraView& c, const Vec3f& w, float& sx,
                            float& sy, float& depth);
+// Rebuild a camera basis around a forward axis that has been moved (lead,
+// extrapolation, re-aim). The game is Unity-style with +Y up, so
+// right = (fwd.z, 0, -fwd.x) and up = fwd x right. The multiplication order is
+// not cosmetic: right x fwd points DOWN, and a basis built that way projects
+// every head below its own feet - characters upside-down and an aim assist that
+// walks away from the target instead of onto it.
+bool basis_from_forward(const Vec3f& fwd, Vec3f& out_fwd, Vec3f& right, Vec3f& up);
 // Box (feet->head 1.8m) + name/dist text commands for on-screen players.
 std::vector<DrawCmd> build_draw_list(const CameraView& c, const std::vector<PlayerSnap>& players, float max_dist);
 }

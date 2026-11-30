@@ -239,6 +239,24 @@ bool world_to_screen_loose(const CameraView& c, const Vec3f& w, float& sx,
                            float& sy, float& depth){
   return project_point(c, w, sx, sy, depth, false);
 }
+bool basis_from_forward(const Vec3f& fwd, Vec3f& out_fwd, Vec3f& right, Vec3f& up){
+  Vec3f forward{};
+  if(!normalized_axis(fwd, forward)) return false;
+  const Vec3f flat{forward.z, 0.0f, -forward.x};
+  const float flat_len = len(flat);
+  if(!std::isfinite(flat_len) || flat_len < 0.2f) return false;
+  right = {flat.x / flat_len, 0.0f, flat.z / flat_len};
+  up = cross(forward, right);
+  const float up_len = len(up);
+  if(!std::isfinite(up_len) || up_len < 0.9f) return false;
+  up = {up.x / up_len, up.y / up_len, up.z / up_len};
+  // The projection only needs an orthonormal triad with dot(fwd,right) = 0 and
+  // up pointing at the sky; anything else is a caller bug and is refused here
+  // rather than drawn as a flipped world.
+  if(!orthonormal_basis(forward, right, up) || up.y <= 0.0f) return false;
+  out_fwd = forward;
+  return true;
+}
 bool world_to_screen(const CameraView& c, const Vec3f& w, float& sx, float& sy, float& depth){
   return project_point(c, w, sx, sy, depth, true);
 }

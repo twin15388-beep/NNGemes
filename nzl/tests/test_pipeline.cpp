@@ -117,6 +117,34 @@ int main(){
     C(!nzl::scan_world_position(empty.data(), empty.size(), local, hit));
   }
 
+  // Rebuilding the basis around a moved forward axis must keep the world the
+  // right way up. The first version used right x fwd, which is DOWN: every box
+  // came out head-under-feet while the camera turned, and the aim walked away
+  // from the target instead of onto it.
+  {
+    const nzl::Vec3f forwards[5] = {{0, 0, 1}, {1, 0, 0}, {-0.7f, -0.04f, 0.72f},
+                                    {0, 0.4f, 0.9f}, {0.3f, -0.9f, 0.2f}};
+    for (const auto& f : forwards) {
+      nzl::Vec3f unit{}, r{}, u{};
+      C(nzl::basis_from_forward(f, unit, r, u));
+      C(u.y > 0.0f);
+      C(std::fabs(unit.x * r.x + unit.y * r.y + unit.z * r.z) < 0.02f);
+      C(std::fabs(std::sqrt(unit.x * unit.x + unit.y * unit.y + unit.z * unit.z) -
+                  1.0f) < 0.02f);
+      // A body 8 m away along the view axis still has its head above its feet.
+      nzl::CameraView v; v.width = 1920; v.height = 1080; v.pos = {0, 0, 0};
+      v.fwd = unit; v.right = r; v.up = u; v.proj_x = 1.0f; v.proj_y = 0.6f;
+      const nzl::Vec3f feet{unit.x * 8.0f, unit.y * 8.0f, unit.z * 8.0f};
+      const nzl::Vec3f head{feet.x, feet.y + 2.0f, feet.z};
+      float fx = 0, fy = 0, fd = 0, hx = 0, hy = 0, hd = 0;
+      C(nzl::world_to_screen_loose(v, feet, fx, fy, fd));
+      C(nzl::world_to_screen_loose(v, head, hx, hy, hd));
+      C(hy < fy);
+    }
+    nzl::Vec3f r{}, u{}, unit{};
+    C(!nzl::basis_from_forward({0, 1, 0}, unit, r, u));
+  }
+
   nzl::CameraView c; c.width=1920; c.height=1080; c.fov_deg=90;
   auto cmds=nzl::build_draw_list(c,snaps,400.f); C(cmds.size()==2); C(cmds[0].kind==nzl::DrawCmd::Rect); C(cmds[1].kind==nzl::DrawCmd::Text);
   // A close player has their head off the top of the frame; the box must still

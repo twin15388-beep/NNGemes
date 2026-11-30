@@ -477,7 +477,9 @@ struct Ctx {
   // read out of the process, only compared against the picture.
   int cam_lead_frames = 0;
   // Camera latency compensation (see the late camera sample in the worker).
-  bool cam_predict = true;
+  // Off by default: the late sample alone is measured, the lead is a guess and
+  // it can overshoot while the game's own frame is still a frame old.
+  bool cam_predict = false;
   float cam_lead_bias_ms = 0.0f;
   // Metres along the view direction to move the ray origin. The camera object can
   // sit behind the point the picture is drawn from, and a constant offset of that
@@ -4382,6 +4384,17 @@ static void load_settings(Ctx& c) {
     log_line("[settings] revision 4: projection scale reset to 1.000 (the lens is "
              "read from the game), auto FOV on\n");
   }
+  if (c.settings_rev < 6) {
+    // Revision 6: the prediction on top of the new late camera sample shipped
+    // enabled, and together with an inverted up axis it produced exactly the
+    // complaint that came back ("моргает ещё хуже", "аим уводит вниз и вверх").
+    // The late sample is measured and stays; the extrapolation is off until the
+    // owner turns it on in the menu.
+    c.cam_predict = false;
+    c.cam_lead_bias_ms = 0.0f;
+    c.settings_rev = 6;
+    log_line("[settings] revision 6: camera prediction off (late sample stays on)\n");
+  }
   if (c.settings_rev < 5) {
     // Revision 5: the humanise switch was on by default with a three-pixel
     // drift re-rolled every 90 ms. That is a deliberately shaking crosshair, and
@@ -6618,16 +6631,9 @@ static void esp_worker(Ctx* ui) {
           const float length = std::sqrt(predicted.x * predicted.x + predicted.y * predicted.y +
                                          predicted.z * predicted.z);
           if (std::isfinite(length) && length > 0.5f && length < 1.5f) {
-            cfwd = {predicted.x / length, predicted.y / length, predicted.z / length};
-            // right = world-up x fwd, then up = fwd x right: the same construction
-            // the projection uses when the camera's own axes are unusable.
-            const nzl::Vec3f right{cfwd.z, 0.0f, -cfwd.x};
-            const float right_length = std::sqrt(right.x * right.x + right.z * right.z);
-            if (right_length > 0.2f) {
-              cright = {right.x / right_length, 0.0f, right.z / right_length};
-              cup = {cright.y * cfwd.z - cright.z * cfwd.y,
-                     cright.z * cfwd.x - cright.x * cfwd.z,
-                     cright.x * cfwd.y - cright.y * cfwd.x};
+            nzl::Vec3f lead_fwd{}, lead_right{}, lead_up{};
+            if (nzl::basis_from_forward(predicted, lead_fwd, lead_right, lead_up)) {
+              cfwd = lead_fwd; cright = lead_right; cup = lead_up;
             }
           }
           const float moved = std::sqrt((cpos.x - prev_pos.x) * (cpos.x - prev_pos.x) +
@@ -6763,7 +6769,7 @@ static void esp_worker(Ctx* ui) {
           // composition itself, plus whatever trim the owner dialled in.
           const float lag = static_cast<float>(
               std::min<uint32_t>(g_paint_lag_ms.load(std::memory_order_relaxed), 40u));
-          cam_lead_ms = std::clamp(lag + 2.0f + work.cam_lead_bias_ms, 0.0f, 45.0f);
+          cam_lead_ms = std::clamp(lag + 2.0f + work.cam_lead_bias_ms, 0.0f, 30.0f);
         }
       }
       // Turn the forward axis forward in time by the lead, then rebuild the basis
@@ -6782,14 +6788,13 @@ static void esp_worker(Ctx* ui) {
                                        predicted.y * predicted.y +
                                        predicted.z * predicted.z);
         if (std::isfinite(length) && length > 0.5f && length < 1.5f) {
-          cam_view_fwd = {predicted.x / length, predicted.y / length, predicted.z / length};
-          const nzl::Vec3f flat{cam_view_fwd.z, 0.0f, -cam_view_fwd.x};
-          const float flat_length = std::sqrt(flat.x * flat.x + flat.z * flat.z);
-          if (flat_length > 0.2f) {
-            cam_view_right = {flat.x / flat_length, 0.0f, flat.z / flat_length};
-            cam_view_up = {cam_view_right.y * cam_view_fwd.z - cam_view_right.z * cam_view_fwd.y,
-                           cam_view_right.z * cam_view_fwd.x - cam_view_right.x * cam_view_fwd.z,
-                           cam_view_right.x * cam_view_fwd.y - cam_view_right.y * cam_view_fwd.x};
+          // basis_from_forward, not a hand-rolled cross product: the first
+          // version multiplied right x fwd, which is straight DOWN, so while the
+          // camera turned every box drew head-under-feet and the aim walked away
+          // from the target. There is a test for this now.
+          nzl::Vec3f lead_fwd{}, lead_right{}, lead_up{};
+          if (nzl::basis_from_forward(predicted, lead_fwd, lead_right, lead_up)) {
+            cam_view_fwd = lead_fwd; cam_view_right = lead_right; cam_view_up = lead_up;
           }
         }
       }
@@ -7037,7 +7042,14 @@ static void esp_worker(Ctx* ui) {
           if (e.role < 0 && cached.role >= 0) e.role = cached.role;
           break;
         }
-        e.hp = p.hp; e.maxhp = p.maxhp; e.armor = p.armor; e.role = p.role;
+        // -1 / -2 mean "this read failed", not "no such player". Copying them
+        // over what the cache had already established is what made a box change
+        // colour from frame to frame: the role was known, one unlucky read
+        // replaced it with -2, and the box went purple and back.
+        if (p.hp >= 0) e.hp = p.hp;
+        if (p.maxhp > 0) e.maxhp = p.maxhp;
+        if (p.role >= 0) e.role = p.role;
+        e.armor = p.armor;
         e.in_vehicle = p.in_vehicle;
         work.render.push_back(e);
       }
@@ -7519,34 +7531,41 @@ static void esp_worker(Ctx* ui) {
         for (auto& e : work.render) {
           if (e.id <= 0) continue;
           PlayerLatch& latch = latches[e.id];
-          const bool fresh = e.role >= 0 || e.skel_count > 1 || e.hp >= 0;
-          if (fresh) {
-            latch.role = e.role >= 0 ? e.role : latch.role;
-            latch.armor = e.armor;
-            latch.dead = e.dead;
-            latch.in_vehicle = e.in_vehicle;
-            latch.crouching = e.crouching;
-            if (e.hp >= 0) { latch.hp = e.hp; latch.maxhp = e.maxhp; }
-            if (e.skel_count > 1 &&
-                e.skel_count <= static_cast<uint16_t>(kSkelMaxJoints)) {
-              latch.skel_count = e.skel_count;
-              for (uint16_t j = 0; j < e.skel_count; ++j) {
-                latch.skel_x[j] = e.skel_x[j];
-                latch.skel_y[j] = e.skel_y[j];
-                latch.skel_parent[j] = e.skel_parent[j];
-              }
+          // Store what came back, field by field. The old version treated a
+          // frame as "fresh" when ANY field arrived - and the skeleton almost
+          // always arrives - so it stored nothing useful and re-applied nothing,
+          // which is why the latch did not stop the blinking it was written for.
+          if (e.role >= 0) latch.role = e.role;
+          if (e.hp >= 0) { latch.hp = e.hp; latch.maxhp = e.maxhp; }
+          if (e.armor) latch.armor = true;
+          if (e.dead) latch.dead = true;
+          if (e.in_vehicle) latch.in_vehicle = true;
+          if (e.crouching) latch.crouching = true;
+          if (e.skel_count > 1 && e.skel_count <= static_cast<uint16_t>(kSkelMaxJoints)) {
+            latch.skel_count = e.skel_count;
+            for (uint16_t j = 0; j < e.skel_count; ++j) {
+              latch.skel_x[j] = e.skel_x[j];
+              latch.skel_y[j] = e.skel_y[j];
+              latch.skel_parent[j] = e.skel_parent[j];
             }
-            latch.at = latch_now;
-            continue;
           }
+          // Anything that arrived at all refreshes the latch. This has to run
+          // before the guard below, or a player seen for the first time would
+          // never get an entry and the latch would stay empty for ever.
+          if (e.role >= 0 || e.hp >= 0 || e.skel_count > 1) latch.at = latch_now;
           if (!latch.at || latch_now - latch.at > 1500) continue;
+          // A frame where the body itself was not read at all: put back
+          // everything, including the flags that cannot be "legitimately" false.
+          const bool body_missing = e.role < 0 && e.hp < 0 && e.skel_count <= 1;
           if (e.role < 0) e.role = latch.role;
-          e.armor = latch.armor;
-          e.dead = latch.dead;
-          e.in_vehicle = latch.in_vehicle;
-          e.crouching = latch.crouching;
+          if (body_missing) {
+            e.armor = latch.armor;
+            e.dead = latch.dead;
+            e.in_vehicle = latch.in_vehicle;
+            e.crouching = latch.crouching;
+          }
           if (e.hp < 0 && latch.hp >= 0) { e.hp = latch.hp; e.maxhp = latch.maxhp; }
-          if (e.skel_count <= 1 && latch.skel_count > 1) {
+          if (e.skel_count <= 1 && latch.skel_count > 0) {
             e.skel_count = latch.skel_count;
             for (uint16_t j = 0; j < latch.skel_count; ++j) {
               e.skel_x[j] = latch.skel_x[j];
@@ -7577,14 +7596,24 @@ static void esp_worker(Ctx* ui) {
                  role_hist[5], role_hist[6], role_hist[7]);
         // A skewed basis shows up as boxes that are fine dead ahead and drift
         // off to the sides, because the x/y split of a world offset is wrong.
-        log_line("[basis] |fwd|=%.3f |right|=%.3f |up|=%.3f fwd.right=%.3f "
+        log_line("[basis] |fwd|=%.3f |right|=%.3f |up|=%.3f up.y=%.2f fwd.right=%.3f "
                  "fwd.up=%.3f right.up=%.3f\n",
-                 static_cast<double>(std::sqrt(cfwd.x * cfwd.x + cfwd.y * cfwd.y + cfwd.z * cfwd.z)),
-                 static_cast<double>(std::sqrt(cright.x * cright.x + cright.y * cright.y + cright.z * cright.z)),
-                 static_cast<double>(std::sqrt(cup.x * cup.x + cup.y * cup.y + cup.z * cup.z)),
-                 static_cast<double>(cfwd.x * cright.x + cfwd.y * cright.y + cfwd.z * cright.z),
-                 static_cast<double>(cfwd.x * cup.x + cfwd.y * cup.y + cfwd.z * cup.z),
-                 static_cast<double>(cright.x * cup.x + cright.y * cup.y + cright.z * cup.z));
+                 // The basis the boxes were actually drawn with, not the raw
+                 // camera read: these are the vectors the projection used.
+                 static_cast<double>(std::sqrt(view.fwd.x * view.fwd.x + view.fwd.y * view.fwd.y +
+                                               view.fwd.z * view.fwd.z)),
+                 static_cast<double>(std::sqrt(view.right.x * view.right.x +
+                                               view.right.y * view.right.y +
+                                               view.right.z * view.right.z)),
+                 static_cast<double>(std::sqrt(view.up.x * view.up.x + view.up.y * view.up.y +
+                                               view.up.z * view.up.z)),
+                 static_cast<double>(view.up.y),
+                 static_cast<double>(view.fwd.x * view.right.x + view.fwd.y * view.right.y +
+                                     view.fwd.z * view.right.z),
+                 static_cast<double>(view.fwd.x * view.up.x + view.fwd.y * view.up.y +
+                                     view.fwd.z * view.up.z),
+                 static_cast<double>(view.right.x * view.up.x + view.right.y * view.up.y +
+                                     view.right.z * view.up.z));
         log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
                  "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
                  static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
@@ -7823,6 +7852,27 @@ static void esp_worker(Ctx* ui) {
             aim_state.carry_x -= static_cast<float>(in.mi.dx);
             aim_state.carry_y -= static_cast<float>(in.mi.dy);
             if (in.mi.dx || in.mi.dy) SendInput(1, &in, sizeof(INPUT));
+            // "the aim does not aim, it walks off the target" is otherwise
+            // impossible to tell apart from "the target point is wrong": this
+            // line carries the pixel the aim is chasing, the pixel it is at, and
+            // the move it actually sent.
+            {
+              static ULONGLONG aim_log_last = 0;
+              if (work.diag_log && (!aim_log_last || aim_now - aim_log_last >= 1500)) {
+                aim_log_last = aim_now;
+                log_line("[aim] target=%d%s want=(%.0f,%.0f) chase=(%.0f,%.0f) "
+                         "cross=(%.0f,%.0f) err=(%.1f,%.1f) step=(%ld,%ld) smooth=%.1f "
+                         "bones=%d pick=%d\n",
+                         target_id, target ? "" : " (car)", static_cast<double>(want_x),
+                         static_cast<double>(want_y), static_cast<double>(aim_state.aim_x),
+                         static_cast<double>(aim_state.aim_y), static_cast<double>(cx),
+                         static_cast<double>(cy), static_cast<double>(err_x),
+                         static_cast<double>(err_y), static_cast<long>(in.mi.dx),
+                         static_cast<long>(in.mi.dy), static_cast<double>(smooth),
+                         target ? static_cast<int>(target->bone_count) : 0,
+                         target ? static_cast<int>(target->point_pick) : -1);
+              }
+            }
           }
         }
       }
