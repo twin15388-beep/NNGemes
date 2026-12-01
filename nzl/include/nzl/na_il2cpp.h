@@ -946,6 +946,208 @@ static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
     return found;
 }
 
+/* ---- FieldInfo: chain offsets by name, not by dump ---------------------
+ *
+ * After a patch the class pointers are not the only thing that moves: the
+ * chain offsets (Game.GameModel, GameModel.Battle, BattleEntitiesModel._models,
+ * ...) are field offsets of those same classes, and every one of them can be
+ * read from the binary instead of from an Il2CppDumper dump that predates the
+ * patch.
+ *
+ * Il2CppClass::fields points at a FieldInfo array; FieldInfo holds `name` and,
+ * in metadata v27+, `offset`. Two more exported getters give both offsets:
+ *
+ *   il2cpp_field_get_name(field)    -> field->name
+ *   il2cpp_field_get_offset(field)  -> field->offset
+ *
+ * The array offset inside Il2CppClass and sizeof(FieldInfo) are not exported,
+ * so they are probed: a candidate pair is accepted only when the entries it
+ * produces really are printable, distinct field names with plausible offsets.
+ */
+
+#define NA_IL2CPP_MAX_FIELDS 128u
+
+typedef struct na_il2cpp_fieldinfo {
+    NA_U32 name_off;          /* FieldInfo::name   */
+    NA_U32 offset_off;        /* FieldInfo::offset */
+    NA_U32 stride;            /* sizeof(FieldInfo) */
+    NA_U32 class_fields_off;  /* Il2CppClass::fields */
+    NA_U8 name_evidence;
+    NA_U8 offset_evidence;
+    NA_U8 stride_evidence;
+} na_il2cpp_fieldinfo;
+
+typedef struct na_il2cpp_field {
+    char name[NA_IL2CPP_MAX_NAME];
+    NA_I32 offset;
+} na_il2cpp_field;
+
+/* Reads one FieldInfo: its name string and its offset. */
+static inline int na_il2cpp_read_field(na_il2cpp_read_fn read, void* ctx, NA_U64 field_va,
+                                       const na_il2cpp_fieldinfo* fi, na_il2cpp_field* out)
+{
+    NA_U8 raw[4];
+    if (!read || !fi || !out || !field_va) return 0;
+    out->name[0] = '\0';
+    out->offset = 0;
+    if (!na_il2cpp_read_name_field(read, ctx, field_va, fi->name_off, out->name,
+                                   sizeof(out->name)))
+        return 0;
+    if (fi->offset_off) {
+        if (!read(ctx, field_va + fi->offset_off, raw, sizeof(raw))) return 0;
+        out->offset = (NA_I32)na_il2cpp_u32(raw);
+    }
+    return 1;
+}
+
+/* Measures FieldInfo::name and FieldInfo::offset from the two exported getters.
+ * Returns how many were decoded (0..2); unmeasured values stay zero and the
+ * array probe will fill them in when it can. */
+static inline NA_U32 na_il2cpp_measure_fieldinfo(na_il2cpp_read_fn read, void* ctx,
+                                                 NA_U64 ga, const na_il2cpp_pe* pe,
+                                                 na_il2cpp_fieldinfo* fi)
+{
+    NA_U32 got = 0;
+    NA_U64 stub = 0;
+    if (!read || !pe || !fi) return 0;
+    fi->name_off = 0;
+    fi->offset_off = 0;
+    fi->stride = 0;
+    fi->class_fields_off = 0;
+    fi->name_evidence = NA_IL2CPP_EV_NONE;
+    fi->offset_evidence = NA_IL2CPP_EV_NONE;
+    fi->stride_evidence = NA_IL2CPP_EV_NONE;
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_field_get_name", &fi->name_off,
+                               &stub)) {
+        fi->name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+        ++got;
+    }
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_field_get_offset", &fi->offset_off,
+                               &stub) &&
+        fi->offset_off < 0x40u) {
+        fi->offset_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+        ++got;
+    } else {
+        fi->offset_off = 0;
+    }
+    return got;
+}
+
+/* Discovers Il2CppClass::fields and sizeof(FieldInfo) on `klass`, verifying
+ * every candidate against the field names it produces: at least six of the
+ * first eight entries must be printable, distinct names. Bounded to
+ * 12 array offsets x 7 strides x 3 name offsets, and it stops at the first
+ * pair that passes. */
+static inline int na_il2cpp_probe_field_array(na_il2cpp_read_fn read, void* ctx,
+                                              NA_U64 klass, na_il2cpp_fieldinfo* fi,
+                                              char* why, NA_U32 why_len)
+{
+    static const NA_U32 k_array_offs[] = {0x28u, 0x30u, 0x20u, 0x38u, 0x40u, 0x48u,
+                                          0x50u, 0x58u, 0x60u, 0x18u, 0x68u, 0x70u};
+    static const NA_U32 k_strides[] = {0x20u, 0x18u, 0x28u, 0x10u, 0x30u, 0x38u, 0x40u};
+    static const NA_U32 k_name_offs[] = {0x00u, 0x08u, 0x10u};
+    NA_U32 a, s, n, k;
+    NA_U8 raw[8];
+
+    if (why && why_len) why[0] = '\0';
+    if (!read || !fi || !klass) return 0;
+    for (a = 0; a < sizeof(k_array_offs) / sizeof(k_array_offs[0]); ++a) {
+        NA_U64 array_va;
+        if (!read(ctx, klass + k_array_offs[a], raw, sizeof(raw))) continue;
+        array_va = na_il2cpp_u64(raw);
+        if (!na_il2cpp_heap_ptr(array_va)) continue;
+        for (s = 0; s < sizeof(k_strides) / sizeof(k_strides[0]); ++s) {
+            for (n = 0; n < sizeof(k_name_offs) / sizeof(k_name_offs[0]); ++n) {
+                const NA_U32 name_off = k_name_offs[n];
+                char seen[8][NA_IL2CPP_MAX_NAME];
+                NA_U32 printable = 0, unique = 0, i, j;
+                if (fi->name_evidence == NA_IL2CPP_EV_EXPORT_DECODE &&
+                    name_off != fi->name_off)
+                    continue;   /* a decoded name offset is authoritative */
+                for (i = 0; i < 8; ++i) {
+                    char text[NA_IL2CPP_MAX_NAME];
+                    seen[i][0] = '\0';
+                    if (!na_il2cpp_read_name_field(read, ctx,
+                                                   array_va + (NA_U64)i * k_strides[s],
+                                                   name_off, text, sizeof(text)))
+                        continue;
+                    ++printable;
+                    na_il2cpp_str_set(seen[i], sizeof(seen[i]), text);
+                }
+                if (printable < 6u) continue;
+                /* Six *distinct* names: a wrong stride can land on the same
+                 * readable string twice and would otherwise pass. */
+                for (i = 0; i < 8; ++i) {
+                    NA_U32 dup = 0;
+                    if (!seen[i][0]) continue;
+                    for (j = 0; j < i; ++j)
+                        if (seen[j][0] && na_il2cpp_streq(seen[j], seen[i])) dup = 1;
+                    if (!dup) ++unique;
+                }
+                if (unique < 6u) continue;
+                fi->class_fields_off = k_array_offs[a];
+                fi->stride = k_strides[s];
+                if (fi->name_evidence != NA_IL2CPP_EV_EXPORT_DECODE)
+                    fi->name_evidence = NA_IL2CPP_EV_PROBE;
+                fi->name_off = name_off;
+                fi->stride_evidence = NA_IL2CPP_EV_PROBE;
+                /* The offset field is validated the same way once the array is
+                 * known: every entry must answer with a small non-negative
+                 * offset. */
+                if (fi->offset_evidence != NA_IL2CPP_EV_EXPORT_DECODE) {
+                    static const NA_U32 k_offset_offs[] = {0x18u, 0x1Cu, 0x20u, 0x14u};
+                    for (k = 0; k < sizeof(k_offset_offs) / sizeof(k_offset_offs[0]); ++k) {
+                        NA_U32 good = 0, i2;
+                        for (i2 = 0; i2 < 6; ++i2) {
+                            NA_U8 off_raw[4];
+                            if (!read(ctx, array_va + (NA_U64)i2 * fi->stride +
+                                               k_offset_offs[k],
+                                      off_raw, sizeof(off_raw)))
+                                break;
+                            {
+                                const NA_I32 off = (NA_I32)na_il2cpp_u32(off_raw);
+                                if (off >= 0 && off < 0x10000) ++good;
+                            }
+                        }
+                        if (good >= 5u) {
+                            fi->offset_off = k_offset_offs[k];
+                            fi->offset_evidence = NA_IL2CPP_EV_PROBE;
+                            break;
+                        }
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    na_il2cpp_str_set(why, why_len, "fields: no (array, stride, name) candidate "
+                                    "produced six printable field names");
+    return 0;
+}
+
+/* Enumerates the fields of `klass` into `out` (names + offsets). Stops at the
+ * first entry that is not a printable name, at `cap`, or after NA_IL2CPP_MAX_FIELDS.
+ * Returns the number of fields written. */
+static inline NA_U32 na_il2cpp_dump_fields(na_il2cpp_read_fn read, void* ctx, NA_U64 klass,
+                                           const na_il2cpp_fieldinfo* fi,
+                                           na_il2cpp_field* out, NA_U32 cap)
+{
+    NA_U8 raw[8];
+    NA_U64 array_va;
+    NA_U32 i, cap_eff;
+    if (!read || !fi || !out || !cap || !klass) return 0;
+    if (!fi->class_fields_off || !fi->stride) return 0;
+    cap_eff = cap < NA_IL2CPP_MAX_FIELDS ? cap : NA_IL2CPP_MAX_FIELDS;
+    if (!read(ctx, klass + fi->class_fields_off, raw, sizeof(raw))) return 0;
+    array_va = na_il2cpp_u64(raw);
+    if (!na_il2cpp_heap_ptr(array_va)) return 0;
+    for (i = 0; i < cap_eff; ++i) {
+        if (!na_il2cpp_read_field(read, ctx, array_va + (NA_U64)i * fi->stride, fi, &out[i]))
+            break;
+    }
+    return i;
+}
+
 /* Finds the data slots that hold the given class pointers and returns each as
  * an image-relative RVA — the form game_profile.h stores. Only writable,
  * non-executable sections are walked (that is where `Il2CppClass* Foo_TypeInfo`

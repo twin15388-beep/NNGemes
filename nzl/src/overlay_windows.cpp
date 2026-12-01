@@ -36,6 +36,7 @@
 #include "nzl/chain.h"
 #include "nzl/na_klass.h"
 #include "nzl/na_il2cpp.h"
+#include "nzl/na_il2cpp_chain.h"
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/skeleton.h"
@@ -6786,6 +6787,14 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // Il2CppClass::name from +0x10 to +0x18 is discovered, not guessed. Returns how
 // many of the profile classes were anchored; the caller still requires the
 // three essential ones (Game, BattleEntitiesModel, WorldEntitiesModel).
+// FieldInfo layout measured once per session by anchor_classes(), reused by
+// retune_chain() below. Zero when the measurement failed, which is exactly the
+// gate retune_chain checks.
+static na_il2cpp_pe g_il2cpp_pe{};
+static na_il2cpp_fieldinfo g_il2cpp_fields{};
+static NA_U32 g_il2cpp_name_off = 0;
+static bool g_il2cpp_ready = false;
+
 static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
                              const nzl::game_profile::GameProfile& profile,
                              uint32_t& class_name_offset, uint64_t klass[7]) {
@@ -6866,6 +6875,39 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
     log_line("[il2cpp] %s klass=0x%llX\n", names[i],
              static_cast<unsigned long long>(anchored[i]));
   }
+  // FieldInfo layout for this build: two exported getters plus one probe of the
+  // class header. Everything the chain needs later is derived from these, so a
+  // patch that moves Il2CppClass::fields or sizeof(FieldInfo) does not silently
+  // produce garbage offsets.
+  if (found && klass[0]) {
+    na_il2cpp_fieldinfo fi{};
+    const NA_U32 got = na_il2cpp_measure_fieldinfo(read, &read_ctx, ga, &pe, &fi);
+    char field_why[192] = {0};
+    if (na_il2cpp_probe_field_array(read, &read_ctx, klass[0], &fi, field_why,
+                                    sizeof(field_why))) {
+      g_il2cpp_pe = pe;
+      g_il2cpp_fields = fi;
+      g_il2cpp_ready = true;
+      log_line("[field] getters %u/2 name=+0x%X offset=+0x%X; klass->fields=+0x%X "
+               "sizeof(FieldInfo)=0x%X\n",
+               static_cast<unsigned>(got), static_cast<unsigned>(fi.name_off),
+               static_cast<unsigned>(fi.offset_off),
+               static_cast<unsigned>(fi.class_fields_off),
+               static_cast<unsigned>(fi.stride));
+      na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+      const NA_U32 dumped = na_il2cpp_dump_fields(read, &read_ctx, klass[0], &fi, fields,
+                                                  NA_IL2CPP_MAX_FIELDS);
+      log_line("[field] %s: %u fields", names[0], static_cast<unsigned>(dumped));
+      for (NA_U32 f = 0; f < dumped && f < 16u; ++f)
+        log_line(" %s=+0x%X", fields[f].name, static_cast<unsigned>(fields[f].offset));
+      log_line("\n");
+    } else {
+      log_line("[field] field array not found: %s (chain stays on the profile "
+               "offsets)\n", field_why);
+    }
+    if (il2cpp.class_name_evidence != NA_IL2CPP_EV_NONE)
+      g_il2cpp_name_off = il2cpp.class_name_off;
+  }
   // The name offset the rest of the overlay validates against must be the one
   // measured here; a build that moved it would otherwise fail every later
   // class check.
@@ -6904,6 +6946,71 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
   if (found < count) log_line("[il2cpp] anchor partial: %u of %zu (%s)\n",
                               static_cast<unsigned>(found), count, why);
   return found;
+}
+
+
+// Rebuild the chain offsets from the live object graph after a patch.
+//
+// Every hop is confirmed by the class pointer of its target, so a wrong field
+// cannot be picked: Game's field that points at a GameModel object is Game.GameModel
+// whatever that field's offset became. Only hops that resolve are written; the
+// profile value stays for the rest. Returns the number of stages resolved.
+static size_t retune_chain(nzl::IMemory& mem, uint64_t game_obj, const uint64_t klass[7],
+                           nzl::Offsets& off) {
+  if (!g_il2cpp_ready || !game_obj) return 0;
+  struct ReadCtx { const nzl::IMemory* mem; };
+  ReadCtx read_ctx{&mem};
+  const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!ctx || !out) return 0;
+    return static_cast<ReadCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+  };
+  na_chain_klasses k{};
+  k.game = klass[0];
+  k.game_model = klass[1];
+  k.battle_model = klass[2];
+  k.battle_entities = klass[3];
+  k.world_entities = klass[4];
+  k.camera_model = klass[5];
+  k.character = klass[6];
+  na_chain_dict dict{};
+  dict.entries_off = off.dict_entries;
+  dict.count_off = off.dict_count;
+  dict.array_length_off = off.array_length;
+  dict.array_data_off = off.array_data;
+  dict.entry_stride = off.dict_stride;
+  dict.entry_value_off = off.dict_value;
+
+  na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+  na_chain_result r{};
+  char why[192] = {0};
+  const NA_U32 resolved = na_chain_resolve(read, &read_ctx, game_obj, &k, g_il2cpp_name_off,
+                                           &dict, &g_il2cpp_fields, fields,
+                                           NA_IL2CPP_MAX_FIELDS, &r, why, sizeof(why));
+  static const char* const kStageNames[NA_CHAIN_STAGES] = {
+      "Game.GameModel", "GameModel._battleModel", "BattleModel.BattleEntitiesModel",
+      "BattleEntitiesModel._worldEntitiesModel", "WorldEntitiesModel._characters",
+      "BattleModel.BattleCameraModel", "BattleEntitiesModel._models"};
+  const uint32_t targets[NA_CHAIN_STAGES] = {1u << NA_CHAIN_GAME_GAME_MODEL,
+                                             1u << NA_CHAIN_GAME_MODEL_BATTLE,
+                                             1u << NA_CHAIN_BATTLE_ENTITIES,
+                                             1u << NA_CHAIN_BATTLE_WORLD,
+                                             1u << NA_CHAIN_WORLD_CHARACTERS,
+                                             1u << NA_CHAIN_BATTLE_CAMERA,
+                                             1u << NA_CHAIN_BATTLE_MODELS};
+  uint32_t* const slots[NA_CHAIN_STAGES] = {&off.game_model, &off.game_battle,
+                                            &off.battle_entities, &off.battle_world,
+                                            &off.wem_battle_chars, &off.battle_camera,
+                                            &off.battle_entities_models};
+  for (size_t i = 0; i < NA_CHAIN_STAGES; ++i) {
+    if (!(resolved & targets[i])) continue;
+    const uint32_t was = *slots[i];
+    *slots[i] = static_cast<uint32_t>(r.offset[i]);
+    log_line("[chain] %-30s = +0x%X via field \"%s\" (profile %s0x%X)\n", kStageNames[i],
+             static_cast<unsigned>(r.offset[i]), r.field[i],
+             was == static_cast<uint32_t>(r.offset[i]) ? "" : "says ", was);
+  }
+  if (resolved != 0xFFu) log_line("[chain] retune partial: %s\n", why);
+  return static_cast<size_t>(resolved);
 }
 
 // The game patches itself and every RVA in the profile moves at once: on
@@ -7194,6 +7301,9 @@ static void esp_worker(Ctx* ui) {
   // Reset with the rest of the identity state, so a second game version in the
   // same session gets its own attempt.
   bool classes_relocated = false;
+  // Chain offsets re-derived from the live object graph once per session (see
+  // retune_chain); a new match can move them again, so it resets with game_obj.
+  bool chain_tuned = false;
   uint64_t ga = 0, klass[7] = {}, game_obj = 0;
   const char* failed_class = nullptr;
   nzl::Offsets off(profile);
@@ -7385,6 +7495,7 @@ static void esp_worker(Ctx* ui) {
       }
     }
     if (!game_obj) {
+      chain_tuned = false;
       set_runtime(ui, pid, false, "Profile classes OK - waiting for an active match", true);
       game_obj = find_live_game(*mem, pid, ga, klass, off, ui);
       if (!game_obj) {
@@ -7394,6 +7505,20 @@ static void esp_worker(Ctx* ui) {
       }
     }
     chain = nzl::resolve_chain_from_game(*mem, game_obj, off);
+    // After a patch the class pointers can be right while the chain offsets are
+    // not: read_dict/the class matches then fail on a correct Game object. One
+    // retune per session walks the real object graph and rewrites the offsets
+    // whose target class proves them.
+    if ((!chain.ok || !chain_classes_match(*mem, chain, klass) ||
+         !nzl::read_dict(*mem, chain.dict, off)) && !chain_tuned) {
+      chain_tuned = true;
+      const size_t staged = retune_chain(*mem, game_obj, klass, off);
+      if (staged) {
+        chain = nzl::resolve_chain_from_game(*mem, game_obj, off);
+        log_line("[chain] retried with %zu measured stage(s): stage=%s\n", staged,
+                 chain.stage.c_str());
+      }
+    }
     if (!chain.ok || !chain_classes_match(*mem, chain, klass) ||
         !nzl::read_dict(*mem, chain.dict, off)) {
       game_obj = 0; player_cache = {};

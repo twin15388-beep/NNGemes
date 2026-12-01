@@ -14,6 +14,7 @@ rem    .\NZL.bat load         map the driver, before starting the game
 rem    .\NZL.bat crash        BSOD dumps and bugcheck codes
 rem    .\NZL.bat clean        clean the working folder (dry run by default)
 rem    .\NZL.bat update       pull the repo when "local changes" blocks it
+rem    .\NZL.bat fix          game updated: pull + build + probe + nzl_paste.txt
 rem  From any folder: PowerShell needs '& "D:\NZL Rob run\NZL.bat" overlay',
 rem  cmd.exe is happy with the bare quoted path.
 rem
@@ -21,7 +22,7 @@ rem    .\NZL.bat play         open the game through Steam, then the overlay
 rem    .\NZL.bat one          build the single shareable file (NZL-Studio.bat)
 rem    NZL-START.bat           the same as NZL-MENU.bat: an interactive menu
 rem
-rem  Tools: doctor overlay probe report build load crash dump package collect analyze update clean
+rem  Tools: doctor overlay probe report build load crash dump package collect analyze update fix clean
 rem  Everything runs as tools\NZL-<name>.ps1 next to this file (so 'doctor'
 rem  runs tools\NZL-Doctor.ps1). Extra
 rem  arguments are passed through: NZL.bat report -NoZip
@@ -50,6 +51,9 @@ if /i "%TOOL%"=="analyze" set "PS1=%ROOT%tools\NZL-AnalyzeDump.ps1"
 rem repin: the game patched itself and GameAssembly.dll no longer matches the
 rem fingerprint in game_profile.h - this re-records size + SHA-256.
 if /i "%TOOL%"=="repin" set "PS1=%ROOT%tools\NZL-Repin.ps1"
+rem fix: game updated - pull, build, probe, and collect the [il2cpp] / [field] /
+rem [chain] lines into nzl_paste.txt. This is the "one command after a patch".
+if /i "%TOOL%"=="fix" set "PS1=%ROOT%tools\NZL-Fix.ps1"
 if not exist "%PS1%" goto unknown
 
 rem The scripts locate the project through $PSScriptRoot, so the caller's
@@ -83,7 +87,7 @@ echo [NZL] No such tool: %TOOL%
 echo [NZL] Looked for: %PS1%
 echo.
 echo   Verbs:
-echo     doctor build load overlay probe report crash dump collect package analyze repin update clean
+echo     doctor build load overlay probe report crash dump collect package analyze repin update fix clean
 echo.
 echo   Files in tools\:
 for %%F in ("%ROOT%tools\NZL-*.ps1") do echo     %%~nF

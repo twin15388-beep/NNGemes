@@ -4675,3 +4675,111 @@ il2cpp_domain_get()                   -> s_domain               (глобал, r
 
 Если `[il2cpp] anchor incomplete` — в `nzl_overlay.txt` будет строка
 `[il2cpp] <Класс> NOT anchored` и причина, плюс откат на скан образа.
+
+## Раунд 18: апдейт игры - смещения полей тоже измеряются, `NZL.bat fix`
+
+### Что пришло в запросе
+
+Владелец прислал листинг рабочей папки `D:\NZL Rob run v2\` (в списке - старые
+артефакты `build-nzl\Release\*.exe`, `nzl_report_20261201-*.txt`, `NZL-Studio.exe`)
+и сказал, что вышел апдейт и нужны фиксы + сборка. **Содержимое новых логов в этой
+сессии не передано** (ни `nzl_probe.txt`, ни `nzl_overlay.txt`, ни отчётов), поэтому
+ничего привязанного к новому билду здесь измерить нельзя. Сделано то, что от
+апдейта защищает код, а не гадание: все оставшиеся build-specific числа теперь
+либо измеряются в живом процессе, либо печатаются с именем поля.
+
+### Почему раунда 17 было мало
+
+Якоря IL2CPP (`na_il2cpp.h`) находят **указатели на классы**. Но цепочка
+`Game+0x28 -> GameModel+0xD8 -> BattleModel+...` состоит из **смещений полей**, и
+они уезжают при патче ровно так же. Искать их перебором бессмысленно: у класса
+десятки полей, и «похожий на указатель» - не критерий.
+
+### Сделано
+
+1. **`na_il2cpp.h`: FieldInfo.** Два экспорта IL2CPP -
+   `il2cpp_field_get_name` и `il2cpp_field_get_offset` - дают раскладку
+   `FieldInfo` (`name`, `offset`) для этого билда. Смещение массива полей в
+   `Il2CppClass` и `sizeof(FieldInfo)` не экспортируются, поэтому они
+   подбираются и **проверяются именами**: пара `(array, stride, name)` годится
+   только если 8 первых записей дают минимум 6 печатаемых и различных имён.
+   Дальше `na_il2cpp_dump_fields()` выдаёт `имя = +0xNN` по каждому классу.
+2. **`nzl/include/nzl/na_il2cpp_chain.h` (новый).** Цепочка собирается по
+   идентичности классов, а не по числам из дампа:
+
+   ```
+   Game          --поле--> объект, у которого klass == GameModel
+   GameModel     --поле--> объект, у которого klass == BattleModel
+   BattleModel   --поле--> объект, у которого klass == BattleEntitiesModel
+   BattleEntitiesModel --поле--> объект, у которого klass == WorldEntitiesModel
+   WorldEntitiesModel  --поле--> Dictionary, у которой первый value - BattleCharacterModel
+   BattleModel   --поле--> объект, у которого klass == BattleCameraModel
+   BattleEntitiesModel --поле--> Dictionary, у которой первый value - BattleCharacterModel
+   ```
+
+   Каждый переход подтверждён указателем на класс цели; словарь - по имени
+   класса (`Dictionary`2`) и по классу значения в первой записи. Печатается
+   вместе с **именем поля**, из которого взят: `[chain] Game.GameModel = +0x28
+   via field "GameModel"`.
+3. **`overlay_windows.cpp`.** `anchor_classes()` дополнительно измеряет
+   `FieldInfo` и раскладку полей; новый `retune_chain()` вызывается один раз за
+   сессию, если цепочка/словарь не прошли валидацию на найденном объекте `Game`,
+   и подменяет `off.game_model`, `off.game_battle`, `off.battle_entities`,
+   `off.battle_world`, `off.wem_battle_chars`, `off.battle_camera`,
+   `off.battle_entities_models` измеренными значениями. Что не подтвердилось -
+   остаётся профильным.
+4. **`probe_windows.cpp`.** Блок `[field]`: строка `name=+0xNN` по каждому из
+   семи классов (до 24 полей). Блок `[chain]`: результат `na_chain_resolve` на
+   живом объекте `Game`.
+5. **`tools/NZL-Fix.ps1` + `NZL.bat fix`.** Одна команда после апдейта:
+   `git pull --ff-only` -> `NZL-BuildAll.ps1` -> probe (если драйвер и игра на
+   месте) -> сбор строк `[il2cpp]`, `[field]`, `[chain]`, `[profile]`, `[klass]`,
+   `[root]`, `[classes]` в `nzl_paste.txt` и их печать.
+
+### Тесты
+
+`nzl/tests/test_il2cpp.cpp` расширен до **159 проверок**: измерение
+`FieldInfo`-геттеров, подбор `klass->fields` / `sizeof(FieldInfo)` с отказом на
+классе без массива полей, дамп полей (`GameModel` = +0x28), полная цепочка из
+семи переходов на синтетическом графе объектов (включая словарь с проверкой
+класса значения) и обрыв цепочки на середине с названной стадией.
+
+### Измерено в этой сессии (Linux sandbox)
+
+- `cmake -S nzl -B /tmp/nzlb -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release` -> exit 0
+- `cmake --build /tmp/nzlb -j 4` -> exit 0
+- `ctest` -> 6/6 наборов прошли, `nzl_il2cpp_tests` = 159 проверок, 0 падений
+  (отдельно под ASan+UBSan - чисто)
+- `sh nzl/driver/check_driver.sh` -> `DRIVER_SYNTAX_OK`, exit 0
+- `sh nzl/client/check_client.sh` -> `CLIENT_SYNTAX_OK`, exit 0
+- `tools/check_overlay_compile.sh` (zig-clang, x86_64-windows-gnu) ->
+  `OVERLAY_COMPILE_OK` (overlay, probe, studio, driver memory, client)
+- `tools/check_overlay_members.py` -> `OVERLAY_MEMBERS_OK`
+- `check_win_types.py`, `check_structs.py`, `check_overlay_options.py`,
+  `check_overlay_scopes.py`, `check_ps1.py`, `nzl/tests/check_wire_types.sh` - зелёные
+
+### Чего в этой сессии сделать нельзя
+
+- **Собрать `NZL-Studio.exe` / `nzl_overlay.exe` под Windows здесь нечем**: MSVC
+  и WDK в sandbox нет, а приложения и драйвер - Windows-only. Сборка для
+  владельца - `NZL.bat build` (или сразу `NZL.bat fix`), это тот же CMake-проект.
+- **Живой билд после апдейта не измерялся**: ни `[il2cpp]`, ни `[field]`, ни
+  `[chain]` строк из нового процесса не поступало.
+
+### Что прислать после апдейта
+
+```
+& "D:\NZL Rob run v2\NZL.bat" fix
+```
+
+и затем файл `D:\NZL Rob run v2\nzl_paste.txt`. В нём будет:
+
+- `[il2cpp] exports N/5` и `[il2cpp] layout: ...` - какие экспорты и с каким
+  evidence найдены;
+- `[il2cpp] paste: Game=0x... ...` - новые RVA слотов для `game_profile.h`;
+- `[field] <Класс> field=+0x.. ...` - новые смещения полей;
+- `[chain] <Стадия> = +0x.. via field "..."` - что реально подтвердилось в живом
+  объекте (это и есть готовые смещения цепочки).
+
+По этим строкам правятся `game_profile.h` (RVA) и профиль цепочки; больше ничего
+вручную искать не нужно.

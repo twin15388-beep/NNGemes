@@ -20,6 +20,7 @@
  * prints exactly which step failed when it does not.
  */
 #include "nzl/na_il2cpp.h"
+#include "nzl/na_il2cpp_chain.h"
 
 #include <cstdio>
 #include <cstring>
@@ -131,7 +132,18 @@ constexpr NA_U32 kKlassOff = 0x10000;
 constexpr NA_U32 kKlassStride = 0x100;
 constexpr NA_U32 kNamesOff = 0x30000;
 constexpr NA_U32 kDomainGlobalRva = kDataRva + 0x100;
+/* Ill2CppClass::fields arrived as a probe target, not as a profile value, so the
+ * tests build a class layout the probe has to discover: fields array at
+ * klass+0x28, sizeof(FieldInfo) 0x20, name at +0x00, offset int32 at +0x18. */
+constexpr NA_U32 kKlassFieldsOff = 0x28;
+constexpr NA_U32 kFieldStride = 0x20;
+constexpr NA_U32 kFieldNameOff = 0x00;
+constexpr NA_U32 kFieldOffsetOff = 0x18;
+constexpr NA_U32 kFieldArraysOff = 0x24000;
+constexpr NA_U32 kObjectsOff = 0x21000;
 constexpr NA_U32 kSlotsRva = kDataRva + 0x200;
+/* Five IL2CPP type getters plus the two FieldInfo getters. */
+constexpr NA_U32 kExportCount = 7;
 
 struct Layout {
   NA_U32 class_name_off = 0x10;
@@ -147,6 +159,7 @@ struct Layout {
   /* When set, the image declares this type count instead of the real one. */
   NA_U32 declared_count = 0;
   bool break_count_export = false;
+  bool break_field_name_export = false;
   bool thunk_exports = false;
   bool strip_exports = false;
   bool break_class_name_export = false;
@@ -173,7 +186,7 @@ struct World {
   std::map<std::string, NA_U64> slot;    /* class name -> expected slot RVA */
   NA_U64 domain_va = 0;
   NA_U64 image_va = 0;
-  NA_U32 stub_rva[5] = {0, 0, 0, 0, 0};
+  NA_U32 stub_rva[kExportCount] = {0};
 };
 
 void build_world(World& w) {
@@ -310,19 +323,20 @@ void build_world(World& w) {
   wstr(image, dll_name, "GameAssembly.dll");
   w32(image, dir + 12, dll_name);
   w32(image, dir + 16, 1);               /* OrdinalBase */
-  w32(image, dir + 20, 5);               /* NumberOfFunctions */
-  w32(image, dir + 24, 5);               /* NumberOfNames */
+  w32(image, dir + 20, kExportCount);    /* NumberOfFunctions */
+  w32(image, dir + 24, kExportCount);    /* NumberOfNames */
   w32(image, dir + 28, funcs);
   w32(image, dir + 32, names);
   w32(image, dir + 36, ords);
 
   /* ---- getter stubs ------------------------------------------------- */
-  const char* export_names[5] = {"il2cpp_class_get_name", "il2cpp_image_get_name",
-                                 "il2cpp_image_get_class", "il2cpp_image_get_class_count",
-                                 "il2cpp_domain_get"};
+  const char* export_names[kExportCount] = {
+      "il2cpp_class_get_name", "il2cpp_image_get_name", "il2cpp_image_get_class",
+      "il2cpp_image_get_class_count", "il2cpp_domain_get", "il2cpp_field_get_name",
+      "il2cpp_field_get_offset"};
   NA_U32 cursor = kTextRva + 0x1000;
   NA_U32 str_cursor = strtab;
-  for (NA_U32 i = 0; i < 5; ++i) {
+  for (NA_U32 i = 0; i < kExportCount; ++i) {
     w32(image, names + i * 4u, str_cursor);
     wstr(image, str_cursor, export_names[i]);
     str_cursor += (NA_U32)std::strlen(export_names[i]) + 1u;
@@ -424,10 +438,30 @@ void build_world(World& w) {
     emit(rva, code, 8);
   }
 
+  /* il2cpp_field_get_name: mov rax,[rcx+N]; ret */
+  {
+    if (L.break_field_name_export) {
+      code[0] = 0x31;
+      code[1] = 0xC0;
+      code[2] = 0xC3;
+      emit(w.stub_rva[5], code, 3);
+    } else {
+      emit(w.stub_rva[5], code, mov_field(kFieldNameOff, code));
+    }
+  }
+  /* il2cpp_field_get_offset: mov eax,[rcx+N]; ret */
+  {
+    code[0] = 0x8B;
+    code[1] = 0x41;
+    code[2] = (NA_U8)kFieldOffsetOff;
+    code[3] = 0xC3;
+    emit(w.stub_rva[6], code, 4);
+  }
+
   /* The functions array points at the stubs, or at E9 thunks to them. */
   if (L.thunk_exports) {
-    NA_U32 thunk_rva = kTextRva + 0x1E00;
-    for (NA_U32 i = 0; i < 5; ++i) {
+    NA_U32 thunk_rva = kTextRva + 0x1D00;
+    for (NA_U32 i = 0; i < kExportCount; ++i) {
       const NA_U64 from = kImageBase + thunk_rva;
       const NA_U64 to = kImageBase + w.stub_rva[i];
       const NA_U32 rel = (NA_U32)(NA_I32)(NA_I64_T)((NA_I64_T)(to - (from + 5u)));
@@ -439,8 +473,165 @@ void build_world(World& w) {
       thunk_rva += 0x10;
     }
   } else {
-    for (NA_U32 i = 0; i < 5; ++i) w32(image, funcs + i * 4u, w.stub_rva[i]);
+    for (NA_U32 i = 0; i < kExportCount; ++i) w32(image, funcs + i * 4u, w.stub_rva[i]);
   }
+}
+
+
+/* ---- fields and the object graph -------------------------------------- */
+
+struct FieldSpec {
+  const char* name;
+  NA_I32 offset;
+};
+
+/* Field names per class. Each class needs six distinct printable names for the
+ * probe to accept its field array, which is exactly the validation being
+ * tested; the interesting field is not necessarily the first one. */
+const FieldSpec kGameFields[] = {{"Instance", 0x10}, {"GameModel", 0x28},
+                                 {"_player", 0x30}, {"_world", 0x38},
+                                 {"MatchState", 0x40}, {"_timer", 0x48}};
+const FieldSpec kGameModelFields[] = {{"_battleModel", 0xD8}, {"_lobby", 0x20},
+                                      {"_ui", 0x30},  {"_audio", 0x40},
+                                      {"_settings", 0x50}, {"_match", 0x60}};
+const FieldSpec kBattleModelFields[] = {{"_camera", 0x10}, {"_entities", 0x40},
+                                        {"_state", 0x50},  {"_round", 0x58},
+                                        {"_timer", 0x60},  {"_score", 0x68}};
+const FieldSpec kBattleEntitiesFields[] = {{"_worldEntitiesModel", 0x18},
+                                           {"_models", 0x50}, {"_count", 0x60},
+                                           {"_nextId", 0x64}, {"_grid", 0x70},
+                                           {"_events", 0x78}};
+const FieldSpec kWorldEntitiesFields[] = {{"_battleCharacters", 0x18}, {"_props", 0x30},
+                                          {"_cars", 0x38}, {"_loot", 0x40},
+                                          {"_npcs", 0x48}, {"_doors", 0x50}};
+const FieldSpec kCameraFields[] = {{"_transform", 0x10}, {"_fov", 0x20},
+                                   {"_matrix", 0x30}, {"_near", 0x40},
+                                   {"_far", 0x48}, {"_mode", 0x4C}};
+const FieldSpec kCharacterFields[] = {{"_id", 0x10}, {"_transform", 0x18},
+                                      {"_health", 0x20}, {"_armor", 0x28},
+                                      {"_team", 0x30}, {"_dead", 0x38}};
+
+constexpr NA_U32 kFieldSpecCount = 6;
+
+struct Graph {
+  NA_U64 game_klass = 0, game_model_klass = 0, battle_model_klass = 0;
+  NA_U64 battle_entities_klass = 0, world_entities_klass = 0;
+  NA_U64 camera_klass = 0, character_klass = 0, dict_klass = 0;
+  NA_U64 game = 0, game_model = 0, battle_model = 0, battle_entities = 0;
+  NA_U64 world_entities = 0, camera = 0, roster = 0, entries = 0, entry = 0;
+  NA_U64 character = 0;
+};
+
+/* Interns a name string in the heap's text pool and remembers where it went. */
+NA_U32 g_next_text = 0x34000;
+
+NA_U32 intern_text(NA_U8* heap, std::map<std::string, NA_U32>& cursor,
+                   const std::string& name) {
+  auto it = cursor.find(name);
+  if (it != cursor.end()) return it->second;
+  const NA_U32 off = g_next_text;
+  g_next_text += static_cast<NA_U32>(name.size()) + 1u;
+  wstr(heap, off, name.c_str());
+  cursor[name] = off;
+  return off;
+}
+
+/* Writes `spec` as a FieldInfo array at heap+kFieldArraysOff+slot*0x400 and
+ * points klass->fields at it. Eight entries, so the probe's "six distinct
+ * printable names" rule has something to work with. */
+void build_fields(NA_U8* heap, NA_U64 klass, NA_U32 slot, const FieldSpec* spec,
+                  NA_U32 spec_count, std::map<std::string, NA_U32>& cursor) {
+  const NA_U32 base = kFieldArraysOff + slot * 0x400;
+  for (NA_U32 i = 0; i < 8; ++i) {
+    const NA_U32 field_off = base + i * kFieldStride;
+    char filler[32];
+    std::string name;
+    if (i < spec_count) {
+      name = spec[i].name;
+    } else {
+      std::snprintf(filler, sizeof(filler), "filler%d", static_cast<int>(i));
+      name = filler;
+    }
+    const NA_U32 text_off = intern_text(heap, cursor, name);
+    w64(heap, field_off + kFieldNameOff, kHeapBase + text_off);
+    w32(heap, field_off + kFieldOffsetOff,
+        (NA_U32)(i < spec_count ? spec[i].offset : 0x100 + (NA_I32)i));
+  }
+  w64(heap, (NA_U32)(klass - kHeapBase) + kKlassFieldsOff, kHeapBase + base);
+}
+
+void build_object_graph(World& w, Graph& g, std::map<std::string, NA_U32>& cursor) {
+  NA_U8* heap = w.space.at(kHeapBase, kHeapSize);
+  g_next_text = 0x34000;
+  cursor.clear();
+  auto obj = [&](NA_U32 slot) { return kHeapBase + kObjectsOff + slot * 0x200; };
+
+  g.game_klass = w.klass["Game"];
+  g.game_model_klass = w.klass["GameModel"];
+  g.battle_model_klass = w.klass["BattleModel"];
+  g.battle_entities_klass = w.klass["BattleEntitiesModel"];
+  g.world_entities_klass = w.klass["WorldEntitiesModel"];
+  g.camera_klass = w.klass["BattleCameraModel"];
+  g.character_klass = w.klass["BattleCharacterModel"];
+
+  build_fields(heap, g.game_klass, 0, kGameFields, kFieldSpecCount, cursor);
+  build_fields(heap, g.game_model_klass, 1, kGameModelFields, kFieldSpecCount, cursor);
+  build_fields(heap, g.battle_model_klass, 2, kBattleModelFields, kFieldSpecCount, cursor);
+  build_fields(heap, g.battle_entities_klass, 3, kBattleEntitiesFields, kFieldSpecCount,
+               cursor);
+  build_fields(heap, g.world_entities_klass, 4, kWorldEntitiesFields, kFieldSpecCount,
+               cursor);
+  build_fields(heap, g.camera_klass, 5, kCameraFields, kFieldSpecCount, cursor);
+  build_fields(heap, g.character_klass, 6, kCharacterFields, kFieldSpecCount, cursor);
+
+  /* Dictionary`2 class: only the name matters, the hop confirms it by the class
+   * of a value inside the dictionary. */
+  g.dict_klass = kHeapBase + kKlassOff + 0x20 * kKlassStride;
+  const NA_U32 dict_name_off = intern_text(heap, cursor, "Dictionary`2");
+  w64(heap, (NA_U32)(g.dict_klass - kHeapBase) + 0x10, kHeapBase + dict_name_off);
+
+  g.game = obj(0);
+  g.game_model = obj(1);
+  g.battle_model = obj(2);
+  g.battle_entities = obj(3);
+  g.world_entities = obj(4);
+  g.camera = obj(5);
+  g.roster = obj(6);
+  g.entries = obj(7);
+  g.entry = obj(8);
+  g.character = obj(9);
+
+  w64(heap, (NA_U32)(g.game - kHeapBase), g.game_klass);
+  w64(heap, (NA_U32)(g.game - kHeapBase) + 0x28, g.game_model);
+  w64(heap, (NA_U32)(g.game - kHeapBase) + 0x30, 0);       /* value-type hole */
+  w64(heap, (NA_U32)(g.game - kHeapBase) + 0x38, 0x1234ull);
+
+  w64(heap, (NA_U32)(g.game_model - kHeapBase), g.game_model_klass);
+  w64(heap, (NA_U32)(g.game_model - kHeapBase) + 0xD8, g.battle_model);
+
+  w64(heap, (NA_U32)(g.battle_model - kHeapBase), g.battle_model_klass);
+  w64(heap, (NA_U32)(g.battle_model - kHeapBase) + 0x10, g.camera);
+  w64(heap, (NA_U32)(g.battle_model - kHeapBase) + 0x40, g.battle_entities);
+
+  w64(heap, (NA_U32)(g.battle_entities - kHeapBase), g.battle_entities_klass);
+  w64(heap, (NA_U32)(g.battle_entities - kHeapBase) + 0x18, g.world_entities);
+  w64(heap, (NA_U32)(g.battle_entities - kHeapBase) + 0x50, g.roster);
+
+  w64(heap, (NA_U32)(g.world_entities - kHeapBase), g.world_entities_klass);
+  w64(heap, (NA_U32)(g.world_entities - kHeapBase) + 0x18, g.roster);
+
+  w64(heap, (NA_U32)(g.camera - kHeapBase), g.camera_klass);
+
+  /* Dictionary: _entries at +0x18, _count at +0x20. The array carries length at
+   * +0x18 and data at +0x20; Entry stride 0x18 with the value at +0x10. */
+  w64(heap, (NA_U32)(g.roster - kHeapBase), g.dict_klass);
+  w64(heap, (NA_U32)(g.roster - kHeapBase) + 0x18, g.entries);
+  w32(heap, (NA_U32)(g.roster - kHeapBase) + 0x20, 1);
+  w64(heap, (NA_U32)(g.entries - kHeapBase), w.klass["Object"]);
+  w32(heap, (NA_U32)(g.entries - kHeapBase) + 0x18, 1);
+  w64(heap, (NA_U32)(g.entries - kHeapBase) + 0x20, g.entry);
+  w64(heap, (NA_U32)(g.entry - kHeapBase) + 0x10, g.character);
+  w64(heap, (NA_U32)(g.character - kHeapBase), g.character_klass);
 }
 
 /* Parses the PE and measures the layout; returns the measurement count. */
@@ -714,6 +905,129 @@ void test_layout_f_short_count() {
   for (NA_U32 i = 0; i < kWantedCount; ++i) CHECK_EQ(klasses[i], w.klass[kWanted[i]]);
 }
 
+void test_fieldinfo_measure() {
+  std::printf("-- FieldInfo: name/offset getters measured, class field array probed\n");
+  World w;
+  std::map<std::string, NA_U32> cursor;
+  Graph g;
+  build_world(w);
+  build_object_graph(w, g, cursor);
+
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout L{};
+  char why[256] = {0};
+  CHECK_EQ(prepare(w, pe, L, why, sizeof(why)), 5u);
+  CHECK(na_il2cpp_find_image(read_cb, &w.reader, &L, "Assembly-CSharp.dll", why,
+                             sizeof(why)));
+  CHECK(na_il2cpp_calibrate_types(read_cb, &w.reader, &L, why, sizeof(why)));
+
+  na_il2cpp_fieldinfo fi{};
+  CHECK_EQ(na_il2cpp_measure_fieldinfo(read_cb, &w.reader, kImageBase, &pe, &fi), 2u);
+  CHECK_EQ(fi.name_off, kFieldNameOff);
+  CHECK_EQ(fi.offset_off, kFieldOffsetOff);
+  CHECK(fi.name_evidence == NA_IL2CPP_EV_EXPORT_DECODE);
+  CHECK(fi.offset_evidence == NA_IL2CPP_EV_EXPORT_DECODE);
+  CHECK_EQ(fi.class_fields_off, 0u);       /* not probed yet */
+
+  CHECK(na_il2cpp_probe_field_array(read_cb, &w.reader, g.game_klass, &fi, why,
+                                    sizeof(why)));
+  CHECK_EQ(fi.class_fields_off, kKlassFieldsOff);
+  CHECK_EQ(fi.stride, kFieldStride);
+  CHECK(fi.stride_evidence == NA_IL2CPP_EV_PROBE);
+
+  na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+  const NA_U32 dumped = na_il2cpp_dump_fields(read_cb, &w.reader, g.game_klass, &fi,
+                                              fields, NA_IL2CPP_MAX_FIELDS);
+  CHECK_EQ(dumped, 8u);
+  CHECK(std::strcmp(fields[1].name, "GameModel") == 0);
+  CHECK_EQ(fields[1].offset, 0x28);
+
+  /* A class with no field array (the dictionary stand-in) must be rejected, not
+   * walked into whatever follows it. */
+  na_il2cpp_fieldinfo bad = fi;
+  bad.class_fields_off = 0;
+  bad.stride = 0;
+  bad.name_evidence = NA_IL2CPP_EV_NONE;
+  CHECK(!na_il2cpp_probe_field_array(read_cb, &w.reader, g.dict_klass + 0x3000, &bad,
+                                     why, sizeof(why)));
+}
+
+void test_chain_resolve() {
+  std::printf("-- chain: every hop confirmed by the class of its target\n");
+  World w;
+  std::map<std::string, NA_U32> cursor;
+  Graph g;
+  build_world(w);
+  build_object_graph(w, g, cursor);
+
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout L{};
+  char why[256] = {0};
+  CHECK_EQ(prepare(w, pe, L, why, sizeof(why)), 5u);
+  CHECK(na_il2cpp_find_image(read_cb, &w.reader, &L, "Assembly-CSharp.dll", why,
+                             sizeof(why)));
+  CHECK(na_il2cpp_calibrate_types(read_cb, &w.reader, &L, why, sizeof(why)));
+
+  na_il2cpp_fieldinfo fi{};
+  CHECK_EQ(na_il2cpp_measure_fieldinfo(read_cb, &w.reader, kImageBase, &pe, &fi), 2u);
+  /* One probe of the class layout is enough for every class in the process: the
+   * array offset and sizeof(FieldInfo) are properties of the build, not of the
+   * class. */
+  CHECK(na_il2cpp_probe_field_array(read_cb, &w.reader, g.game_klass, &fi, why,
+                                    sizeof(why)));
+
+  na_chain_klasses k{};
+  k.game = g.game_klass;
+  k.game_model = g.game_model_klass;
+  k.battle_model = g.battle_model_klass;
+  k.battle_entities = g.battle_entities_klass;
+  k.world_entities = g.world_entities_klass;
+  k.camera_model = g.camera_klass;
+  k.character = g.character_klass;
+
+  na_chain_dict dict{};
+  dict.entries_off = 0x18;
+  dict.count_off = 0x20;
+  dict.array_length_off = 0x18;
+  dict.array_data_off = 0x20;
+  dict.entry_stride = 0x18;
+  dict.entry_value_off = 0x10;
+
+  na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+  na_chain_result r{};
+  const NA_U32 resolved = na_chain_resolve(read_cb, &w.reader, g.game, &k, L.class_name_off,
+                                           &dict, &fi, fields, NA_IL2CPP_MAX_FIELDS, &r,
+                                           why, sizeof(why));
+  CHECK_EQ(resolved, 0x7Fu);
+  CHECK_EQ(r.offset[NA_CHAIN_GAME_GAME_MODEL], 0x28);
+  CHECK(std::strcmp(r.field[NA_CHAIN_GAME_GAME_MODEL], "GameModel") == 0);
+  CHECK_EQ(r.offset[NA_CHAIN_GAME_MODEL_BATTLE], 0xD8);
+  CHECK(std::strcmp(r.field[NA_CHAIN_GAME_MODEL_BATTLE], "_battleModel") == 0);
+  CHECK_EQ(r.offset[NA_CHAIN_BATTLE_ENTITIES], 0x40);
+  CHECK_EQ(r.offset[NA_CHAIN_BATTLE_CAMERA], 0x10);
+  CHECK_EQ(r.offset[NA_CHAIN_BATTLE_WORLD], 0x18);
+  CHECK_EQ(r.offset[NA_CHAIN_WORLD_CHARACTERS], 0x18);
+  CHECK_EQ(r.offset[NA_CHAIN_BATTLE_MODELS], 0x50);
+
+  /* A chain that does not reach BattleModel must stop with the stage named and
+   * must not report the later hops. */
+  World broken;
+  std::map<std::string, NA_U32> cursor2;
+  Graph g2;
+  build_world(broken);
+  build_object_graph(broken, g2, cursor2);
+  broken.reader.space = &broken.space;
+  w64(broken.space.at(kHeapBase, kHeapSize), (NA_U32)(g2.game_model - kHeapBase) + 0xD8,
+      0x1234ull);
+  na_chain_result r2{};
+  why[0] = '\0';
+  const NA_U32 part = na_chain_resolve(read_cb, &broken.reader, g2.game, &k, L.class_name_off,
+                                       &dict, &fi, fields, NA_IL2CPP_MAX_FIELDS, &r2,
+                                       why, sizeof(why));
+  CHECK_EQ(part, 1u);                            /* only Game->GameModel */
+  CHECK(std::strstr(why, "BattleModel") != nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -723,6 +1037,8 @@ int main() {
   test_layout_d_no_exports();
   test_layout_e_wrong_name_export();
   test_layout_f_short_count();
+  test_fieldinfo_measure();
+  test_chain_resolve();
   test_budget_and_limits();
   std::printf("%d checks, %d failures\n", checks, failures);
   if (failures) {

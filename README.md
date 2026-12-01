@@ -313,13 +313,50 @@ domain -> assemblies[] -> assembly->image -> image->name == "Assembly-CSharp.dll
 `[il2cpp] paste: ...` до проверки RVA. Гейты и уровни доверия: `evidence=1` —
 декодировано из стаба, `evidence=2` — найдено перебором и подтверждено именами.
 
+## Апдейт игры: одна команда и один файл
+
+После патча игры ничего не нужно вписывать руками:
+
+```
+& "D:\NZL Rob run v2\NZL.bat" fix
+```
+
+`fix` делает `git pull --ff-only`, полную сборку (драйвер + приложения + host-тесты),
+затем `probe` (если драйвер загружен и игра запущена) и складывает строки
+`[il2cpp]`, `[field]`, `[chain]`, `[profile]`, `[klass]`, `[root]`, `[classes]`
+из логов в `nzl_paste.txt`. Этот файл и есть отчёт после апдейта.
+
+Что при этом измеряется, а не берётся из дампа:
+
+| строка | откуда |
+|---|---|
+| `[il2cpp] exports N/5`, `[il2cpp] layout: ...` | декодировано из стабов экспортов IL2CPP |
+| `[il2cpp] paste: Game=0x... ...` | слоты `Il2CppClass* Foo_TypeInfo` в записываемых секциях |
+| `[field] <Класс> поле=+0x.. ...` | `il2cpp_field_get_name` / `il2cpp_field_get_offset` + подобранная раскладка `klass->fields` |
+| `[chain] <Стадия> = +0x.. via field "..."` | живой объект: переход подтверждён классом цели |
+
+Цепочка собирается по идентичности классов (`nzl/include/nzl/na_il2cpp_chain.h`):
+
+```
+Game               --поле--> klass == GameModel
+GameModel          --поле--> klass == BattleModel
+BattleModel        --поле--> klass == BattleEntitiesModel / BattleCameraModel
+BattleEntitiesModel --поле--> klass == WorldEntitiesModel
+WorldEntitiesModel --поле--> Dictionary, первый value которой - BattleCharacterModel
+```
+
+Оверлей применяет найденное один раз за сессию (`retune_chain`), если профильная
+цепочка не прошла валидацию; что не подтвердилось - остаётся профильным. Ни один
+переход не принимается без проверки класса цели, поэтому «похожее поле» не может
+подменить настоящее.
+
 ## Проверки и текущий статус
 
 **В sandbox проверено:**
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
-- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 125 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 159 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
 - `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
 - `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 

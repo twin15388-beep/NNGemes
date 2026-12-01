@@ -25,6 +25,7 @@
 #include "nzl/windows_profile.h"
 #include "nzl/na_klass.h"
 #include "nzl/na_il2cpp.h"
+#include "nzl/na_il2cpp_chain.h"
 #include "../client/sc_client.h"
 
 static FILE* g_log = nullptr;
@@ -594,6 +595,54 @@ int main(int argc, char** argv) {
     }
   }
 
+
+  // ---- FieldInfo: every chain offset, with its field name ----------------
+  // After a patch the field offsets move with the classes. Two more exported
+  // getters (il2cpp_field_get_name / il2cpp_field_get_offset) make them readable,
+  // so the probe prints name = +0xNN for each of the seven classes, and the
+  // chain is then followed by class identity ("[chain] <Stage> = +0x.. via field
+  // ..."), which is a live confirmation and not a dump value.
+  na_il2cpp_fieldinfo field_info{};
+  na_chain_result chain_auto{};
+  if (transport && ga && klass[0] && anchor_layout.image_va) {
+    struct FieldCtx { UINT32 pid; };
+    FieldCtx fctx{static_cast<UINT32>(pid)};
+    const na_il2cpp_read_fn field_read = [](void* ctx, NA_U64 va, void* out,
+                                            NA_U32 size) -> int {
+      if (!ctx || !out) return 0;
+      return NaRead(static_cast<FieldCtx*>(ctx)->pid, va, size, out) ? 1 : 0;
+    };
+    char why[192] = {0};
+    na_il2cpp_pe field_pe{};
+    if (na_il2cpp_pe_parse(field_read, &fctx, ga, &field_pe, why, sizeof(why))) {
+      const NA_U32 got = na_il2cpp_measure_fieldinfo(field_read, &fctx, ga, &field_pe,
+                                                     &field_info);
+      logf("[field] getters %u/2: name=+0x%x offset=+0x%x\n", static_cast<unsigned>(got),
+           static_cast<unsigned>(field_info.name_off),
+           static_cast<unsigned>(field_info.offset_off));
+      if (na_il2cpp_probe_field_array(field_read, &fctx, klass[0], &field_info, why,
+                                      sizeof(why))) {
+        logf("[field] layout: klass->fields=+0x%x sizeof(FieldInfo)=0x%x "
+             "(evidence=%u)\n",
+             static_cast<unsigned>(field_info.class_fields_off),
+             static_cast<unsigned>(field_info.stride),
+             static_cast<unsigned>(field_info.stride_evidence));
+        na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+        for (size_t i = 0; i < profile.type_info.size(); ++i) {
+          if (!klass[i]) continue;
+          const NA_U32 n = na_il2cpp_dump_fields(field_read, &fctx, klass[i], &field_info,
+                                                 fields, NA_IL2CPP_MAX_FIELDS);
+          logf("[field] %-24s ", profile.type_info[i].class_name.data());
+          for (NA_U32 f = 0; f < n && f < 24u; ++f)
+            logf("%s=+0x%x ", fields[f].name, static_cast<unsigned>(fields[f].offset));
+          logf("(%u fields)\n", static_cast<unsigned>(n));
+        }
+      } else {
+        logf("[field] field array not found: %s\n", why);
+      }
+    }
+  }
+
   if (profile_identity_ok && classes_ok) {
     auto chain_classes_match = [&](const nzl::ChainResult& candidate) -> bool {
       if (!candidate.ok) return false;
@@ -663,6 +712,55 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(live_chain.world_entities),
            static_cast<unsigned long long>(live_chain.dict),
            static_cast<unsigned long long>(live_chain.camera_model));
+      // ---- chain offsets measured against the live object graph ----------
+      // The profile numbers can be stale while the classes are right. Every hop
+      // below is confirmed by the class pointer of its target, and the field
+      // name it came from is printed next to it, so the log carries provenance
+      // instead of a guess.
+      if (field_info.class_fields_off && field_info.stride) {
+        na_chain_klasses ck{};
+        ck.game = klass[0];
+        ck.game_model = klass[1];
+        ck.battle_model = klass[2];
+        ck.battle_entities = klass[3];
+        ck.world_entities = klass[4];
+        ck.camera_model = klass[5];
+        ck.character = klass[6];
+        na_chain_dict cd{};
+        cd.entries_off = offsets.dict_entries;
+        cd.count_off = offsets.dict_count;
+        cd.array_length_off = offsets.array_length;
+        cd.array_data_off = offsets.array_data;
+        cd.entry_stride = offsets.dict_stride;
+        cd.entry_value_off = offsets.dict_value;
+        struct ChainCtx { UINT32 pid; };
+        ChainCtx cctx{static_cast<UINT32>(pid)};
+        const na_il2cpp_read_fn chain_read = [](void* ctx, NA_U64 va, void* out,
+                                                NA_U32 size) -> int {
+          if (!ctx || !out) return 0;
+          return NaRead(static_cast<ChainCtx*>(ctx)->pid, va, size, out) ? 1 : 0;
+        };
+        na_il2cpp_field chain_fields[NA_IL2CPP_MAX_FIELDS] = {};
+        char why[192] = {0};
+        const NA_U32 resolved = na_chain_resolve(chain_read, &cctx, live_chain.game, &ck,
+                                                 anchor_layout.class_name_off, &cd,
+                                                 &field_info, chain_fields,
+                                                 NA_IL2CPP_MAX_FIELDS, &chain_auto, why,
+                                                 sizeof(why));
+        const char* const stage_names[NA_CHAIN_STAGES] = {
+            "Game.GameModel", "GameModel._battleModel", "BattleModel.BattleEntitiesModel",
+            "BattleEntitiesModel._worldEntitiesModel", "WorldEntitiesModel._characters",
+            "BattleModel.BattleCameraModel", "BattleEntitiesModel._models"};
+        for (size_t i = 0; i < NA_CHAIN_STAGES; ++i) {
+          if (!(resolved & (1u << i))) continue;
+          logf("[chain] %-32s = +0x%x via field \"%s\"\n", stage_names[i],
+               static_cast<unsigned>(chain_auto.offset[i]), chain_auto.field[i]);
+        }
+        logf("[chain] RESULT: %u of %u stages confirmed by class identity%s%s\n",
+             static_cast<unsigned>(resolved), static_cast<unsigned>(NA_CHAIN_STAGES),
+             resolved ? "" : " - ", resolved ? "" : why);
+      }
+
       if (roster)
         logf("[profile] roster dictionary Count=%d array_capacity=%u\n",
              roster->count, roster->array_length);
