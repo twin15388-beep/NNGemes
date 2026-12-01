@@ -1288,15 +1288,30 @@ int main(int argc, char** argv) {
           if (!class_of(object, klass_name, sizeof(klass_name))) return false;
           if (std::strcmp(klass_name, "String") != 0) return false;
           const auto length = mem.i32(object + 0x10);
-          if (!length || *length <= 0 || *length > 64) return false;
-          uint16_t chars[68]{};
+          if (!length || *length <= 0 || *length > 96) return false;
+          uint16_t chars[100]{};
           if (!mem.read(object + 0x14, chars,
                         static_cast<size_t>(*length) * sizeof(uint16_t)))
             return false;
+          // UTF-8, not ASCII. The HUD in this build is localised: probe-38 found a
+          // TextMeshProUGUI string at +0xE0 and printed it as a row of question
+          // marks, so the one label that could have been the money counter was
+          // unreadable. Anything outside the BMP is still '?', which is fine.
           size_t written = 0;
-          for (int i = 0; i < *length && written + 1 < out_size; ++i) {
-            const uint16_t ch = chars[i];
-            out[written++] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?';
+          for (int i = 0; i < *length && written + 4 < out_size; ++i) {
+            const uint32_t ch = chars[i];
+            if (ch >= 0x20 && ch < 0x7f) {
+              out[written++] = static_cast<char>(ch);
+            } else if (ch >= 0x80 && ch < 0x800) {
+              out[written++] = static_cast<char>(0xC0 | (ch >> 6));
+              out[written++] = static_cast<char>(0x80 | (ch & 0x3F));
+            } else if (ch >= 0x800 && ch < 0xD800) {
+              out[written++] = static_cast<char>(0xE0 | (ch >> 12));
+              out[written++] = static_cast<char>(0x80 | ((ch >> 6) & 0x3F));
+              out[written++] = static_cast<char>(0x80 | (ch & 0x3F));
+            } else {
+              out[written++] = '?';
+            }
           }
           out[written] = 0;
           return written > 0;
@@ -1722,14 +1737,29 @@ int main(int argc, char** argv) {
           if (!walk_class(object, klass_name, sizeof(klass_name))) return false;
           if (std::strcmp(klass_name, "String") != 0) return false;
           const auto length = mem.i32(object + 0x10);
-          if (!length || *length <= 0 || *length > 64) return false;
-          uint16_t chars[68]{};
+          if (!length || *length <= 0 || *length > 96) return false;
+          uint16_t chars[100]{};
           if (!mem.read(object + 0x14, chars, static_cast<size_t>(*length) * sizeof(uint16_t)))
             return false;
+          // UTF-8, not ASCII. The HUD in this build is localised: probe-38 found a
+          // TextMeshProUGUI string at +0xE0 and printed it as a row of question
+          // marks, so the one label that could have been the money counter was
+          // unreadable. Anything outside the BMP is still '?', which is fine.
           size_t written = 0;
-          for (int i = 0; i < *length && written + 1 < out_size; ++i) {
-            const uint16_t ch = chars[i];
-            out[written++] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '?';
+          for (int i = 0; i < *length && written + 4 < out_size; ++i) {
+            const uint32_t ch = chars[i];
+            if (ch >= 0x20 && ch < 0x7f) {
+              out[written++] = static_cast<char>(ch);
+            } else if (ch >= 0x80 && ch < 0x800) {
+              out[written++] = static_cast<char>(0xC0 | (ch >> 6));
+              out[written++] = static_cast<char>(0x80 | (ch & 0x3F));
+            } else if (ch >= 0x800 && ch < 0xD800) {
+              out[written++] = static_cast<char>(0xE0 | (ch >> 12));
+              out[written++] = static_cast<char>(0x80 | ((ch >> 6) & 0x3F));
+              out[written++] = static_cast<char>(0x80 | (ch & 0x3F));
+            } else {
+              out[written++] = '?';
+            }
           }
           out[written] = 0;
           return written > 0;
@@ -2121,7 +2151,7 @@ int main(int argc, char** argv) {
               for (uint32_t field = 0x10; field < 0x120; field += 8) {
                 const auto pointer = mem.ptr(node.addr + field);
                 if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
-                char value[68]{};
+                char value[300]{};
                 if (!walk_string(*pointer, value, sizeof(value))) continue;
                 size_t length = std::strlen(value);
                 if (length < 2) continue;

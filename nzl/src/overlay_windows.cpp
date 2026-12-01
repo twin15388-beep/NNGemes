@@ -312,6 +312,9 @@ struct RenderEnt {
   // reticle does not hop from the chest to an elbow and back on consecutive
   // frames, which is what "аим легко срывается" feels like in practice.
   int8_t point_pick = -1;
+  // The aim only chases joints of a rig that passed the solidity test; this is
+  // that verdict, published so [aim] can say which of the two the reticle is on.
+  bool rig_solid = false;
 };
 struct CarEnt { nzl::Vec3f pos{}; float dist = 0; float sx = 0, sy = 0; bool on = false; bool behind = false;
                 uint64_t addr = 0;
@@ -6666,18 +6669,58 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
   failed = nullptr;
   return true;
 }
+// The six objects of the chain and their profile class pointers. The 2026-12-01
+// 10:12 log showed why all six at once is the wrong test:
+//
+//   [chain] check 1/3 failed (resolve=1 classes=0 roster=1 count=30)
+//
+// resolve succeeded, the roster dictionary held thirty players, and the class
+// test still said no - every 1.5 s, for the whole session. One of the six class
+// pointers in the profile does not match what the game has at that slot, and
+// because the same test also guards find_live_game(), the scan threw away its
+// two good candidates on attempt 1 and burned thirty-nine regions before
+// "connecting" anyway. That loop is the blinking in the motel.
+//
+// Only the three objects the overlay actually reads through are required now:
+// the game object itself, BattleEntitiesModel and WorldEntitiesModel. The three
+// that are structural hints (GameModel, BattleModel, CameraModel) are advisory
+// and are reported instead of enforced - a mismatch there does not make the
+// roster wrong.
 static bool chain_classes_match(const nzl::IMemory& mem,
                                 const nzl::ChainResult& chain,
                                 const uint64_t klass[7]) {
   if (!chain.ok) return false;
+  const uint64_t essentials[] = {chain.game, chain.battle_entities, chain.world_entities};
+  const size_t indices[] = {0, 3, 4};
+  for (size_t i = 0; i < std::size(essentials); ++i) {
+    auto object_class = mem.ptr(essentials[i]);
+    if (!object_class || *object_class != klass[indices[i]]) return false;
+  }
+  return true;
+}
+// Which of the six disagree, printed once every five seconds. This is the line
+// that turns "classes=0" into a fact about one offset instead of a mystery.
+static void log_chain_class_report(const nzl::IMemory& mem, const nzl::ChainResult& chain,
+                                   const uint64_t klass[7]) {
+  static const char* const kNames[] = {"game", "game_model", "battle_model",
+                                       "battle_entities", "world_entities", "camera_model"};
   const uint64_t objects[] = {chain.game, chain.game_model, chain.battle_model,
                               chain.battle_entities, chain.world_entities,
                               chain.camera_model};
+  static ULONGLONG last = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (last && now - last < 5000) return;
+  last = now;
   for (size_t i = 0; i < std::size(objects); ++i) {
     auto object_class = mem.ptr(objects[i]);
-    if (!object_class || *object_class != klass[i]) return false;
+    const uint64_t got = object_class ? *object_class : 0;
+    if (got == klass[i]) continue;
+    log_line("[chain] class mismatch %s expected=0x%llX got=0x%llX obj=0x%llX%s\n",
+             kNames[i], static_cast<unsigned long long>(klass[i]),
+             static_cast<unsigned long long>(got),
+             static_cast<unsigned long long>(objects[i]),
+             i == 1 || i == 2 || i == 5 ? " (advisory, not enforced)" : "");
   }
-  return true;
 }
 // Is the driver still serving reads, and how fast? "Waiting for validated battle
 // object" reads like a wrong offset, but on 2026-11-28 the probe measured 10 ms
@@ -6953,6 +6996,7 @@ static void esp_worker(Ctx* ui) {
           // seconds - and the old chain, which still validates, is used until then.
           if (chain_fail_streak < 3) {
             ++chain_fail_streak;
+            log_chain_class_report(*mem, fresh, klass);
             log_line("[chain] check %u/3 failed (resolve=%d classes=%d roster=%d count=%d) - "
                      "keeping the current match\n",
                      chain_fail_streak, fresh.ok ? 1 : 0, classes_ok ? 1 : 0,
@@ -7536,35 +7580,12 @@ static void esp_worker(Ctx* ui) {
             // a half-read hierarchy lands them all at the origin, and a latched
             // frame like that would keep projecting them for another 600 ms -
             // trading one visible bug for a worse one.
-            // A frame that classified only part of the body is completed from the
-            // latch. The logs show the same player alternating between nine, twelve
-            // and fourteen parts from pass to pass, and nine parts is a body with a
-            // missing arm or foot - that is what "the skeleton broke" looks like.
-            // Borrowing the last good joints for the missing limbs costs nothing
-            // while the body has not moved, and the result is stored again below so
-            // a run of thin frames cannot erode the figure one limb at a time.
-            if (latch.at && e.part_count > 0 && e.part_count < kAimPartCount &&
-                part_now - latch.at <= 1500) {
-              const nzl::Vec3f shift{e.pos.x - latch.body.x, e.pos.y - latch.body.y,
-                                     e.pos.z - latch.body.z};
-              const float moved = std::sqrt(shift.x * shift.x + shift.y * shift.y +
-                                            shift.z * shift.z);
-              if (moved < 2.5f) {
-                for (int part = 0; part < kAimPartCount; ++part) {
-                  if (e.part_ok[part] || !latch.ok[part]) continue;
-                  const nzl::Vec3f world{latch.world[part].x + shift.x,
-                                         latch.world[part].y + shift.y,
-                                         latch.world[part].z + shift.z};
-                  float sx = 0, sy = 0, depth = 0;
-                  if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
-                  e.part_world[part] = world;
-                  e.part_x[part] = sx;
-                  e.part_y[part] = sy;
-                  e.part_ok[part] = true;
-                  ++e.part_count;
-                }
-              }
-            }
+            // Round 5 lent the missing limbs of a thin frame from the latch, shifted
+            // with the body. In the motel that made the figure worse, not better:
+            // the body turns while the borrowed arm keeps its old angle, so the
+            // skeleton came out bent and the aim - which follows the joints - chased
+            // the bend. A thin frame is drawn thin again; only a frame with no
+            // joints at all is restored from the latch, whole, below.
             bool believable = false;
             if (e.part_count >= 8) {
               believable = true;
@@ -7649,19 +7670,43 @@ static void esp_worker(Ctx* ui) {
           // not slide from the chest to an elbow.
           {
             const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
+            // "The terrible skeleton breaks the aim" is literal: the reticle chases
+            // the picked joint, so one garbage rig frame throws the joint across the
+            // body and the crosshair follows it. The aim now refuses a rig it cannot
+            // trust and goes for the measured box instead. Solid means: twelve of
+            // the fourteen parts present, the box measured from the rig, and the
+            // head above the chest above the pelvis on screen. Every hierarchy
+            // fallback and every thin frame fails at least one of those.
+            const bool rig_ordered =
+                e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis] &&
+                e.part_y[kPartHead] < e.part_y[kPartChest] &&
+                e.part_y[kPartChest] < e.part_y[kPartPelvis];
+            const bool rig_solid = e.part_count >= 12 && e.box_measured && rig_ordered;
+            e.rig_solid = rig_solid;
+            const float box_w = std::max(e.rx - e.lx, 1.0f);
+            // A joint outside the box the same rig produced is garbage even when the
+            // rig looks solid, so every part has to land inside it to be aimable.
+            const auto inside_box = [&](float x, float y) {
+              const float mx = box_w * 0.3f + 8.0f;
+              const float my = std::max(e.bottom_y - e.top_y, 1.0f) * 0.2f + 8.0f;
+              return x >= e.lx - mx && x <= e.rx + mx && y >= e.top_y - my &&
+                     y <= e.bottom_y + my;
+            };
             int picked = -1;
             float best_d2 = 1.0e18f;
-            if (aim_state.target == e.id && aim_state.point >= 0 &&
-                aim_state.point < kAimPartCount && e.part_ok[aim_state.point]) {
+            if (rig_solid && aim_state.target == e.id && aim_state.point >= 0 &&
+                aim_state.point < kAimPartCount && e.part_ok[aim_state.point] &&
+                inside_box(e.part_x[aim_state.point], e.part_y[aim_state.point])) {
               picked = aim_state.point;
             } else if (aim_state.target == e.id && aim_state.point >= kBoxPoint &&
                        aim_state.point < kBoxPoint + static_cast<int>(e.point_count)) {
               // A held lock on a body without a rig keeps its box point too.
               picked = aim_state.point;
-            } else {
+            } else if (rig_solid) {
               for (int k = 0; k < aim_choice.count; ++k) {
                 const int part = aim_choice.parts[k];
                 if (part < 0 || part >= kAimPartCount || !e.part_ok[part]) continue;
+                if (!inside_box(e.part_x[part], e.part_y[part])) continue;
                 const float dx = e.part_x[part] - cross_x, dy = e.part_y[part] - cross_y;
                 const float d2 = dx * dx + dy * dy;
                 if (d2 >= best_d2) continue;
@@ -8409,10 +8454,15 @@ static void esp_worker(Ctx* ui) {
           // menu is open, fg=0 means Windows does not report the game as the
           // foreground window (borderless fullscreen can do that), key=0 means the
           // key the owner picked is not being pressed.
-          log_line("[aim] idle: menu=%d fg=%d key=%d(VK 0x%02X) fov=%.0f px smooth=%.1f\n",
+          // bone= is the fourth gate and the one nobody could see: the 10:12 log
+          // had every box on pick=pelvis, so if the menu's aim bone is anything but
+          // the pelvis the aim was chasing a point below the man and the reticle
+          // looked broken for a reason that has nothing to do with the rig.
+          log_line("[aim] idle: menu=%d fg=%d key=%d(VK 0x%02X) fov=%.0f px smooth=%.1f bone=%s\n",
                    work.menu ? 1 : 0, foreground_pid == pid ? 1 : 0,
                    (GetAsyncKeyState(aim_key) & 0x8000) != 0 ? 1 : 0, aim_key,
-                   static_cast<double>(work.aim_fov), static_cast<double>(work.aim_smooth));
+                   static_cast<double>(work.aim_fov), static_cast<double>(work.aim_smooth),
+                   kAimTargets[std::clamp(work.aim_bone, 0, kAimTargetCount - 1)].name);
         }
       } else {
         const float cx = view.width * 0.5f, cy = view.height * 0.5f;
@@ -8575,7 +8625,7 @@ static void esp_worker(Ctx* ui) {
                 aim_log_last = aim_now;
                 log_line("[aim] target=%d%s want=(%.0f,%.0f) chase=(%.0f,%.0f) "
                          "cross=(%.0f,%.0f) err=(%.1f,%.1f) step=(%ld,%ld) smooth=%.1f "
-                         "cap=%.0f parts=%d pick=%s\n",
+                         "cap=%.0f parts=%d rig=%d pick=%s\n",
                          target_id, target ? "" : " (car)", static_cast<double>(want_x),
                          static_cast<double>(want_y), static_cast<double>(aim_state.aim_x),
                          static_cast<double>(aim_state.aim_y), static_cast<double>(cx),
@@ -8584,6 +8634,7 @@ static void esp_worker(Ctx* ui) {
                          static_cast<long>(in.mi.dy), static_cast<double>(smooth),
                          static_cast<double>(max_step),
                          target ? static_cast<int>(target->part_count) : 0,
+                         target && target->rig_solid ? 1 : 0,
                          (target && target->point_pick >= 0 &&
                           target->point_pick < kAimPartCount)
                              ? kAimPartNames[target->point_pick]
