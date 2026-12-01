@@ -2119,17 +2119,26 @@ int main(int argc, char** argv) {
           // strings it printed. A zero here means the graph walk never reached the
           // HUD, which is a different problem from the HUD having no money.
           size_t text_objects = 0, text_lines = 0;
-          const ULONGLONG hunt_deadline = GetTickCount64() + 4000;
+          // Ten seconds and eight levels, seeded from four different roots. The HUD
+          // canvas is not a child of the game object - four seconds from one root
+          // walked 1500-2100 objects and never reached it, which is why the money
+          // label was never printed. The camera and the two entity models reach
+          // different parts of the scene graph.
+          const ULONGLONG hunt_deadline = GetTickCount64() + 10000;
           if (game && nzl::plausible_ptr(*game)) queue.push_back({*game, 0});
+          for (uint64_t root : {live_chain.camera_model, live_chain.battle_entities,
+                                live_chain.world_entities}) {
+            if (nzl::plausible_ptr(root)) queue.push_back({root, 0});
+          }
           static const char* const kNeedles[] = {
               "Map",     "Dialog", "Screen", "Marker", "Hide", "Stash",
               "Toilet",  "Trash",  "Bin",    "Sell",   "Cash", "Trade",
               "Party",   "Clan",   "Compass", "Hud",   "Shelf", "Interact"};
           while (!queue.empty() && GetTickCount64() < hunt_deadline &&
-                 visited.size() < 30000 && interesting < 300) {
+                 visited.size() < 120000 && interesting < 400) {
             const HuntNode node = queue.back();
             queue.pop_back();
-            if (!node.addr || node.depth > 6) continue;
+            if (!node.addr || node.depth > 8) continue;
             if (!visited.insert(node.addr).second) continue;
             char name[NA_KLASS_MAX_NAME_BYTES]{};
             if (!walk_class(node.addr, name, sizeof(name))) continue;
@@ -2144,7 +2153,7 @@ int main(int argc, char** argv) {
             // component. The gate is now any class whose name mentions Text, Label
             // or TMP, the field scan runs to +0x120 (TMP keeps m_text well past the
             // uGUI offset), and every string found is printed, not only the digits.
-            if (text_objects < 400 && text_lines < 80 &&
+            if (text_objects < 4000 && text_lines < 200 &&
                 (std::strstr(name, "Text") || std::strstr(name, "Label") ||
                  std::strstr(name, "TMP"))) {
               ++text_objects;

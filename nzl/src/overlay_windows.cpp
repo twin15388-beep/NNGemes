@@ -5980,7 +5980,10 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                   const float x2 = e.skel_x[j], y2 = e.skel_y[j];
                   const float dx = x2 - x1, dy = y2 - y1;
                   const float length = std::sqrt(dx * dx + dy * dy);
-                  if (length < 4.0f || length > 90.0f) continue;
+                  if (length < 3.0f || length > 60.0f) continue;
+                  // No single bone is longer than 40% of the body: that drops the
+                  // long links that join a hand to a weapon or a foot to the ground.
+                  if (length > hgt * 0.4f) continue;
                   if (!inside_body(x1, y1) || !inside_body(x2, y2)) continue;
                   MoveToEx(dc, static_cast<int>(x1), static_cast<int>(y1), nullptr);
                   LineTo(dc, static_cast<int>(x2), static_cast<int>(y2));
@@ -6034,6 +6037,18 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SelectObject(dc, overlay_small_font());
             GetTextExtentPoint32W(dc, meta.c_str(), static_cast<int>(meta.size()), &meta_size);
             SetBkMode(dc, TRANSPARENT);
+            // A one pixel shadow at +1/+1 disappears over a bright wall, so the text
+            // is outlined on all four sides: four dark passes, then the colour. That
+            // is what makes small text readable over any background.
+            const auto outlined = [&](int x, int y, const std::wstring& text, COLORREF fill) {
+              SetTextColor(dc, RGB(7, 7, 9));
+              TextOutW(dc, x + 1, y, text.c_str(), static_cast<int>(text.size()));
+              TextOutW(dc, x - 1, y, text.c_str(), static_cast<int>(text.size()));
+              TextOutW(dc, x, y + 1, text.c_str(), static_cast<int>(text.size()));
+              TextOutW(dc, x, y - 1, text.c_str(), static_cast<int>(text.size()));
+              SetTextColor(dc, fill);
+              TextOutW(dc, x, y, text.c_str(), static_cast<int>(text.size()));
+            };
             // The second line is dropped on a small box: at forty metres a player is
             // twenty pixels tall and the meta line was taller than the man, which
             // is half of why a full server looked like a wall of text.
@@ -6043,24 +6058,16 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             const int block_h = head_size.cy + (show_meta ? meta_size.cy - 1 : 0);
             const int name_y = top - 6 - block_h;
             SelectObject(dc, overlay_esp_font());
-            SetTextColor(dc, RGB(6, 6, 8));
-            TextOutW(dc, name_x + 1, name_y + 1, headline.c_str(),
-                     static_cast<int>(headline.size()));
-            SetTextColor(dc, e.dead ? RGB(158, 158, 164) : RGB(244, 246, 250));
-            TextOutW(dc, name_x, name_y, headline.c_str(), static_cast<int>(headline.size()));
+            outlined(name_x, name_y, headline,
+                     e.dead ? RGB(176, 176, 182) : RGB(250, 252, 255));
             if (show_meta) {
               SelectObject(dc, overlay_small_font());
               const int meta_x = static_cast<int>(cx) - meta_size.cx / 2;
               const int meta_y = name_y + head_size.cy;
-              SetTextColor(dc, RGB(6, 6, 8));
-              TextOutW(dc, (meta_x < 2 ? 2 : meta_x) + 1, meta_y + 1, meta.c_str(),
-                       static_cast<int>(meta.size()));
               // Neutral grey, not the role colour: on a sunset or a white wall a
               // tinted small font is unreadable, and the role colour already has
-              // two places of its own (the frame and the tab).
-              SetTextColor(dc, RGB(196, 198, 206));
-              TextOutW(dc, meta_x < 2 ? 2 : meta_x, meta_y, meta.c_str(),
-                       static_cast<int>(meta.size()));
+              // two places of its own (the frame and the bars).
+              outlined(meta_x < 2 ? 2 : meta_x, meta_y, meta, RGB(222, 224, 230));
             }
           }
         }
@@ -6279,6 +6286,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           // simply did not exist on it. Far players are pinned to the rim.
           for (const auto& e : g_ctx->lobby) {
             if (!e.positioned) continue;
+            // The owner is the white arrow in the middle; drawing him again as a
+            // square put a blip on his own position ("радар показывает меня").
+            if (e.self) continue;
             float px = 0, py = 0;
             plot(e.pos.x, e.pos.z, px, py);
             float ox = px - cx, oy = py - cy;
@@ -8485,6 +8495,41 @@ static void esp_worker(Ctx* ui) {
                  fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
                  static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
                  static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
+        // A projection self-test, because four rounds of "the ESP flies off when I
+        // am not looking straight at them" cannot be settled from a screenshot.
+        // Three points are built from the view basis itself, so their correct pixel
+        // positions are known exactly: the centre of the screen, three quarters
+        // across it, and a quarter down. When the printed numbers match the expected
+        // ones the projection formula is right and the fault is in what feeds it -
+        // the camera sample or the body position. When they do not, the formula is
+        // the bug and this line says by how much.
+        {
+          const nzl::Vec3f ahead{view.pos.x + view.fwd.x * 10.0f,
+                                 view.pos.y + view.fwd.y * 10.0f,
+                                 view.pos.z + view.fwd.z * 10.0f};
+          const nzl::Vec3f offside{ahead.x + view.right.x * 5.0f * view.proj_x,
+                                   ahead.y + view.right.y * 5.0f * view.proj_x,
+                                   ahead.z + view.right.z * 5.0f * view.proj_x};
+          const nzl::Vec3f overhead{ahead.x + view.up.x * 5.0f * view.proj_y,
+                                    ahead.y + view.up.y * 5.0f * view.proj_y,
+                                    ahead.z + view.up.z * 5.0f * view.proj_y};
+          float ax = 0, ay = 0, ad = 0, bx = 0, by = 0, bd = 0, gx = 0, gy = 0, gd = 0;
+          const bool ok_a = nzl::world_to_screen_loose(view, ahead, ax, ay, ad);
+          const bool ok_b = nzl::world_to_screen_loose(view, offside, bx, by, bd);
+          const bool ok_g = nzl::world_to_screen_loose(view, overhead, gx, gy, gd);
+          log_line("[proj] centre=(%.1f,%.1f)/expected(%.1f,%.1f) right=(%.1f,%.1f)/"
+                   "expected(%.1f,%.1f) up=(%.1f,%.1f)/expected(%.1f,%.1f) ok=%d%d%d\n",
+                   static_cast<double>(ax), static_cast<double>(ay),
+                   static_cast<double>(view.width) * 0.5,
+                   static_cast<double>(view.height) * 0.5,
+                   static_cast<double>(bx), static_cast<double>(by),
+                   static_cast<double>(view.width) * 0.75,
+                   static_cast<double>(view.height) * 0.5,
+                   static_cast<double>(gx), static_cast<double>(gy),
+                   static_cast<double>(view.width) * 0.5,
+                   static_cast<double>(view.height) * 0.25,
+                   ok_a ? 1 : 0, ok_b ? 1 : 0, ok_g ? 1 : 0);
+        }
         // proj and px/m are here so the box size can be checked from a log alone:
         // a 2 m player at 10 m should be about (px_per_m * 2) pixels tall.
         const double focal_px =
