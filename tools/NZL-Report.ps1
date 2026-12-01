@@ -245,6 +245,21 @@ if ($probeCandidates.Count -eq 0) {
 }
 
 # ---------------------------------------------------------------- overlay
+Add-Section "overlay settings"
+$iniCandidates = @()
+foreach ($rel in @("nzl_settings.ini", "build-nzl\Release\nzl_settings.ini")) {
+    $fullIni = Join-Path $root $rel
+    if (Test-Path $fullIni) { $iniCandidates += Get-Item $fullIni }
+}
+if ($iniCandidates.Count -eq 0) {
+    Add-Line "nzl_settings.ini: not found (defaults are in force)"
+} else {
+    $ini = $iniCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Add-Line "path: $($ini.FullName)"
+    try { Get-Content $ini.FullName -ErrorAction Stop | ForEach-Object { Add-Line $_ } }
+    catch { Add-Line "read failed: $($_.Exception.Message)" }
+}
+
 Add-Section "nzl_overlay.txt"
 $overlayCandidates = @()
 foreach ($rel in @("nzl_overlay.txt", "build-nzl\Release\nzl_overlay.txt")) {
@@ -257,7 +272,7 @@ if ($overlayCandidates.Count -eq 0) {
     $ov = $overlayCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     Add-Line "path: $($ov.FullName)"
     Add-Line "size: $($ov.Length)  modified: $($ov.LastWriteTime.ToString('o'))"
-    $tail = Get-Content $ov.FullName -Tail 200 -ErrorAction SilentlyContinue
+    $tail = Get-Content $ov.FullName -Tail 2000 -ErrorAction SilentlyContinue
     foreach ($line in $tail) { Add-Line $line }
 }
 
@@ -397,7 +412,14 @@ if ($global:NzlProbeInfo) {
 }
 Add-Line "NOTE: report only. No driver was loaded, no BAT and no game was started."
 
+$commit = "unknown"
+try {
+    $commit = (git -C $root rev-parse --short HEAD 2>$null)
+    if (-not $commit) { $commit = "not a git checkout" }
+} catch { $commit = "git not available" }
+Add-Line "build commit: $commit"
 Write-Nzl "report: $report"
+Write-Nzl "build: $commit"
 
 if ($Zip) {
     $zipPath = [System.IO.Path]::ChangeExtension($report, ".zip")

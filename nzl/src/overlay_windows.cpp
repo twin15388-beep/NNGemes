@@ -644,25 +644,30 @@ static int32_t role_kind_from_id(const std::wstring& id) {
 }
 // Role index -> palette slot. Robber and prisoner are the criminals the owner
 // asked to see in red; police blue, citizens green, settlers white.
+// The owner named the four colours he wants and they are now literal:
+//   синие - менты, розовые - мотель, белые - гражданские, красные - воры.
+// Prisoner rides with robber (both are the criminal side), clan with the motel
+// staff (both are "pink jobs" in this game's own list), and anything the role
+// read cannot name stays icy white instead of taking a colour of its own.
 static int role_slot(int role) {
   switch (role) {
     case kRoleRobber: case kRolePrisoner: return 0;  // red
     case kRoleCop: return 1;                          // blue
-    case kRoleCitizen: return 2;                      // green
-    case kRoleSettler: return 3;                      // white
-    default: return 4;                                // clan / hubber / unknown
+    case kRoleCitizen: return 2;                      // white
+    case kRoleSettler: return 3;                      // icy white
+    case kRoleHubber: case kRoleClan: return 4;       // pink - the motel
+    default: return 3;                                // unnamed: icy white
   }
 }
 static COLORREF role_slot_color(int slot) {
   switch (slot) {
-    case 0: return RGB(255, 74, 74);
-    case 1: return RGB(86, 156, 255);
-    case 2: return RGB(120, 235, 150);
-    case 3: return RGB(228, 228, 228);
-    case 5: return RGB(130, 130, 130);
-    // Friends: a green that cannot be confused with the citizen green above.
-    case 6: return RGB(0, 232, 128);
-    default: return RGB(216, 160, 255);
+    case 0: return RGB(236, 72, 72);      // robber / prisoner - red
+    case 1: return RGB(74, 146, 246);     // cop - blue
+    case 2: return RGB(238, 242, 248);    // citizen - white
+    case 3: return RGB(196, 206, 220);    // settler / unnamed - icy white
+    case 5: return RGB(128, 128, 134);    // dead - grey
+    case 6: return RGB(0, 226, 130);      // friend - green
+    default: return RGB(240, 128, 190);   // hubber / clan - pink (the motel)
   }
 }
 // One ESP font for the whole overlay, built on first use. Segoe UI Semibold is
@@ -5748,7 +5753,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         };
         HPEN outline_pen = CreatePen(PS_SOLID, 4, RGB(10, 9, 14));
         HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(96, 74, 124));
-        HPEN skeleton_back_pen = CreatePen(PS_SOLID, 3, RGB(10, 9, 14));
+        HPEN skeleton_back_pen = CreatePen(PS_SOLID, 3, RGB(8, 8, 10));
         // Two helpers instead of more pens: GDI objects are created once per
         // frame here, so the only way to get a second accent colour for free is
         // to blend the role colour towards the panel.
@@ -5780,20 +5785,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // in tone.
         HBRUSH panel_brush = CreateSolidBrush(RGB(12, 12, 14));
         HBRUSH armor_brush = CreateSolidBrush(RGB(198, 216, 238));
-        // The role read is one shared description for the whole lobby (see the
-        // [roles] line), so every box came out the same colour - "цвета у esp
-        // сделай". When the roles in this pass are literally all identical there is
-        // nothing to colour by, so the colour comes from the entity id instead: four
-        // palette slots, stable for a given player, different between players.
-        bool role_varied = false;
-        for (size_t i = 0; i < g_ctx->render.size() && !role_varied; ++i) {
-          for (size_t j = i + 1; j < g_ctx->render.size(); ++j) {
-            if (g_ctx->render[i].role != g_ctx->render[j].role) {
-              role_varied = true;
-              break;
-            }
-          }
-        }
+        // Colours come from the role and from nothing else. The id-based fallback
+        // of round 10 is gone: it changed the colour of a player between matches
+        // ("esp каждый раз меняет цвет") and told the owner nothing.
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
           if (e.self_player && g_ctx->hide_self) continue;
@@ -5834,10 +5828,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           // an unverified enum, the friend list is the owner's own answer.
           const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
                            : (e.dead ? 5
-                                     : (g_ctx->role_colors
-                                            ? (role_varied ? role_slot(e.role)
-                                                           : 1 + (std::abs(e.id) % 4))
-                                            : 4));
+                                     : (g_ctx->role_colors ? role_slot(e.role) : 3));
           const COLORREF col = role_slot_color(slot);
           int top = box_top;
           int bottom = box_bottom;
@@ -5988,6 +5979,22 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                   MoveToEx(dc, static_cast<int>(x1), static_cast<int>(y1), nullptr);
                   LineTo(dc, static_cast<int>(x2), static_cast<int>(y2));
                 }
+              }
+              // Joints. With two hundred joints this was a cloud; with the filtered
+              // set it is two dozen and it is what makes the figure read as a
+              // skeleton rather than as a wireframe.
+              for (int j = 0; j < e.skel_count; ++j) {
+                const int parent = e.skel_parent[j];
+                if (parent < 0 || parent >= e.skel_count) continue;
+                const float dx = e.skel_x[j] - e.skel_x[parent];
+                const float dy = e.skel_y[j] - e.skel_y[parent];
+                const float length = std::sqrt(dx * dx + dy * dy);
+                if (length < 3.0f || length > 60.0f || length > hgt * 0.4f) continue;
+                if (!inside_body(e.skel_x[j], e.skel_y[j])) continue;
+                const int jx = static_cast<int>(e.skel_x[j]);
+                const int jy = static_cast<int>(e.skel_y[j]);
+                RECT joint{jx - 1, jy - 1, jx + 2, jy + 2};
+                FillRect(dc, &joint, role_fill[slot]);
               }
             }
           }

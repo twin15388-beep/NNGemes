@@ -2124,7 +2124,7 @@ int main(int argc, char** argv) {
           // walked 1500-2100 objects and never reached it, which is why the money
           // label was never printed. The camera and the two entity models reach
           // different parts of the scene graph.
-          const ULONGLONG hunt_deadline = GetTickCount64() + 10000;
+          const ULONGLONG hunt_deadline = GetTickCount64() + 8000;
           if (game && nzl::plausible_ptr(*game)) queue.push_back({*game, 0});
           for (uint64_t root : {live_chain.camera_model, live_chain.battle_entities,
                                 live_chain.world_entities}) {
@@ -2135,10 +2135,10 @@ int main(int argc, char** argv) {
               "Toilet",  "Trash",  "Bin",    "Sell",   "Cash", "Trade",
               "Party",   "Clan",   "Compass", "Hud",   "Shelf", "Interact"};
           while (!queue.empty() && GetTickCount64() < hunt_deadline &&
-                 visited.size() < 120000 && interesting < 400) {
+                 visited.size() < 60000 && interesting < 400) {
             const HuntNode node = queue.back();
             queue.pop_back();
-            if (!node.addr || node.depth > 8) continue;
+            if (!node.addr || node.depth > 7) continue;
             if (!visited.insert(node.addr).second) continue;
             char name[NA_KLASS_MAX_NAME_BYTES]{};
             if (!walk_class(node.addr, name, sizeof(name))) continue;
@@ -2153,7 +2153,7 @@ int main(int argc, char** argv) {
             // component. The gate is now any class whose name mentions Text, Label
             // or TMP, the field scan runs to +0x120 (TMP keeps m_text well past the
             // uGUI offset), and every string found is printed, not only the digits.
-            if (text_objects < 4000 && text_lines < 200 &&
+            if (text_objects < 1500 && text_lines < 200 &&
                 (std::strstr(name, "Text") || std::strstr(name, "Label") ||
                  std::strstr(name, "TMP"))) {
               ++text_objects;
@@ -2398,6 +2398,26 @@ int main(int argc, char** argv) {
                 const auto hands_model = mem.ptr(*entry + 0x170);
                 if (hands_model && nzl::plausible_ptr(*hands_model))
                   walk("item in hands model", *hands_model);
+              }
+              // A raw word census of the first two bodies: 0x00..0x1FF in eight
+              // byte steps, one line per player. This is the collector that answers
+              // "which offset holds the role, the team, the money" from a single
+              // run instead of one guessed offset per round: fields that differ
+              // between the two lines are the per-player ones.
+              {
+                const uint64_t words = 0x200 / 8;
+                uint64_t row[0x200 / 8]{};
+                if (mem.read(*entry, row, sizeof(row))) {
+                  logf("[raw] player 0x%llX\n", static_cast<unsigned long long>(*entry));
+                  for (uint64_t w = 0; w < words; w += 4) {
+                    logf("[raw] +0x%03llX  %016llX %016llX %016llX %016llX\n",
+                         static_cast<unsigned long long>(w * 8),
+                         static_cast<unsigned long long>(row[w]),
+                         static_cast<unsigned long long>(row[w + 1]),
+                         static_cast<unsigned long long>(row[w + 2]),
+                         static_cast<unsigned long long>(row[w + 3]));
+                  }
+                }
               }
               ++walked_players;
             }
