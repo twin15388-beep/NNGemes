@@ -553,6 +553,10 @@ struct Ctx {
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
   int aim_bone = 0;   // index into kAimTargets: 0 Head .. 9 Nearest
   int aim_key = 0;    // index into kAimKeys
+  // Worker -> paint. True while the aim key is held with the game in front. The
+  // aim FOV brackets are only drawn then: a permanent ring around the crosshair
+  // is what the owner called "ugly", and it hides whatever stands behind it.
+  bool aim_active = false;
   int menu_key = 0;   // index into kMenuKeys
 };
 static const int kAimKeys[] = {VK_RBUTTON, VK_LBUTTON, VK_MENU, VK_SHIFT};
@@ -5699,6 +5703,24 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                      static_cast<int>(GetGValue(colour) * factor),
                      static_cast<int>(GetBValue(colour) * factor));
         };
+        // Every brush and pen the player pass needs, created once per paint. The
+        // pass used to create and delete eight GDI objects per player: twenty-
+        // seven players at sixty frames a second is thirteen thousand objects a
+        // second, and the paint lag in the run-16 log (78-105 ms) is what that
+        // costs. Nothing below creates a GDI object inside the loop any more.
+        HBRUSH role_fill[7];
+        HPEN chip_pens[7];
+        for (int i = 0; i < 7; ++i) {
+          role_fill[i] = CreateSolidBrush(role_slot_color(i));
+          chip_pens[i] = CreatePen(PS_SOLID, 1, dim(role_slot_color(i), 0.55f));
+        }
+        HBRUSH hp_fills[3] = {CreateSolidBrush(RGB(98, 224, 132)),
+                              CreateSolidBrush(RGB(240, 196, 84)),
+                              CreateSolidBrush(RGB(238, 88, 88))};
+        HBRUSH panel_brush = CreateSolidBrush(RGB(10, 9, 13));
+        HBRUSH chip_brush_shared = CreateSolidBrush(RGB(13, 12, 17));
+        HBRUSH plate_brush_shared = CreateSolidBrush(RGB(126, 180, 238));
+        HPEN plate_pen_shared = CreatePen(PS_SOLID, 1, RGB(10, 9, 14));
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
           if (e.self_player && g_ctx->hide_self) continue;
@@ -5826,15 +5848,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                {shield_x + 9, shield_y + 7},
                                {shield_x + 4, shield_y + 12},
                                {shield_x, shield_y + 7}};
-            HBRUSH plate = CreateSolidBrush(RGB(126, 180, 238));
-            HPEN plate_edge = CreatePen(PS_SOLID, 1, RGB(10, 9, 14));
-            HGDIOBJ old_brush = SelectObject(dc, plate);
-            HGDIOBJ old_pen = SelectObject(dc, plate_edge);
+            HGDIOBJ old_brush = SelectObject(dc, plate_brush_shared);
+            HGDIOBJ old_pen = SelectObject(dc, plate_pen_shared);
             Polygon(dc, shield, 5);
             SelectObject(dc, old_brush);
             SelectObject(dc, old_pen);
-            DeleteObject(plate);
-            DeleteObject(plate_edge);
           }
           if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
             // Magazine-style segmented bar: 3 px lit, 1 px gap. A solid block
@@ -5842,9 +5860,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // app, not as something that belongs in this game.
             const int bar_x = left - 10;
             RECT frame{bar_x - 1, top - 1, bar_x + 5, bottom + 1};
-            HBRUSH frame_brush = CreateSolidBrush(RGB(10, 9, 13));
-            FillRect(dc, &frame, frame_brush);
-            DeleteObject(frame_brush);
+            FillRect(dc, &frame, panel_brush);
             // Hairline frame around the track: without it the bar is a floating
             // coloured strip, with it the bar belongs to the box.
             SelectObject(dc, guide_pen);
@@ -5852,17 +5868,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             Rectangle(dc, bar_x - 1, top - 1, bar_x + 5, bottom + 1);
             SelectObject(dc, bar_brush);
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
-            const COLORREF fill_col = frac > 0.6f ? RGB(98, 224, 132)
-                                     : frac > 0.3f ? RGB(240, 196, 84)
-                                                   : RGB(238, 88, 88);
-            HBRUSH fill_brush = CreateSolidBrush(fill_col);
+            HBRUSH fill_brush = hp_fills[frac > 0.6f ? 0 : (frac > 0.3f ? 1 : 2)];
             const int filled = static_cast<int>((bottom - top) * frac);
             for (int y = bottom - 2; y > bottom - 2 - filled; y -= 4) {
               RECT seg{bar_x, y - 2, bar_x + 4, y + 1};
               if (seg.top < top) seg.top = top;
               FillRect(dc, &seg, fill_brush);
             }
-            DeleteObject(fill_brush);
           }
           // Real skeleton: the game's own Transform hierarchy, forward-kinematics
           // to world space and projected with the same camera as the box. Every
@@ -5894,26 +5906,22 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                   LineTo(dc, static_cast<int>(e.part_x[b]), static_cast<int>(e.part_y[b]));
                 }
               }
-              HBRUSH joint_brush = CreateSolidBrush(col);
               for (int part = 0; part < kAimPartCount; ++part) {
                 if (!e.part_ok[part]) continue;
                 RECT joint{static_cast<int>(e.part_x[part]) - 1,
                            static_cast<int>(e.part_y[part]) - 1,
                            static_cast<int>(e.part_x[part]) + 1,
                            static_cast<int>(e.part_y[part]) + 1};
-                FillRect(dc, &joint, joint_brush);
+                FillRect(dc, &joint, role_fill[slot]);
               }
-              DeleteObject(joint_brush);
             } else if (e.skel_count > 1) {
-              for (int pass = 0; pass < 2; ++pass) {
-                SelectObject(dc, pass == 0 ? skeleton_back_pen : role_pens[slot]);
-                for (int j = 0; j < e.skel_count; ++j) {
-                  const int parent = e.skel_parent[j];
-                  if (parent < 0 || parent >= e.skel_count) continue;
-                  MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
-                           static_cast<int>(e.skel_y[parent]), nullptr);
-                  LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
-                }
+              SelectObject(dc, guide_pen);
+              for (int j = 0; j < e.skel_count; ++j) {
+                const int parent = e.skel_parent[j];
+                if (parent < 0 || parent >= e.skel_count) continue;
+                MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
+                         static_cast<int>(e.skel_y[parent]), nullptr);
+                LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
               }
             }
           }
@@ -5965,20 +5973,14 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             const int chip_h = head_size.cy + meta_size.cy + 7;
             const int chip_x = static_cast<int>(cx) - chip_w / 2;
             const int chip_y = top - 7 - chip_h;
-            HBRUSH chip_brush = CreateSolidBrush(RGB(13, 12, 17));
-            HPEN chip_pen = CreatePen(PS_SOLID, 1, dim(col, 0.55f));
-            HGDIOBJ old_chip_brush = SelectObject(dc, chip_brush);
-            HGDIOBJ old_chip_pen = SelectObject(dc, chip_pen);
+            HGDIOBJ old_chip_brush = SelectObject(dc, chip_brush_shared);
+            HGDIOBJ old_chip_pen = SelectObject(dc, chip_pens[slot]);
             SetBkMode(dc, TRANSPARENT);
             RoundRect(dc, chip_x, chip_y, chip_x + chip_w, chip_y + chip_h, 9, 9);
             SelectObject(dc, old_chip_brush);
             SelectObject(dc, old_chip_pen);
-            DeleteObject(chip_brush);
-            DeleteObject(chip_pen);
             RECT rail{chip_x + 3, chip_y + 4, chip_x + 5, chip_y + chip_h - 4};
-            HBRUSH rail_brush = CreateSolidBrush(col);
-            FillRect(dc, &rail, rail_brush);
-            DeleteObject(rail_brush);
+            FillRect(dc, &rail, role_fill[slot]);
             SetTextColor(dc, RGB(240, 242, 248));
             SelectObject(dc, overlay_esp_font());
             TextOutW(dc, chip_x + chip_pad, chip_y + 3,
@@ -5989,6 +5991,15 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                      meta.c_str(), static_cast<int>(meta.size()));
           }
         }
+        for (int i = 0; i < 7; ++i) {
+          DeleteObject(role_fill[i]);
+          DeleteObject(chip_pens[i]);
+        }
+        for (HBRUSH brush : hp_fills) DeleteObject(brush);
+        DeleteObject(panel_brush);
+        DeleteObject(chip_brush_shared);
+        DeleteObject(plate_brush_shared);
+        DeleteObject(plate_pen_shared);
         if (g_ctx->show_cars) {
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -6096,7 +6107,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           }
           SelectObject(dc, oldbrush);
         }
-        if (g_ctx->aim) {
+        if (g_ctx->aim && g_ctx->aim_active) {
           // Four short brackets instead of a full circle: a thin ring around the
           // whole screen centre looks like a debug overlay, brackets look like a
           // sight. A three pixel dot marks the exact aim point in the middle.
@@ -6885,6 +6896,9 @@ static void esp_worker(Ctx* ui) {
     work.chain = chain; work.player_class = klass[6];
     set_runtime(ui, pid, true, "ESP connected - syncing validated players", false);
     ULONGLONG last_chain_check = 0, last_pid_check = 0;
+    // Consecutive failed chain validations; three in a row is a real match
+    // change, one or two are read hiccups.
+    uint32_t chain_fail_streak = 0;
     ULONGLONG last_car_refresh = 0, last_loot_refresh = 0, last_npc_refresh = 0;
     ULONGLONG last_diag = 0;
     ULONGLONG last_struct_refresh = 0;
@@ -6928,20 +6942,38 @@ static void esp_worker(Ctx* ui) {
         nzl::ChainResult fresh = nzl::resolve_chain_from_game(*mem, game_obj, off);
         const auto fresh_roster = fresh.ok ? nzl::read_dict(*mem, fresh.dict, off)
                                           : std::optional<nzl::DictHeader>{};
-        if (!fresh.ok || !chain_classes_match(*mem, fresh, klass) ||
-            !fresh_roster || fresh_roster->count <= 0) {
-          game_obj = 0; chain = {}; player_cache = {}; leave_match = true;
-          set_runtime(ui, pid, false, "Match changed - waiting to reconnect", true);
-          break;
+        const bool classes_ok = fresh.ok && chain_classes_match(*mem, fresh, klass);
+        const bool roster_ok = fresh_roster && fresh_roster->count > 0;
+        if (!fresh.ok || !classes_ok || !roster_ok) {
+          // One bad read used to be reported as "Match changed": the overlay
+          // dropped the whole cache, resized the ESP to nothing and rescanned the
+          // process for forty steps. In the motel that happened every few seconds
+          // and looked exactly like "the ESP appears and disappears". A match only
+          // counts as changed after three failed checks in a row - four and a half
+          // seconds - and the old chain, which still validates, is used until then.
+          if (chain_fail_streak < 3) {
+            ++chain_fail_streak;
+            log_line("[chain] check %u/3 failed (resolve=%d classes=%d roster=%d count=%d) - "
+                     "keeping the current match\n",
+                     chain_fail_streak, fresh.ok ? 1 : 0, classes_ok ? 1 : 0,
+                     fresh_roster ? 1 : 0, fresh_roster ? fresh_roster->count : -1);
+          } else {
+            log_line("[chain] three failed checks in a row - treating this as a match change\n");
+            game_obj = 0; chain = {}; player_cache = {}; leave_match = true;
+            set_runtime(ui, pid, false, "Match changed - waiting to reconnect", true);
+            break;
+          }
+        } else {
+          chain_fail_streak = 0;
+          if (fresh.dict != chain.dict || fresh.world_entities != chain.world_entities) {
+            player_cache = {};
+            work.cars.clear(); work.loot.clear(); work.structures.clear();
+            last_car_refresh = last_loot_refresh = last_struct_refresh = 0;
+            for (auto& path : work.struct_paths) path = {};
+            for (auto& attempts : work.struct_attempts) attempts = 0;
+          }
+          chain = fresh; work.chain = fresh;
         }
-        if (fresh.dict != chain.dict || fresh.world_entities != chain.world_entities) {
-          player_cache = {};
-          work.cars.clear(); work.loot.clear(); work.structures.clear();
-          last_car_refresh = last_loot_refresh = last_struct_refresh = 0;
-          for (auto& path : work.struct_paths) path = {};
-          for (auto& attempts : work.struct_attempts) attempts = 0;
-        }
-        chain = fresh; work.chain = fresh;
       }
       // Camera state is fetched in one driver round-trip. Keep the legacy
       // forward/right/up fields in the same batch as a fallback if the
@@ -7504,6 +7536,35 @@ static void esp_worker(Ctx* ui) {
             // a half-read hierarchy lands them all at the origin, and a latched
             // frame like that would keep projecting them for another 600 ms -
             // trading one visible bug for a worse one.
+            // A frame that classified only part of the body is completed from the
+            // latch. The logs show the same player alternating between nine, twelve
+            // and fourteen parts from pass to pass, and nine parts is a body with a
+            // missing arm or foot - that is what "the skeleton broke" looks like.
+            // Borrowing the last good joints for the missing limbs costs nothing
+            // while the body has not moved, and the result is stored again below so
+            // a run of thin frames cannot erode the figure one limb at a time.
+            if (latch.at && e.part_count > 0 && e.part_count < kAimPartCount &&
+                part_now - latch.at <= 1500) {
+              const nzl::Vec3f shift{e.pos.x - latch.body.x, e.pos.y - latch.body.y,
+                                     e.pos.z - latch.body.z};
+              const float moved = std::sqrt(shift.x * shift.x + shift.y * shift.y +
+                                            shift.z * shift.z);
+              if (moved < 2.5f) {
+                for (int part = 0; part < kAimPartCount; ++part) {
+                  if (e.part_ok[part] || !latch.ok[part]) continue;
+                  const nzl::Vec3f world{latch.world[part].x + shift.x,
+                                         latch.world[part].y + shift.y,
+                                         latch.world[part].z + shift.z};
+                  float sx = 0, sy = 0, depth = 0;
+                  if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
+                  e.part_world[part] = world;
+                  e.part_x[part] = sx;
+                  e.part_y[part] = sy;
+                  e.part_ok[part] = true;
+                  ++e.part_count;
+                }
+              }
+            }
             bool believable = false;
             if (e.part_count >= 8) {
               believable = true;
@@ -8179,6 +8240,27 @@ static void esp_worker(Ctx* ui) {
           const int index = (e.role >= 0 && e.role < kRoleCount) ? e.role : kRoleCount;
           ++role_hist[index];
         }
+        // Every player in the 2026-12-01 report came out as role 6 ("HUBBER") and
+        // the [core] lines showed the same description pointer for all of them
+        // (printed as slot=). If the pointer really is shared the role read is
+        // meaningless, so count how many different description objects the cache
+        // holds and say so in the log instead of colouring everybody the same.
+        {
+          std::vector<uint64_t> descriptions;
+          descriptions.reserve(player_cache.entries.size());
+          for (const auto& entry : player_cache.entries)
+            if (entry.role_desc) descriptions.push_back(entry.role_desc);
+          std::sort(descriptions.begin(), descriptions.end());
+          const size_t distinct =
+              static_cast<size_t>(std::unique(descriptions.begin(), descriptions.end()) -
+                                  descriptions.begin());
+          if (!descriptions.empty())
+            log_line("[roles] %zu descriptions for %zu players%s\n", distinct,
+                     descriptions.size(),
+                     distinct <= 1 && descriptions.size() > 3
+                         ? " - one shared description, role colour is not real"
+                         : "");
+        }
         log_line("[roles] settler=%zu citizen=%zu robber=%zu cop=%zu clan=%zu prisoner=%zu "
                  "hubber=%zu unknown=%zu (compare with the game's own role list)\n",
                  role_hist[0], role_hist[1], role_hist[2], role_hist[3], role_hist[4],
@@ -8318,6 +8400,20 @@ static void esp_worker(Ctx* ui) {
                             (GetAsyncKeyState(aim_key) & 0x8000) != 0;
       if (!aim_held) {
         aim_state = {};
+        static ULONGLONG aim_idle_log = 0;
+        const ULONGLONG aim_idle_now = GetTickCount64();
+        if (work.aim && (!aim_idle_log || aim_idle_now - aim_idle_log >= 5000)) {
+          aim_idle_log = aim_idle_now;
+          // "The aim does not work" looks exactly like "the aim key is not down" in
+          // the log, so print the three gates that can block it. menu=1 means the
+          // menu is open, fg=0 means Windows does not report the game as the
+          // foreground window (borderless fullscreen can do that), key=0 means the
+          // key the owner picked is not being pressed.
+          log_line("[aim] idle: menu=%d fg=%d key=%d(VK 0x%02X) fov=%.0f px smooth=%.1f\n",
+                   work.menu ? 1 : 0, foreground_pid == pid ? 1 : 0,
+                   (GetAsyncKeyState(aim_key) & 0x8000) != 0 ? 1 : 0, aim_key,
+                   static_cast<double>(work.aim_fov), static_cast<double>(work.aim_smooth));
+        }
       } else {
         const float cx = view.width * 0.5f, cy = view.height * 0.5f;
         // Candidate = whoever is closest to the crosshair, but the current lock
@@ -8658,6 +8754,7 @@ static void esp_worker(Ctx* ui) {
         ui->big_map_open = work.big_map_open;
         // The friend list and the click counters are the worker's copy; the menu
         // only reads them.
+        ui->aim_active = aim_held;
         ui->friends = work.friends;
         ui->friend_mark_seq = work.friend_mark_seq;
         ui->friend_clear_seq = work.friend_clear_seq;

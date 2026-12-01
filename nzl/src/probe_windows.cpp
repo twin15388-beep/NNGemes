@@ -2085,6 +2085,10 @@ int main(int argc, char** argv) {
           std::optional<uint64_t> game = live_chain.game;
           std::unordered_set<uint64_t> visited;
           size_t interesting = 0, descriptions = 0, numeric_labels = 0;
+          // How many text-bearing components the hunt walked into and how many
+          // strings it printed. A zero here means the graph walk never reached the
+          // HUD, which is a different problem from the HUD having no money.
+          size_t text_objects = 0, text_lines = 0;
           const ULONGLONG hunt_deadline = GetTickCount64() + 4000;
           if (game && nzl::plausible_ptr(*game)) queue.push_back({*game, 0});
           static const char* const kNeedles[] = {
@@ -2102,24 +2106,37 @@ int main(int argc, char** argv) {
             // A money counter, if the game has one on screen, is a text label: a
             // bare number exists nowhere else in this graph. DirtyCashModel held
             // no wallet (its words are constant and it has no dictionary), so this
-            // prints every label whose text is only digits - the next run shows
-            // which of them moves when cash changes.
-            if (numeric_labels < 40 && std::strcmp(name, "TextLabel`1") == 0) {
-              for (uint32_t field = 0x10; field < 0x80; field += 8) {
+            // prints the text the HUD is actually made of and marks the numeric
+            // ones - the next run shows which of them moves when cash changes.
+            //
+            // Round 3 gated this on the class name "TextLabel`1" and probes 35-37
+            // printed no [uitext] line at all, so the game does not use that
+            // component. The gate is now any class whose name mentions Text, Label
+            // or TMP, the field scan runs to +0x120 (TMP keeps m_text well past the
+            // uGUI offset), and every string found is printed, not only the digits.
+            if (text_objects < 400 && text_lines < 80 &&
+                (std::strstr(name, "Text") || std::strstr(name, "Label") ||
+                 std::strstr(name, "TMP"))) {
+              ++text_objects;
+              for (uint32_t field = 0x10; field < 0x120; field += 8) {
                 const auto pointer = mem.ptr(node.addr + field);
                 if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
-                char value[24]{};
+                char value[68]{};
                 if (!walk_string(*pointer, value, sizeof(value))) continue;
-                bool digits_only = value[0] != 0;
+                size_t length = std::strlen(value);
+                if (length < 2) continue;
+                bool digits_only = true;
                 for (const char* ch = value; *ch; ++ch) {
-                  if (*ch >= '0' && *ch <= '9') continue;
-                  digits_only = false;
-                  break;
+                  const bool ok = (*ch >= '0' && *ch <= '9') || *ch == ' ' || *ch == ',' ||
+                                  *ch == '.' || *ch == ':' || *ch == '/' || *ch == '%' ||
+                                  *ch == '$' || *ch == '-' || *ch == '+';
+                  if (!ok) { digits_only = false; break; }
                 }
-                if (!digits_only) continue;
-                ++numeric_labels;
-                logf("[uitext] 0x%llX +0x%02X \"%s\"\n",
-                     static_cast<unsigned long long>(node.addr), field, value);
+                if (digits_only) ++numeric_labels;
+                ++text_lines;
+                logf("[uitext] %s0x%llX %s +0x%02X \"%s\"\n",
+                     digits_only ? "# " : "  ",
+                     static_cast<unsigned long long>(node.addr), name, field, value);
                 break;
               }
             }
@@ -2169,8 +2186,10 @@ int main(int argc, char** argv) {
               queue.push_back({value, static_cast<uint8_t>(node.depth + 1)});
             }
           }
-          logf("[hunt] done: %zu objects, %zu named hits, %zu item descriptions\n",
-               visited.size(), interesting, descriptions);
+          logf("[hunt] done: %zu objects, %zu named hits, %zu item descriptions, "
+               "%zu text components, %zu strings (%zu numeric)\n",
+               visited.size(), interesting, descriptions, text_objects, text_lines,
+               numeric_labels);
         }
 
         // 1) Loot: the first objects of every loot dictionary.
