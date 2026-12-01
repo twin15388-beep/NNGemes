@@ -1973,6 +1973,16 @@ int main(int argc, char** argv) {
                 const auto value = mem.i32(*wrapper + 0x18);
                 return value ? *value : -999;
               };
+              // The replicated value behind a wrapper, without the
+              // plausibility filter: a null here is a real "nothing in hands",
+              // a non-null that fails to resolve into a description is a wrong
+              // path. Run 16 printed desc=0x0 for all players including the local
+              // one, so the two cases have to be told apart.
+              auto wrapper_value = [&](uint64_t wrapper) -> uint64_t {
+                if (!nzl::plausible_ptr(wrapper) || wrapper > UINT64_MAX - 0x18) return 0;
+                const auto value = mem.ptr(wrapper + 0x18);
+                return value ? *value : 0;
+              };
               const int hp = inline_i32(private_data, 0x38);
               const int armour = inline_i32(public_data, 0x38);
               const int dead = inline_i32(common, 0xE0);
@@ -1991,14 +2001,22 @@ int main(int argc, char** argv) {
               logf("[esp]   role wrap=0x%llX desc=0x%llX id=\"%s\"\n",
                    static_cast<unsigned long long>(role_wrapper),
                    static_cast<unsigned long long>(role_description), role_id);
-              logf("[esp]   hands wrap=0x%llX desc=0x%llX id=\"%s\"\n",
+              logf("[esp]   hands wrap=0x%llX raw=0x%llX desc=0x%llX id=\"%s\"\n",
                    static_cast<unsigned long long>(hands_wrapper),
+                   static_cast<unsigned long long>(wrapper_value(hands_wrapper)),
                    static_cast<unsigned long long>(hands_description), hands_id);
               logf("[esp]   shot wrap=0x%llX desc=0x%llX id=\"%s\"\n",
                    static_cast<unsigned long long>(shot_wrapper),
                    static_cast<unsigned long long>(shot_description), shot_id);
-              logf("[esp]   hp=%d max=%d armor=%d dead=%d crouch=%d vehicle=%d\n",
-                   hp, maxhp ? *maxhp : -1, armour, dead, crouch, vehicle);
+              // IsArmed (CommonData+0x108) and BattleStance (+0x100): if the game
+              // says a body is armed while ItemInHands is null, the item pointer is
+              // the wrong path and not the player's inventory. If it says unarmed,
+              // the empty label was the truth.
+              const int armed = inline_i32(common, 0x108);
+              const int stance = inline_i32(common, 0x100);
+              logf("[esp]   hp=%d max=%d armor=%d dead=%d crouch=%d vehicle=%d armed=%d "
+                   "stance=%d\n",
+                   hp, maxhp ? *maxhp : -1, armour, dead, crouch, vehicle, armed, stance);
             }
           }
         }
@@ -2066,7 +2084,7 @@ int main(int argc, char** argv) {
           std::vector<HuntNode> queue;
           std::optional<uint64_t> game = live_chain.game;
           std::unordered_set<uint64_t> visited;
-          size_t interesting = 0, descriptions = 0;
+          size_t interesting = 0, descriptions = 0, numeric_labels = 0;
           const ULONGLONG hunt_deadline = GetTickCount64() + 4000;
           if (game && nzl::plausible_ptr(*game)) queue.push_back({*game, 0});
           static const char* const kNeedles[] = {
@@ -2081,6 +2099,30 @@ int main(int argc, char** argv) {
             if (!visited.insert(node.addr).second) continue;
             char name[NA_KLASS_MAX_NAME_BYTES]{};
             if (!walk_class(node.addr, name, sizeof(name))) continue;
+            // A money counter, if the game has one on screen, is a text label: a
+            // bare number exists nowhere else in this graph. DirtyCashModel held
+            // no wallet (its words are constant and it has no dictionary), so this
+            // prints every label whose text is only digits - the next run shows
+            // which of them moves when cash changes.
+            if (numeric_labels < 40 && std::strcmp(name, "TextLabel`1") == 0) {
+              for (uint32_t field = 0x10; field < 0x80; field += 8) {
+                const auto pointer = mem.ptr(node.addr + field);
+                if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+                char value[24]{};
+                if (!walk_string(*pointer, value, sizeof(value))) continue;
+                bool digits_only = value[0] != 0;
+                for (const char* ch = value; *ch; ++ch) {
+                  if (*ch >= '0' && *ch <= '9') continue;
+                  digits_only = false;
+                  break;
+                }
+                if (!digits_only) continue;
+                ++numeric_labels;
+                logf("[uitext] 0x%llX +0x%02X \"%s\"\n",
+                     static_cast<unsigned long long>(node.addr), field, value);
+                break;
+              }
+            }
             bool worth_printing = false;
             for (const char* needle : kNeedles) {
               if (std::strstr(name, needle) == nullptr) continue;
@@ -2271,6 +2313,14 @@ int main(int argc, char** argv) {
                   nzl::dict_value_at(mem, *roster, static_cast<int>(index), offsets);
               if (!entry || !nzl::plausible_ptr(*entry)) continue;
               walk("player character", *entry);
+              // BattleCharacterModel+0x170 ItemInHandsModel -> +0x10 EquipItemModel.
+              // The replicated CommonData.ItemInHands is null in run 33/34 for
+              // every body, so this is the other place an equipped item can live.
+              if (*entry <= UINT64_MAX - 0x170) {
+                const auto hands_model = mem.ptr(*entry + 0x170);
+                if (hands_model && nzl::plausible_ptr(*hands_model))
+                  walk("item in hands model", *hands_model);
+              }
               ++walked_players;
             }
           }

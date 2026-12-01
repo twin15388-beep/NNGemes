@@ -1351,7 +1351,12 @@ static bool refresh_player_records(Ctx& c, PlayerCache& cache) {
       add_pointer_field(e.character, c.off.role_primitive, 8,
                         indices[i].role_primitive);
     e.hp_value_addr = e.hp_max_addr = e.armor_value_addr = e.role_index_addr = 0;
-    e.hp = -1; e.maxhp = 0; e.armor = false; e.role = -2;
+    // Health is reset every pass: a remote's health is server-sided, so -1 is the
+    // honest answer there. Role and armour are not reset here - both are constant
+    // for a match, and the pass that reads them comes back empty now and then.
+    // Wiping them is what made every second [core] line print role=-2 and painted
+    // the radar blips "unknown"; the id check below clears them for a new body.
+    e.hp = -1; e.maxhp = 0;
   }
   auto record_values = batch_read_fields(c.pid, fields);
   auto field_value = [&](int index) -> uint64_t {
@@ -1362,7 +1367,16 @@ static bool refresh_player_records(Ctx& c, PlayerCache& cache) {
   for (size_t i = 0; i < n; ++i) {
     auto& e = cache.entries[i];
     const int32_t id = static_cast<int32_t>(static_cast<uint32_t>(field_value(indices[i].id)));
-    if (e.id != id) e.nickname.clear();
+    if (e.id != id) {
+      // A different body in the same cache slot: nothing about the old one is
+      // valid any more, role and armour included.
+      e.nickname.clear();
+      e.role = -2;
+      e.role_name[0] = 0;
+      e.armor = false;
+      e.weapon.clear();
+      e.weapon_seen_at = 0;
+    }
     e.id = id;
     e.transform = field_value(indices[i].transform);
     // The byte at char_is_dead is a flags mask (live values 0x20/0x40/0x80/
@@ -2244,12 +2258,14 @@ static void refresh_player_metadata(Ctx& c, PlayerCache& cache) {
     else e.hp = -1;
     if (x.maxhp >= 0) { int32_t v = (int32_t)(uint32_t)values[x.maxhp]; e.maxhp = (v > 0 && v <= 100000) ? v : 0; }
     else e.maxhp = 0;
-    // Armour came back 1 for every player in the 2026-11-29 log, which is the
-    // same signature the role chain had before it was dropped: a chain that
-    // resolves to a constant. It is kept only where health itself is real
-    // (health is server-sided for everyone but the local player, so this is the
-    // local player), never for the rest of the lobby.
-    e.armor = x.armor >= 0 && values[x.armor] != 0 && e.hp > 0;
+    // Armour is whatever the replicated HasArmor bool (PublicData+0x38) said in
+    // the first pass. This line used to overwrite it from the armour primitive
+    // chain, gated on `e.hp > 0` - and health is server-sided for everyone but the
+    // local player, so the gate could only ever pass for the owner: no remote
+    // could show a plate, whatever the game said. The chain value is not used as
+    // an answer on its own; it resolved to a constant 1 for every player in the
+    // 2026-11-29 log, which is the signature of a wrong path.
+    (void)x;
     e.role_raw = (x.role >= 0) ? static_cast<int32_t>(values[x.role]) : -1;
     // Same rule as refresh_core_stats: 0 is a valid role, so an in-range read
     // proves nothing - and the role is no longer written from here at all. It
@@ -6666,6 +6682,10 @@ static void esp_worker(Ctx* ui) {
     // leaves a ripple.
     float aim_x = 0, aim_y = 0;
     bool have_aim = false;
+    // When the target was last seen at all. A single frame without a target used
+    // to wipe the whole lock, and the reticle snapped when the same player came
+    // back - the 30 px jerk in the run-16 log.
+    ULONGLONG last_seen = 0;
   } aim_state{};
   while (!g_stop.load()) {
     DWORD pid = find_pid(L"ROB RUN.exe");
@@ -7508,7 +7528,11 @@ static void esp_worker(Ctx* ui) {
                   const float dx = e.part_x[previous] - cross_x;
                   const float dy = e.part_y[previous] - cross_y;
                   const float previous_d2 = dx * dx + dy * dy;
-                  if (previous_d2 <= best_d2 * 1.35f + 16.0f) {
+                  // 1.5x plus ten pixels: at ninety metres the head, the chest
+                  // and the pelvis are twenty to thirty pixels apart, and a one
+                  // pixel flicker in the projection was enough to pass the old
+                  // 1.35x + 4 px margin and move the reticle a whole body segment.
+                  if (previous_d2 <= best_d2 * 2.25f + 100.0f) {
                     picked = previous;
                     best_d2 = previous_d2;
                   }
@@ -7936,7 +7960,7 @@ static void esp_worker(Ctx* ui) {
         if (!e.on_screen || e.self_player) continue;
         if (!(e.part_ok[kPartShoulderL] && e.part_ok[kPartShoulderR])) continue;
         const float sx_l = e.part_x[kPartShoulderL], sx_r = e.part_x[kPartShoulderR];
-        if (std::fabs(sx_r - sx_l) < 3.0f) continue;
+        if (std::fabs(sx_r - sx_l) < 1.5f) continue;
         e.lx = std::min(sx_l, sx_r);
         e.rx = std::max(sx_l, sx_r);
         e.box_valid = true;
@@ -8243,7 +8267,11 @@ static void esp_worker(Ctx* ui) {
           }
         }
         if (!target && !car_target) {
-          aim_state = {};
+          // Lost for one frame is not lost: the body may be outside the screen
+          // rectangle for a tick, or its rig may be re-read. The lock, the chosen
+          // body part and the filter survive 250 ms, so a target that reappears is
+          // still the same engagement instead of a fresh snap.
+          if (!aim_state.last_seen || aim_now - aim_state.last_seen > 250) aim_state = {};
         } else {
           // One id space for both kinds: a player uses his entity id, a car uses
           // a negative index, so the lock hysteresis works the same for both.
@@ -8257,6 +8285,7 @@ static void esp_worker(Ctx* ui) {
             aim_state.target = target_id;
             aim_state.acquired = aim_now;
           }
+          aim_state.last_seen = aim_now;
           if (target && target->point_pick >= 0) aim_state.point = target->point_pick;
           // Reaction delay: a human does not move the crosshair on the first
           // frame a head appears.
