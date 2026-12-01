@@ -6775,47 +6775,135 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // (one pass over the image plus one name read per distinct pointer into it) is
 // paid after a game update, not in a normal match.
 static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
-                               uint32_t class_name_offset,
+                               uint32_t& class_name_offset,
                                const nzl::game_profile::GameProfile& profile,
                                uint64_t klass[7]) {
   const size_t count = std::min<size_t>(profile.type_info.size(), 7);
   if (!count || !image_size) return 0;
   bool found[7] = {false, false, false, false, false, false, false};
   const uint64_t limit = std::min<uint64_t>(image_size, 0x18000000ull);
-  constexpr size_t kChunk = 1u << 20;
-  std::vector<uint8_t> chunk(kChunk);
-  std::unordered_map<uint64_t, uint64_t> targets;  // class pointer -> slot rva
-  const ULONGLONG deadline = GetTickCount64() + 15000;
-  for (uint64_t base = 0; base + 8 <= limit; base += kChunk) {
-    const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, limit - base));
-    if (!mem.read(ga + base, chunk.data(), want)) continue;
-    for (size_t off = 0; off + 8 <= want; off += 8) {
-      uint64_t value = 0;
-      std::memcpy(&value, chunk.data() + off, sizeof(value));
-      if (value < ga || value >= ga + image_size || (value & 7)) continue;
-      targets.emplace(value, base + off);
-    }
-    if (GetTickCount64() > deadline) break;
-  }
-  log_line("[classes] relocation: %zu class pointers reachable from the image\n",
-           targets.size());
+  // The slots hold pointers to Il2CppClass objects, which live on the heap - NOT
+  // inside the image. The first attempt of this scan looked only for pointers
+  // into the image and reported "0 class pointers reachable", which was true and
+  // useless: a class object is a 0x224xxxxxxxx address.
+  auto plausible_class_pointer = [&](uint64_t value) {
+    return value > 0x10000ull && value < 0x7FFFFFFFFFFFull && (value & 7) == 0;
+  };
+  std::unordered_set<uint64_t> seen;         // candidate class pointers
+  std::unordered_map<uint64_t, uint64_t> slot_of;  // class pointer -> slot rva
+  size_t pages_read = 0, pages_failed = 0;
+  // 4 KiB at a time: this driver silently refuses a one-megabyte read, and a
+  // refused chunk used to look exactly like "the table is not there".
+  constexpr size_t kPage = 4096;
+  std::vector<uint8_t> page(kPage);
+  const ULONGLONG deadline = GetTickCount64() + 20000;
   size_t hits = 0;
-  for (const auto& entry : targets) {
-    const auto name = read_klass_name(mem, entry.first, class_name_offset);
-    if (!name) continue;
-    for (size_t i = 0; i < count; ++i) {
-      if (found[i] || *name != profile.type_info[i].class_name) continue;
-      found[i] = true;
-      klass[i] = entry.first;
-      ++hits;
-      log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX\n",
-               profile.type_info[i].class_name.data(),
-               static_cast<unsigned long long>(entry.second),
-               static_cast<unsigned long long>(profile.type_info[i].rva.value),
-               static_cast<unsigned long long>(entry.first));
+
+  // Which byte offset inside the class object holds its name is also part of the
+  // profile and can move with a patch. Trying a few known layouts costs nothing
+  // once the candidate pointers are in hand, and it turns "0 relocated" into an
+  // answer instead of a dead end.
+  auto evaluate = [&](uint32_t name_offset, bool commit, size_t limit_candidates) -> size_t {
+    size_t got = 0;
+    bool matched[7] = {false, false, false, false, false, false, false};
+    size_t walked = 0;
+    for (const auto& entry : slot_of) {
+      if (got >= count || walked++ >= limit_candidates || GetTickCount64() > deadline) break;
+      const auto name = read_klass_name(mem, entry.first, name_offset);
+      if (!name) continue;
+      for (size_t i = 0; i < count; ++i) {
+        if (matched[i] || *name != profile.type_info[i].class_name) continue;
+        matched[i] = true;
+        ++got;
+        if (commit) {
+          found[i] = true;
+          klass[i] = entry.first;
+          log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX\n",
+                   profile.type_info[i].class_name.data(),
+                   static_cast<unsigned long long>(entry.second),
+                   static_cast<unsigned long long>(profile.type_info[i].rva.value),
+                   static_cast<unsigned long long>(entry.first));
+        }
+      }
     }
-    if (hits >= count) break;
+    return got;
+  };
+  auto check_candidates = [&]() {
+    const size_t before = hits;
+    hits = evaluate(class_name_offset, true, SIZE_MAX);
+    (void)before;
+  };
+  auto scan_range = [&](uint64_t begin, uint64_t end) {
+    begin &= ~7ull;
+    for (uint64_t at = begin; at + 8 <= end && hits < count; at += kPage) {
+      if (GetTickCount64() > deadline) return;
+      const size_t want = static_cast<size_t>(std::min<uint64_t>(kPage, end - at));
+      if (!mem.read(ga + at, page.data(), want)) { ++pages_failed; continue; }
+      ++pages_read;
+      // A type-info table is a RUN of eight-byte slots each holding a class
+      // pointer. Considering only pointers that sit in a run of at least eight
+      // cuts the candidate set from "every pointer in a 148 MB image" to the few
+      // thousand array slots, which is the difference between a two-second scan
+      // and a two-minute one.
+      const size_t words = want / 8;
+      size_t run_start = 0;
+      auto flush_run = [&](size_t run_end) {
+        if (run_end - run_start < 8) return;
+        for (size_t w = run_start; w < run_end; ++w) {
+          uint64_t value = 0;
+          std::memcpy(&value, page.data() + w * 8, sizeof(value));
+          if (slot_of.size() < 200000 && seen.insert(value).second)
+            slot_of.emplace(value, at + w * 8);
+        }
+      };
+      for (size_t w = 0; w < words; ++w) {
+        uint64_t value = 0;
+        std::memcpy(&value, page.data() + w * 8, sizeof(value));
+        if (plausible_class_pointer(value)) continue;
+        flush_run(w);
+        run_start = w + 1;
+      }
+      flush_run(words);
+      // Every so often, spend the name reads on what has been collected so far:
+      // the table is found long before the whole image has been walked.
+      if (seen.size() > 4096 && (at & 0xFFFFF) == 0) check_candidates();
+    }
+    check_candidates();
+  };
+
+  // Phase 1: around the stale slots. The type-info table is one contiguous
+  // array, so a patch usually moves it by kilobytes, not megabytes.
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  const uint64_t window = 0x200000;  // 2 MB either side
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t rva = profile.type_info[i].rva.value;
+    if (!rva) continue;
+    const uint64_t begin = rva > window ? rva - window : 0;
+    ranges.emplace_back(begin, std::min<uint64_t>(rva + window, limit));
   }
+  for (const auto& range : ranges) {
+    if (hits >= count) break;
+    scan_range(range.first, range.second);
+  }
+  const size_t phase1 = hits;
+  if (hits == 0 && !slot_of.empty()) {
+    // Nothing matched with the profile's name offset: try the layouts Unity has
+    // used for Il2CppClass::name.
+    for (const uint32_t alt : {0x10u, 0x08u, 0x18u}) {
+      if (alt == class_name_offset) continue;
+      if (evaluate(alt, false, 6000) < 3) continue;
+      const uint32_t was = class_name_offset;
+      hits = evaluate(alt, true, SIZE_MAX);
+      class_name_offset = alt;
+      log_line("[classes] class name lives at +0x%X in this build (profile said +0x%X)\n",
+               alt, was);
+      break;
+    }
+  }
+  if (hits < count) scan_range(0, limit);
+  log_line("[classes] relocation: %zu candidate class pointers, %zu pages "
+           "(%zu unreadable), %zu of %zu found by name (phase 1: %zu)\n",
+           seen.size(), pages_read, pages_failed, hits, count, phase1);
   // Paste-ready, so the next build is exact instead of searching every session.
   if (hits)
     log_line("[classes] paste: %s\n", [&] {

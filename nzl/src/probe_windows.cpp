@@ -423,9 +423,16 @@ int main(int argc, char** argv) {
         logf("[klass] SWEEP FOUND %s at image+0x%llX (profile claims 0x%llX), %u candidates\n",
              wanted.c_str(), static_cast<unsigned long long>(found_rva),
              static_cast<unsigned long long>(slot.rva.value), examined);
+      else if (na_klass_sweep(klass_read, read_ctx, ga, slot.rva.value, 0x2000000,
+                              name_off, wanted.c_str(), 400000, page.data(), &examined,
+                              &found_rva))
+        logf("[klass] WIDE SWEEP FOUND %s at image+0x%llX (profile claims 0x%llX) after "
+             "%u candidates - paste it into game_profile.h\n",
+             wanted.c_str(), static_cast<unsigned long long>(found_rva),
+             static_cast<unsigned long long>(slot.rva.value), examined);
       else
-        logf("[klass] sweep +-0x%X around 0x%llX: %u candidates, no %s. Either the RVA "
-             "is not a class slot or the name offset 0x%llX is wrong.\n",
+        logf("[klass] sweep +-0x%X and +-0x2000000 around 0x%llX: %u candidates, no %s. "
+             "Either the RVA is not a class slot or the name offset 0x%llX is wrong.\n",
              NA_KLASS_DEFAULT_WINDOW, static_cast<unsigned long long>(slot.rva.value),
              examined, wanted.c_str(), static_cast<unsigned long long>(name_off));
     };
