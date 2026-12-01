@@ -39,6 +39,7 @@
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
 #include "nzl/nzl_version.h"
+#include "nzl/nzl_diag.h"
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/skeleton.h"
@@ -48,6 +49,7 @@
 // Defined far below; the metadata timing line next to the roster
 // synchronisation needs it long before that point in the file.
 static void log_line(const char* fmt, ...);
+
 
 
 static DWORD find_pid(const wchar_t* name) {
@@ -4490,6 +4492,38 @@ static bool g_cache_saved_classes = false;
 static bool g_cache_saved_chain = false;
 
 // ---------------------------------------------------------------------------
+// Mirror the log into the folder the owner syncs (Dropbox / OneDrive / Yandex).
+//
+// A pasted line is not evidence: the last one came from an exe built from no
+// commit of this repository. A file the binary wrote itself, under the version it
+// prints, is. Throttled to once every 10 s and always at exit, because copying a
+// few KB into a synced folder on every status change would be its own bug.
+static std::string g_mirror_folder;
+static bool g_mirror_checked = false;
+static ULONGLONG g_mirror_last = 0;
+static void mirror_log(bool force) {
+  if (!g_mirror_checked) {
+    g_mirror_checked = true;
+    char folder[MAX_PATH * 2] = {};
+    char env[64] = {};
+    if (nzl_diag_mirror_folder(folder, sizeof(folder), env, sizeof(env))) {
+      g_mirror_folder = folder;
+      log_line("[diag] logs mirror to %s (via %s)\n", g_mirror_folder.c_str(), env);
+    } else {
+      log_line("[diag] no synced folder found; logs stay in %s\n",
+               g_artifact_folder.empty() ? "<unknown>" : g_artifact_folder.c_str());
+    }
+  }
+  if (g_mirror_folder.empty()) return;
+  const ULONGLONG now = GetTickCount64();
+  if (!force && now - g_mirror_last < 10000) return;
+  g_mirror_last = now;
+  if (g_overlay_log) std::fflush(g_overlay_log);
+  const std::string source = g_artifact_folder + "nzl_overlay.txt";
+  nzl_diag_copy(source.c_str(), g_mirror_folder.c_str(), "nzl_overlay.txt");
+}
+
+// ---------------------------------------------------------------------------
 // The measured profile, persisted between sessions (na_profile_cache.h).
 //
 // Round 18 made the build-dependent numbers measurable; this is what stops the
@@ -6952,6 +6986,7 @@ static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& statu
   if (menu_status_changed) {
     log_line("[NZL %s] %s\n", NZL_SOURCE_ID, status.c_str());
     std::fflush(stdout);
+    mirror_log(false);
   }
   if (overlay) InvalidateRect(overlay, nullptr, FALSE);
   if (menu && menu_status_changed) InvalidateRect(menu, nullptr, FALSE);
@@ -7211,7 +7246,7 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
 // would otherwise have no field layout to work with.
 static bool ensure_field_layout(nzl::IMemory& mem, uint64_t ga, const uint64_t klass[7]) {
   if (g_il2cpp_ready) return true;
-  if (!ga || !klass[0]) return false;
+  if (!ga) return false;
   struct ReadCtx { const nzl::IMemory* mem; };
   ReadCtx read_ctx{&mem};
   const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
@@ -7220,26 +7255,47 @@ static bool ensure_field_layout(nzl::IMemory& mem, uint64_t ga, const uint64_t k
   };
   char why[192] = {0};
   na_il2cpp_pe pe{};
-  if (!na_il2cpp_pe_parse(read, &read_ctx, ga, &pe, why, sizeof(why))) {
-    log_line("[field] no PE: %s\n", why);
-    return false;
-  }
   na_il2cpp_fieldinfo fi{};
-  const NA_U32 got = na_il2cpp_measure_fieldinfo(read, &read_ctx, ga, &pe, &fi);
-  if (!na_il2cpp_probe_field_array(read, &read_ctx, klass[0], &fi, why, sizeof(why))) {
-    log_line("[field] field layout not found (%u/2 getters): %s\n",
-             static_cast<unsigned>(got), why);
+  NA_U32 got = 0;
+  if (na_il2cpp_pe_parse(read, &read_ctx, ga, &pe, why, sizeof(why))) {
+    got = na_il2cpp_measure_fieldinfo(read, &read_ctx, ga, &pe, &fi);
+    g_measured_build_stamp = pe.time_date_stamp;
+  } else {
+    log_line("[field] no PE header: %s\n", why);
+  }
+  if (got < 2u) {
+    // The two FieldInfo getters are the only reason this needs exports. A game
+    // update can change the stub encoding and leave the class arrays perfectly
+    // readable, and then "0/2 getters" used to mean "no chain this session". The
+    // layout is therefore probed out of the class objects instead: an array of
+    // FieldInfo with six printable, distinct names is its own proof.
+    log_line("[field] getters %u/2 - probing the layout out of the class arrays\n",
+             static_cast<unsigned>(got));
+  }
+  bool ok = false;
+  for (size_t i = 0; i < 7 && !ok && ga; ++i) {
+    if (!klass[i]) continue;
+    na_il2cpp_fieldinfo probe = fi;   // keeps whatever the exports managed to prove
+    if (na_il2cpp_probe_field_array(read, &read_ctx, klass[i], &probe, why, sizeof(why))) {
+      fi = probe;
+      ok = true;
+      log_line("[field] layout probed on class slot %zu\n", i);
+    }
+  }
+  if (!ok) {
+    log_line("[field] field layout not found (%u/2 getters): %s\n", static_cast<unsigned>(got),
+             why);
     return false;
   }
   g_il2cpp_pe = pe;
   g_il2cpp_fields = fi;
+  g_il2cpp_name_off = fi.name_off;
   g_il2cpp_ready = true;
-  g_measured_build_stamp = pe.time_date_stamp;
   log_line("[field] layout measured: getters %u/2 name=+0x%X offset=+0x%X "
            "klass->fields=+0x%X sizeof(FieldInfo)=0x%X\n",
            static_cast<unsigned>(got), static_cast<unsigned>(fi.name_off),
-           static_cast<unsigned>(fi.offset_off),
-           static_cast<unsigned>(fi.class_fields_off), static_cast<unsigned>(fi.stride));
+           static_cast<unsigned>(fi.offset_off), static_cast<unsigned>(fi.class_fields_off),
+           static_cast<unsigned>(fi.stride));
   return true;
 }
 
@@ -10164,5 +10220,6 @@ int main() {
     std::fclose(g_overlay_log);
     g_overlay_log = nullptr;
   }
+  mirror_log(true);   // the last state is the one worth syncing
   return 0;
 }

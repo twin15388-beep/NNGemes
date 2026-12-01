@@ -782,6 +782,54 @@ void test_layout_d_no_exports() {
   CHECK_EQ(L.image_va, 0ull);
 }
 
+
+/* The chain needs the FieldInfo layout, and until now that layout came only from
+ * two exported getters. An update that changes the stub encoding leaves the class
+ * arrays readable, and then "getters 0/2" must not end the session: the layout is
+ * proved by the objects themselves - six printable, distinct field names, plus
+ * small non-negative offsets. This is that path, on an image whose export
+ * directory is gone. */
+void test_field_layout_without_exports() {
+  std::printf("-- FieldInfo without exports: the layout is probed out of the class\n");
+  World w;
+  w.layout.strip_exports = true;
+  build_world(w);
+  w.reader.space = &w.space;
+  std::map<std::string, NA_U32> cursor;
+  Graph g;
+  build_object_graph(w, g, cursor);   // class objects + their FieldInfo arrays
+
+  na_il2cpp_pe pe{};
+  char why[256] = {0};
+  CHECK(na_il2cpp_pe_parse(read_cb, &w.reader, kImageBase, &pe, why, sizeof(why)));
+  CHECK_EQ(pe.export_rva, 0u);
+
+  na_il2cpp_fieldinfo fi{};
+  CHECK_EQ(na_il2cpp_measure_fieldinfo(read_cb, &w.reader, kImageBase, &pe, &fi), 0u);
+  CHECK(fi.name_evidence == NA_IL2CPP_EV_NONE);
+
+  /* No decoded evidence: the probe has to find array, stride, name and offset. */
+  CHECK(na_il2cpp_probe_field_array(read_cb, &w.reader, w.klass["Game"], &fi, why,
+                                    sizeof(why)));
+  CHECK_EQ(fi.class_fields_off, kKlassFieldsOff);
+  CHECK_EQ(fi.stride, kFieldStride);
+  CHECK_EQ(fi.name_off, kFieldNameOff);
+  CHECK_EQ(fi.offset_off, kFieldOffsetOff);
+  CHECK(fi.class_fields_off != 0);
+
+  /* And the layout is usable: the fields of the class come out with real names
+   * (this is exactly what the chain resolver consumes). */
+  na_il2cpp_field fields[NA_IL2CPP_MAX_FIELDS] = {};
+  const NA_U32 dumped = na_il2cpp_dump_fields(read_cb, &w.reader, w.klass["Game"], &fi,
+                                              fields, NA_IL2CPP_MAX_FIELDS);
+  CHECK(dumped >= 6u);
+  bool saw_game_model = false;
+  for (NA_U32 i = 0; i < dumped; ++i)
+    if (std::strcmp(fields[i].name, "GameModel") == 0 && fields[i].offset == 0x28)
+      saw_game_model = true;
+  CHECK(saw_game_model);
+}
+
 void test_budget_and_limits() {
   std::printf("-- budget, garbage and bounds\n");
   World w;
@@ -1267,6 +1315,7 @@ int main() {
   test_class_name_any();
   test_class_name_sweep();
   test_profile_cache();
+  test_field_layout_without_exports();
   test_budget_and_limits();
   std::printf("%d checks, %d failures\n", checks, failures);
   if (failures) {

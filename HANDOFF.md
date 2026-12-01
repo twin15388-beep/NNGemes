@@ -4983,3 +4983,53 @@ name; <причина>)`). Вывод: exe в папке владельца со
 
 Скан с гистограммой и `[NZL r21]`-статус на живом процессе не наблюдались;
 `not verified in-game`.
+
+## Round 22 — пережить апдейт, который сломал экспорты; и данные без «пришли лог»
+
+Владелец: «всё работало, но недавно выпустили update», и раздражение на статус
+`not verified in-game`. По делу: статус честный, но причиной его был мой канал
+данных, а не игра — живой прогон мне недоступен, а вставленные строки последний
+раз пришли из exe, собранного не из этой ветки.
+
+### Что сделано
+
+1. **Раскладка `FieldInfo` без экспортов.** `ensure_field_layout()` больше не
+   требует `il2cpp_field_get_name`/`_get_offset`: если геттеры не декодировались
+   (`[field] getters 0/2`), раскладка доказывается по самим классам —
+   `na_il2cpp_probe_field_array()` перебирает массив `(+0x28 +0x30 +0x20 +0x38
+   +0x40 +0x48 +0x50 +0x58 +0x60 +0x18 +0x68 +0x70)`, страйд `(0x20 0x18 0x28
+   0x10 0x30 0x38 0x40)`, поле имени `(0x00 0x08 0x10 0x18 0x20 0x28)` и поле
+   смещения `(0x18 0x1C 0x20 0x14)`, и принимает кандидата только при шести
+   различных печатных именах и смещениях в пределах `0..0xFFFF`. Пробуются все
+   семь классов, а не только `Game`. В лог: `[field] layout probed on class slot N`.
+2. **Кэш и лог уезжают сами.** `nzl/include/nzl/nzl_diag.h` — поиск папки,
+   которую машина синхронизирует (`Dropbox`, `Dropbox (Personal)`, `OneDrive`,
+   `YandexDisk`, `Google Drive`, иначе `%TEMP%`), и копирование туда логов.
+   Оверлей зеркалит `nzl_overlay.txt` не чаще раза в 10 с и на выходе
+   (`[diag] logs mirror to … (via Dropbox)`), probe — `nzl_probe.txt` и
+   `nzl_profile_cache.ini` (`[diag] mirrored …`). `tools/NZL-Drop.ps1` +
+   `.\NZL.bat drop` (+ пункт 13 в меню) собирают всё вручную и пишут
+   `nzl_state.txt` с версией исходников и временем сборки exe.
+3. Версия: `NZL_SOURCE_ROUND 22`, `NZL_SOURCE_ID "r22"` — каждая строка статуса
+   `[NZL r22] …`.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin5 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release` +
+  build: exit 0; `ctest`: 6/6; `nzl_il2cpp_tests`: **257 проверок, 0 падений**,
+  включая новый `test_field_layout_without_exports()`: образ с вырезанным
+  export-каталогом, `measure_fieldinfo` = 0, раскладка восстанавливается из
+  класса (`+0x28 / 0x20 / +0x00 / +0x18`), поле `GameModel = +0x28` читается.
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK`; `check_structs.py` ->
+  `STRUCT_MEMBERS_OK`; `check_win_types.py` -> `WIN_TYPES_OK`;
+  `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK (37 structs, 434 members)`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`;
+  `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`; `check_ps1.py` ->
+  `PS1_CHECKS_OK`.
+
+### Не проверено в игре
+
+Живого прогона по-прежнему нет; проверены компиляция, host-тесты и статические
+гейты, `not verified in-game`. Канал данных теперь не требует вставки логов:
+следующий прогон сам положит `nzl_overlay.txt` и `nzl_profile_cache.ini` в
+синхронизируемую папку.

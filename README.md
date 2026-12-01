@@ -435,7 +435,28 @@ chain_resolved=0x7F
 `[NZL Studio probe] source r21, …`.
 
 `.\NZL.bat version` сравнивает время сборки exe с самым свежим исходником и
-говорит прямо: `СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build`. Это появилось
+говорит прямо: `СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build`.
+
+### Один апдейт не ломает всё: без экспортов IL2CPP
+
+Раскладка `FieldInfo` до раунда 22 бралась только из двух экспортируемых
+геттеров (`il2cpp_field_get_name` / `_get_offset`). Если апдейт меняет форму
+стабов, геттеры не декодируются и раньше это означало «цепочки в этой сессии не
+будет». Теперь при `[field] getters 0/2` раскладка доказывается самими объектами:
+в классах ищется массив `FieldInfo` (смещения `+0x28 +0x30 +0x20 +0x38 …`),
+страйд (`0x20 0x18 0x28 0x10 …`), поле имени (`+0x00 +0x08 +0x10 +0x18 +0x20
++0x28`) и поле смещения (`+0x18 +0x1C +0x20 +0x14`); кандидат принимается только
+если шесть полей дают шесть различных печатных имён и смещения в разумных
+пределах. В логе это `[field] layout probed on class slot 3`.
+
+### Логи уезжают сами: `.\NZL.bat drop`
+
+Каждый прогон копирует `nzl_overlay.txt` / `nzl_probe.txt` /
+`nzl_profile_cache.ini` в папку, которую машина и так синхронизирует:
+`%USERPROFILE%\Dropbox\NZL`, а если Dropbox нет - OneDrive, Яндекс.Диск или Google
+Drive; если нет ничего - остаётся `%TEMP%`. В логе это строка
+`[diag] logs mirror to … (via Dropbox)`. `.\NZL.bat drop` досылает вручную то же
+самое плюс `nzl_state.txt` (версия исходников и время сборки exe). Это появилось
 после случая 2026-12-01, когда присланные строки `[classes] run 0: rva=…` не
 существуют ни в одном коммите этого репозитория: чинился код, который у владельца
 не запускался. `probe` делает ту же
@@ -448,7 +469,7 @@ Game (slot 0x81B7710)` - эта строка и попадает в кэш.
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
-- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 245 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 257 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
 - `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
 - `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 

@@ -28,6 +28,7 @@
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
 #include "nzl/nzl_version.h"
+#include "nzl/nzl_diag.h"
 #include "../client/sc_client.h"
 
 static FILE* g_log = nullptr;
@@ -2956,6 +2957,21 @@ int main(int argc, char** argv) {
   // Whatever this run measured lands next to nzl_probe.txt so the overlay does not
   // have to measure it again - this is the link between the probe and the ESP.
   write_profile_cache(offsets);
+  // ... and a copy goes into the folder the owner syncs, so the numbers can be
+  // read on this side without anybody pasting a log.
+  {
+    char folder[MAX_PATH * 2] = {};
+    char env[64] = {};
+    if (nzl_diag_mirror_folder(folder, sizeof(folder), env, sizeof(env))) {
+      if (g_log) std::fflush(g_log);
+      nzl_diag_copy(g_log_path.c_str(), folder, "nzl_probe.txt");
+      nzl_diag_copy(g_cache_path.c_str(), folder, "nzl_profile_cache.ini");
+      logf("[diag] mirrored nzl_probe.txt and the cache to %s (via %s)\n", folder, env);
+    } else {
+      logf("[diag] no synced folder found; logs stay in %s\n",
+           g_log_path.empty() ? "<unknown>" : g_log_path.c_str());
+    }
+  }
   NaClose();
   if (g_log) std::fclose(g_log);
   return result_code;

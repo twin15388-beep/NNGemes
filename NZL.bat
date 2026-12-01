@@ -17,6 +17,7 @@ rem    .\NZL.bat update       pull the repo when "local changes" blocks it
 rem    .\NZL.bat fix          game updated: pull + build + probe + store the profile
 rem    .\NZL.bat cache        what the measured build profile says (-Reset: drop it)
 rem    .\NZL.bat version      which source the exe was built from (stale-exe check)
+rem    .\NZL.bat drop         copy the logs into the synced folder (no pasting)
 rem  From any folder: PowerShell needs '& "D:\NZL Rob run\NZL.bat" overlay',
 rem  cmd.exe is happy with the bare quoted path.
 rem
@@ -60,6 +61,8 @@ rem cache: the measured build profile - what the overlay applies on its own.
 if /i "%TOOL%"=="cache" set "PS1=%ROOT%tools\NZL-Cache.ps1"
 rem version: a log line proves nothing until the exe says which source it is.
 if /i "%TOOL%"=="version" set "PS1=%ROOT%tools\NZL-Version.ps1"
+rem drop: the diagnostics go into the folder the machine already syncs.
+if /i "%TOOL%"=="drop" set "PS1=%ROOT%tools\NZL-Drop.ps1"
 if not exist "%PS1%" goto unknown
 
 rem The scripts locate the project through $PSScriptRoot, so the caller's

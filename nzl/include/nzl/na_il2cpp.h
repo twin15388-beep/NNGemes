@@ -1165,7 +1165,10 @@ static inline int na_il2cpp_probe_field_array(na_il2cpp_read_fn read, void* ctx,
     static const NA_U32 k_array_offs[] = {0x28u, 0x30u, 0x20u, 0x38u, 0x40u, 0x48u,
                                           0x50u, 0x58u, 0x60u, 0x18u, 0x68u, 0x70u};
     static const NA_U32 k_strides[] = {0x20u, 0x18u, 0x28u, 0x10u, 0x30u, 0x38u, 0x40u};
-    static const NA_U32 k_name_offs[] = {0x00u, 0x08u, 0x10u};
+    /* A patched FieldInfo can move its name pointer too; the export decoder
+     * settles it when it works, and these candidates cover it when the exports
+     * changed shape and nothing could be decoded. */
+    static const NA_U32 k_name_offs[] = {0x00u, 0x08u, 0x10u, 0x18u, 0x20u, 0x28u};
     NA_U32 a, s, n, k;
     NA_U8 raw[8];
 

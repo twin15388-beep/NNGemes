@@ -37,6 +37,7 @@ echo     9  Update - pull the repository
 echo    10  Fix - the game updated (pull + build + probe + store the profile)
 echo    11  Cache - what the measured profile says
 echo    12  Version - which source the exe was built from
+echo    13  Drop - copy the logs into the synced folder
 echo     0  Exit
 echo.
 set "PICK="
@@ -55,6 +56,7 @@ if "%PICK%"=="9" goto update
 if "%PICK%"=="10" goto fix
 if "%PICK%"=="11" goto cache
 if "%PICK%"=="12" goto version
+if "%PICK%"=="13" goto drop
 if "%PICK%"=="0" goto done
 echo   Unknown choice: %PICK%
 timeout /t 2 /nobreak >nul
@@ -149,6 +151,13 @@ goto menu
 :version
 echo.
 call "%~dp0NZL.bat" version
+echo.
+pause
+goto menu
+
+:drop
+echo.
+call "%~dp0NZL.bat" drop
 echo.
 pause
 goto menu
