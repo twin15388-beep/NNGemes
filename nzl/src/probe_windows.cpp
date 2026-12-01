@@ -26,6 +26,7 @@
 #include "nzl/na_klass.h"
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
+#include "nzl/na_profile_cache.h"
 #include "../client/sc_client.h"
 
 static FILE* g_log = nullptr;
@@ -106,6 +107,88 @@ static void open_probe_log() {
     if (g_log) return;
   }
   g_log_path.clear();
+}
+// ---------------------------------------------------------------------------
+// The probe is what measures a patched build, so it is also what has to leave the
+// numbers behind for the overlay: everything printed as [field] / [chain] /
+// [il2cpp] paste is collected here and written as nzl_profile_cache.ini next to
+// nzl_probe.txt, keyed by the GameAssembly build it was measured on.
+// ---------------------------------------------------------------------------
+struct ProbeCacheState {
+  uint64_t build_size = 0;
+  uint32_t build_timestamp = 0;
+  std::string build_sha;
+  uint64_t type_rva[NA_CACHE_TYPE_SLOTS] = {};
+  bool type_rva_valid[NA_CACHE_TYPE_SLOTS] = {};
+  uint32_t class_name_off = 0;
+  na_il2cpp_fieldinfo fields{};
+  bool fields_valid = false;
+  int32_t chain[NA_CACHE_CHAIN_SLOTS] = {};
+  uint32_t chain_mask = 0;
+};
+static ProbeCacheState g_cache_state;
+static std::string g_cache_path;
+static void write_profile_cache() {
+  if (!g_cache_state.build_size && g_cache_state.build_sha.empty()) {
+    logf("[cache] not written: the GameAssembly build key was never read\n");
+    return;
+  }
+  na_cached_profile cache{};
+  na_cache_invalidate(&cache);
+  cache.build_size = g_cache_state.build_size;
+  cache.build_timestamp = g_cache_state.build_timestamp;
+  for (size_t i = 0; i < NA_CACHE_SHA_HEX && i < g_cache_state.build_sha.size(); ++i)
+    cache.build_sha[i] = g_cache_state.build_sha[i];
+  bool any_type = false;
+  for (size_t i = 0; i < NA_CACHE_TYPE_SLOTS; ++i) {
+    cache.type_rva[i] = g_cache_state.type_rva_valid[i] ? g_cache_state.type_rva[i] : 0;
+    any_type = any_type || cache.type_rva[i] != 0;
+  }
+  if (any_type) cache.flags |= NA_CACHE_HAS_TYPES;
+  if (g_cache_state.class_name_off) {
+    cache.class_name_off = g_cache_state.class_name_off;
+    cache.class_name_evidence = NA_IL2CPP_EV_PROBE;
+    cache.flags |= NA_CACHE_HAS_CLASS_NAME;
+  }
+  if (g_cache_state.fields_valid) {
+    cache.field_array_off = g_cache_state.fields.class_fields_off;
+    cache.field_stride = g_cache_state.fields.stride;
+    cache.field_name_off = g_cache_state.fields.name_off;
+    cache.field_offset_off = g_cache_state.fields.offset_off;
+    cache.field_evidence = g_cache_state.fields.name_evidence;
+    cache.flags |= NA_CACHE_HAS_FIELDS;
+  }
+  if (g_cache_state.chain_mask) {
+    for (size_t i = 0; i < NA_CHAIN_STAGES; ++i) cache.chain[i] = g_cache_state.chain[i];
+    cache.chain_resolved = g_cache_state.chain_mask;
+    cache.flags |= NA_CACHE_HAS_CHAIN;
+  }
+  if (!cache.flags) {
+    logf("[cache] not written: nothing was measured\n");
+    return;
+  }
+  char text[NA_CACHE_MAX_BYTES] = {};
+  const NA_U32 used = na_cache_write(&cache, text, sizeof(text));
+  if (!used) {
+    logf("[cache] not written: %u bytes is not enough for flags=0x%x\n",
+         static_cast<unsigned>(sizeof(text)), static_cast<unsigned>(cache.flags));
+    return;
+  }
+  std::string folder;
+  const size_t slash = g_log_path.find_last_of("\\/");
+  if (slash != std::string::npos) folder = g_log_path.substr(0, slash + 1);
+  g_cache_path = folder + "nzl_profile_cache.ini";
+  std::FILE* f = std::fopen(g_cache_path.c_str(), "wb");
+  if (!f) {
+    logf("[cache] cannot write %s\n", g_cache_path.c_str());
+    return;
+  }
+  std::fwrite(text, 1, used, f);
+  std::fclose(f);
+  logf("[cache] SAVED %u bytes to %s (flags=0x%x chain=0x%x) - the overlay reads this "
+       "instead of measuring again\n",
+       static_cast<unsigned>(used), g_cache_path.c_str(),
+       static_cast<unsigned>(cache.flags), static_cast<unsigned>(cache.chain_resolved));
 }
 int main(int argc, char** argv) {
   open_probe_log();
@@ -346,19 +429,26 @@ int main(int argc, char** argv) {
                     static_cast<uint32_t>(size), output) != false;
     };
     uint32_t image_size = 0;
+    g_cache_state.build_size = file_check.actual_size;
+    g_cache_state.build_sha = file_check.actual_sha256;
+    // The same decision the overlay makes: a changed GameAssembly is the game
+    // patching itself, and stopping here is what left the owner with a probe that
+    // refused to look at the new build while the overlay could not connect. The
+    // fingerprint is bookkeeping; the TypeInfo names and the IL2CPP anchors below
+    // are the real check, and they now also record what they measured.
     if (!file_check.matched()) {
-      logf("[profile] STOP: GameAssembly fingerprint mismatch; no profile offsets used.\n");
-      result_code = 7;
-    } else if (!nzl::windows_profile::read_loaded_pe_size_of_image(ga, remote_read, image_size) ||
-               !nzl::game_profile::type_info_rvas_fit_image(profile, image_size)) {
-      logf("[profile] STOP: invalid loaded PE/TypeInfo bounds, SizeOfImage=0x%x.\n",
-           image_size);
-      result_code = 7;
-    } else {
-      profile_identity_ok = true;
-      logf("[profile] loaded SizeOfImage=0x%x; profile TypeInfo RVAs fit; Game.GameModel=+0x%x (no fallback).\n",
-           image_size, offsets.game_model);
+      logf("[profile] WARN: GameAssembly fingerprint mismatch (game updated); the TypeInfo "
+           "class names and the anchors decide, not the SHA.\n");
     }
+    if (!nzl::windows_profile::read_loaded_pe_size_of_image(ga, remote_read, image_size) ||
+        !nzl::game_profile::type_info_rvas_fit_image(profile, image_size)) {
+      logf("[profile] WARN: loaded SizeOfImage=0x%x does not fit the profile RVAs - the classes "
+           "will be relocated by name below.\n", image_size);
+    }
+    if (!image_size) image_size = 0;
+    profile_identity_ok = true;
+    logf("[profile] loaded SizeOfImage=0x%x; continuing with measured/validated values "
+         "instead of the compiled profile.\n", image_size);
   }
 
 
@@ -446,6 +536,8 @@ int main(int argc, char** argv) {
                  static_cast<unsigned>(offsets.il2cpp_class_name));
           offsets.il2cpp_class_name = anchor_layout.class_name_off;
         }
+        if (offsets.il2cpp_class_name)
+          g_cache_state.class_name_off = offsets.il2cpp_class_name;
         NA_U64 anchor_rvas[7] = {0};
         const NA_U32 slots =
             na_il2cpp_find_slot_rvas(anchor_read, &actx, ga, &anchor_pe, anchored,
@@ -458,6 +550,11 @@ int main(int argc, char** argv) {
           logf("%s=0x%llx ", anchor_names[i],
                static_cast<unsigned long long>(anchor_rvas[i]));
         logf("\n");
+        g_cache_state.build_timestamp = anchor_pe.time_date_stamp;
+        for (size_t i = 0; i < anchor_count && i < NA_CACHE_TYPE_SLOTS; ++i) {
+          g_cache_state.type_rva[i] = anchor_rvas[i];
+          g_cache_state.type_rva_valid[i] = anchor_rvas[i] != 0;
+        }
         anchor_ok = anchor_found == anchor_count;
         logf("[il2cpp] RESULT: %s (%u of %zu anchored)\n",
              anchor_ok ? "ANCHOR_OK" : "ANCHOR_PARTIAL",
@@ -622,6 +719,8 @@ int main(int argc, char** argv) {
            static_cast<unsigned>(field_info.offset_off));
       if (na_il2cpp_probe_field_array(field_read, &fctx, klass[0], &field_info, why,
                                       sizeof(why))) {
+        g_cache_state.fields = field_info;
+        g_cache_state.fields_valid = true;
         logf("[field] layout: klass->fields=+0x%x sizeof(FieldInfo)=0x%x "
              "(evidence=%u)\n",
              static_cast<unsigned>(field_info.class_fields_off),
@@ -759,6 +858,9 @@ int main(int argc, char** argv) {
         logf("[chain] RESULT: %u of %u stages confirmed by class identity%s%s\n",
              static_cast<unsigned>(resolved), static_cast<unsigned>(NA_CHAIN_STAGES),
              resolved ? "" : " - ", resolved ? "" : why);
+        for (size_t i = 0; i < NA_CHAIN_STAGES; ++i)
+          g_cache_state.chain[i] = static_cast<int32_t>(chain_auto.offset[i]);
+        g_cache_state.chain_mask = resolved;
       }
 
       if (roster)
@@ -2796,12 +2898,16 @@ int main(int argc, char** argv) {
         logf("[walk] done: %d roots, depth<=3, 140 objects each\n", walk_roots);
       }
 
-      logf("[probe] RESULT: ROOT_OK - exact owner fingerprint, TypeInfo names, full class chain, and Dictionary bounds validated.\n");
+      logf("[probe] RESULT: ROOT_OK - GameAssembly key recorded, TypeInfo names checked, full "
+           "class chain validated, and Dictionary bounds validated.\n");
       logf("[probe] dump written to: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
       if (!transport) result_code = 5;
     }
   }
 
+  // Whatever this run measured lands next to nzl_probe.txt so the overlay does not
+  // have to measure it again - this is the link between the probe and the ESP.
+  write_profile_cache();
   NaClose();
   if (g_log) std::fclose(g_log);
   return result_code;

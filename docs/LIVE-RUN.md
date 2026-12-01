@@ -81,8 +81,15 @@ Translated... -> TRANSPORT_LOADED: sharedmem-драйвер жив, ключ о�
 ## 3. Условия остановки — не продолжать
 
 - `TRANSPORT_FAIL` — драйвер отвечает, но чтение не проходит. Не запускать overlay.
-- `[profile] STOP: GameAssembly fingerprint mismatch` — профиль не от этого билда.
-  Офсеты не применять, прислать `nzl_probe.txt`.
+- `[profile] WARN: GameAssembly fingerprint mismatch (game updated)` — **не остановка**.
+  Игра обновилась, SHA в профиле устарел; probe продолжает и меряет классы,
+  раскладку `FieldInfo` и цепочку по именам. Компилированные офсеты при этом не
+  применяются, пока их не подтвердил класс цели. Смотреть дальше:
+  `[il2cpp] RESULT: ANCHOR_OK`, `[field] layout:`, `[chain] RESULT: 7 of 7`,
+  `[cache] SAVED`.
+- `[cache] not applied: <причина>` — файл профиля от другого билда. Это тоже не
+  остановка: строка называет расхождение (size / TimeDateStamp / sha256), а
+  следующее измерение перезаписывает файл.
 - `[root] STOP: scan cursor did not advance` — регрессия resume-VA в скане
   (та самая, что чинилась). Немедленно остановиться, это новый баг.
 - BSOD — **не перезапускать драйвер**, сначала `tools\NZL-CrashInfo.ps1` и

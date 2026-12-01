@@ -4783,3 +4783,84 @@ il2cpp_domain_get()                   -> s_domain               (глобал, r
 
 По этим строкам правятся `game_profile.h` (RVA) и профиль цепочки; больше ничего
 вручную искать не нужно.
+
+## Round 19 — измеренное сохраняется и применяется само
+
+Задача от владельца 2026-12-01: «сделай так, чтобы они были сопряжены … сейчас игру
+не читает и esp не работает потому что вышло обновление». Прошлый раунд научил
+инструмент мерить слоты классов, раскладку `FieldInfo` и цепочку, но результат
+жил только в логе, а профиль в `game_profile.h` оставался от прежнего билда — то
+есть после патча оверлей не читал игру, пока владелец не пришлёт числа.
+
+### Что добавлено
+
+- `nzl/include/nzl/na_profile_cache.h` — версионированный текстовый кэш
+  (`NA_CACHE_FORMAT_VERSION 1`, не больше 2048 байт, без libc и без выделения
+  памяти). Хранит: слоты классов (`type0..6`), `Il2CppClass::name`, раскладку
+  `FieldInfo` (`klass->fields`, stride, name, offset), семь переходов цепочки и
+  маску подтверждённых стадий. Ключ - `build_size` + `build_timestamp`
+  (PE TimeDateStamp) + `build_sha256`.
+- `na_cache_matches_build()` / `na_cache_mismatch_reason()` — файл применяется
+  только при совпадении SHA-256 либо пары размер + TimeDateStamp; один размер не
+  принимается никогда (репак его сохраняет). Любая причина отказа пишется в лог.
+- `na_il2cpp_pe.time_date_stamp` — из COFF-заголовка (`nt + 4 + 4`), второй ключ
+  на случай, когда SHA ещё не посчитан.
+- `nzl/src/overlay_windows.cpp`:
+  - `ensure_field_layout()` — FieldInfo измеряется по требованию, а не только
+    побочно из `anchor_classes()`;
+  - `retune_chain()` принимает `ga` и запоминает подтверждённые стадии;
+  - `find_live_game()` больше не крутит скан вечно на правильном объекте `Game`:
+    если кандидат уже является `Game`, но профильные переходы не сходятся —
+    один раз перестраивает цепочку по живым полям (класс цели подтверждает
+    каждый переход) и продолжает работу;
+  - `cache_load()` / `cache_save()` — загрузка после проверки билда, сохранение
+    после первого успешного прочтения цепочки; выгруженные слоты классов
+    (`g_type_slot_rva`) сохраняются, `read_classes()` использует их раньше
+    профиля, но имя класса всё равно проверяется.
+- `nzl/src/probe_windows.cpp` — probe больше не останавливается на
+  `[profile] STOP: GameAssembly fingerprint mismatch` и на несовпадении
+  SizeOfImage с профилем: после патча он продолжает мерить и пишет
+  `nzl_profile_cache.ini` рядом с `nzl_probe.txt` (`[cache] SAVED ...`).
+- `tools/NZL-Cache.ps1` + `NZL.bat cache` — показать/удалить кэш без правки
+  файлов руками (`-Reset`).
+- `tools/NZL-Fix.ps1` — в отчёт добавлены строки `[cache]`, а также вывод о том,
+  сохранён ли профиль; если сохранён, присылать ничего не нужно.
+
+### Формат файла (что читает оверлей)
+
+```
+nzl_profile_cache=1
+build_size=0x8DA0000
+build_timestamp=0x6543ABCD
+build_sha256=2dc33269...b5cf
+flags=0xF
+type0..type6=0x81B7710 ... 0x823FFD0
+class_name_off=0x10
+field_array_off=0x28 field_stride=0x20 field_name_off=0x0 field_offset_off=0x18
+chain0..chain6=0x28 0xD8 0x40 0x18 0x18 0x10 0x50
+chain_resolved=0x7F
+```
+
+`flags`: `0x1` типы, `0x2` `class_name`, `0x4` FieldInfo, `0x8` цепочка.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin -G "Unix Makefiles"` + build: exit 0; `ctest`: 6/6.
+- `nzl_il2cpp_tests`: **208 проверок, 0 падений** (добавлены проверки причин
+  отказа кэша: `matched by sha256`, `matched by size and timestamp`,
+  `size matches but no sha256/TimeDateStamp to confirm it`,
+  `GameAssembly size differs`, `PE TimeDateStamp differs`,
+  `GameAssembly sha256 differs`, `no cache`).
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK (overlay, probe, studio,
+  driver memory, client)`, включая `DRIVER_SYNTAX_OK`, `CLIENT_SYNTAX_OK`,
+  `WIRE_TYPES_OK`, `WIN_TYPES_OK`.
+- `check_structs.py` -> `STRUCT_MEMBERS_OK`; `check_overlay_members.py` ->
+  `OVERLAY_MEMBERS_OK (36 structs, 433 members, 44 loop scopes)`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`; `check_overlay_scopes.py` ->
+  `OVERLAY_SCOPES_OK`; `check_ps1.py` -> `PS1_CHECKS_OK`.
+
+### Не проверено в игре
+
+Живой прогон после апдейта не выполнялся: ни `[cache] HIT`, ни `[chain] RESULT`
+на живом матче, ни отрисовка ESP в этой сессии не наблюдались. Проверено
+компиляцией, host-тестами и статическими гейтами.

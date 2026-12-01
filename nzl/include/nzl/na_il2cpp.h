@@ -81,6 +81,9 @@ typedef struct na_il2cpp_section {
 
 typedef struct na_il2cpp_pe {
     NA_U32 size_of_image;
+    /* COFF TimeDateStamp: cheap build identity that is readable even when the
+     * file on disk can no longer be hashed (an update in progress). */
+    NA_U32 time_date_stamp;
     NA_U32 export_rva;
     NA_U32 export_size;
     NA_U32 num_sections;
@@ -203,6 +206,7 @@ static inline int na_il2cpp_pe_parse(na_il2cpp_read_fn read, void* ctx, NA_U64 b
     if (why && why_len) why[0] = '\0';
     if (pe) {
         pe->size_of_image = 0;
+        pe->time_date_stamp = 0;
         pe->export_rva = 0;
         pe->export_size = 0;
         pe->num_sections = 0;
@@ -257,6 +261,7 @@ static inline int na_il2cpp_pe_parse(na_il2cpp_read_fn read, void* ctx, NA_U64 b
         na_il2cpp_str_set(why, why_len, "PE: not PE32+ (x64)");
         return 0;
     }
+    pe->time_date_stamp = na_il2cpp_u32(nt + 4 + 4);   /* FileHeader.TimeDateStamp */
     pe->size_of_image = na_il2cpp_u32(nt + opt_off + 56);
     if (pe->size_of_image < 0x1000u || pe->size_of_image > 0x40000000u) {
         na_il2cpp_str_set(why, why_len, "PE: SizeOfImage out of range");

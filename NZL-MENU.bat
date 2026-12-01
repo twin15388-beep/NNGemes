@@ -34,6 +34,8 @@ echo     6  Doctor - environment check
 echo     7  Report - full report
 echo     8  Collect - files to send
 echo     9  Update - pull the repository
+echo    10  Fix - the game updated (pull + build + probe + store the profile)
+echo    11  Cache - what the measured profile says
 echo     0  Exit
 echo.
 set "PICK="
@@ -49,6 +51,8 @@ if "%PICK%"=="6" goto doctor
 if "%PICK%"=="7" goto report
 if "%PICK%"=="8" goto collect
 if "%PICK%"=="9" goto update
+if "%PICK%"=="10" goto fix
+if "%PICK%"=="11" goto cache
 if "%PICK%"=="0" goto done
 echo   Unknown choice: %PICK%
 timeout /t 2 /nobreak >nul
@@ -122,6 +126,20 @@ goto menu
 :update
 echo.
 call "%~dp0NZL.bat" update -Apply
+echo.
+pause
+goto menu
+
+:fix
+echo.
+call "%~dp0NZL.bat" fix
+echo.
+pause
+goto menu
+
+:cache
+echo.
+call "%~dp0NZL.bat" cache
 echo.
 pause
 goto menu

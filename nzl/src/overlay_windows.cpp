@@ -37,6 +37,7 @@
 #include "nzl/na_klass.h"
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
+#include "nzl/na_profile_cache.h"
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/skeleton.h"
@@ -46,6 +47,7 @@
 // Defined far below; the metadata timing line next to the roster
 // synchronisation needs it long before that point in the file.
 static void log_line(const char* fmt, ...);
+
 
 static DWORD find_pid(const wchar_t* name) {
   HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -4462,6 +4464,214 @@ static void open_overlay_log() {
   std::fflush(g_overlay_log);
 }
 static void log_line(const char* fmt, ...);
+// FieldInfo layout measured once per session by anchor_classes(), reused by
+// retune_chain() below. Zero when the measurement failed, which is exactly the
+// gate retune_chain checks.
+static na_il2cpp_pe g_il2cpp_pe{};
+static na_il2cpp_fieldinfo g_il2cpp_fields{};
+static NA_U32 g_il2cpp_name_off = 0;
+static bool g_il2cpp_ready = false;
+// Which chain stages were confirmed on the live object graph, and the build the
+// measurements belong to. Both feed nzl_profile_cache.ini.
+static NA_U32 g_chain_resolved_mask = 0;
+static uint64_t g_measured_build_size = 0;
+static std::string g_measured_build_sha;
+static NA_U32 g_measured_build_stamp = 0;
+static uint64_t g_type_slot_rva[7] = {0, 0, 0, 0, 0, 0, 0};
+static bool g_type_slot_rva_valid[7] = {false, false, false, false, false, false, false};
+static bool g_cache_loaded = false;
+// What the last successful cache_load() applied. cache_save() merges from it so a
+// session that reused the profile RVAs (no anchor, no slot measurement) does not
+// erase the slot RVAs a previous session measured.
+static na_cached_profile g_cache_data{};
+static bool g_cache_data_valid = false;
+static bool g_cache_saved = false;
+
+// ---------------------------------------------------------------------------
+// The measured profile, persisted between sessions (na_profile_cache.h).
+//
+// Round 18 made the build-dependent numbers measurable; this is what stops the
+// tool from measuring them again on every launch and, more to the point, what
+// makes a fix survive: the owner runs `NZL.bat fix` once, the probe writes
+// nzl_profile_cache.ini next to nzl_overlay.txt, and the overlay picks the same
+// numbers up on the next start without a single log being pasted anywhere.
+//
+// The cache is applied only when its build key matches the GameAssembly.dll on
+// disk - SHA-256 alone is enough, size alone never is (a repack keeps the size).
+// A mismatch discards the whole file; half a profile from another build is
+// worse than no profile.
+static const char* const kChainStageNames[NA_CHAIN_STAGES] = {
+    "Game.GameModel", "GameModel._battleModel", "BattleModel.BattleEntitiesModel",
+    "BattleEntitiesModel._worldEntitiesModel", "WorldEntitiesModel._characters",
+    "BattleModel.BattleCameraModel", "BattleEntitiesModel._models"};
+static uint32_t* chain_slot(nzl::Offsets& off, size_t stage) {
+  switch (stage) {
+    case 0: return &off.game_model;
+    case 1: return &off.game_battle;
+    case 2: return &off.battle_entities;
+    case 3: return &off.battle_world;
+    case 4: return &off.wem_battle_chars;
+    case 5: return &off.battle_camera;
+    case 6: return &off.battle_entities_models;
+    default: return nullptr;
+  }
+}
+
+static std::string profile_cache_path() {
+  return g_artifact_folder.empty() ? std::string()
+                                   : g_artifact_folder + "nzl_profile_cache.ini";
+}
+
+// Returns true when a measurement was applied to `off`. Everything is logged
+// with the [cache] tag so one glance at nzl_overlay.txt says whether the session
+// ran on measured numbers or on the compiled-in profile.
+static bool cache_load(nzl::Offsets& off) {
+  const std::string path = profile_cache_path();
+  if (path.empty()) return false;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    log_line("[cache] none at %s - numbers will be measured and saved\n", path.c_str());
+    return false;
+  }
+  char text[NA_CACHE_MAX_BYTES + 1] = {0};
+  const size_t got = std::fread(text, 1, NA_CACHE_MAX_BYTES, f);
+  std::fclose(f);
+  na_cached_profile cache{};
+  if (!na_cache_read(text, static_cast<NA_U32>(got), &cache)) {
+    log_line("[cache] unreadable (%zu bytes) - ignored, will be rewritten\n", got);
+    return false;
+  }
+  if (!na_cache_matches_build(&cache, g_measured_build_size, g_measured_build_sha.c_str(),
+                              g_measured_build_stamp)) {
+    log_line("[cache] not applied: %s (cache size=%llu sha=%.12s; live size=%llu sha=%.12s) "
+             "- the next measurement overwrites it\n",
+             na_cache_mismatch_reason(&cache, g_measured_build_size,
+                                      g_measured_build_sha.c_str(), g_measured_build_stamp),
+             static_cast<unsigned long long>(cache.build_size), cache.build_sha,
+             static_cast<unsigned long long>(g_measured_build_size),
+             g_measured_build_sha.c_str());
+    return false;
+  }
+  size_t applied = 0;
+  if (cache.flags & NA_CACHE_HAS_CLASS_NAME) {
+    off.il2cpp_class_name = cache.class_name_off;
+    ++applied;
+  }
+  if (cache.flags & NA_CACHE_HAS_FIELDS) {
+    g_il2cpp_fields.class_fields_off = cache.field_array_off;
+    g_il2cpp_fields.stride = cache.field_stride;
+    g_il2cpp_fields.name_off = cache.field_name_off;
+    g_il2cpp_fields.offset_off = cache.field_offset_off;
+    g_il2cpp_fields.name_evidence = cache.field_evidence;
+    g_il2cpp_fields.offset_evidence = cache.field_evidence;
+    g_il2cpp_fields.stride_evidence = cache.field_evidence;
+    g_il2cpp_name_off = cache.field_name_off;
+    g_il2cpp_ready = true;
+    ++applied;
+    log_line("[cache] field layout: klass->fields=+0x%X sizeof(FieldInfo)=0x%X "
+             "name=+0x%X offset=+0x%X\n",
+             static_cast<unsigned>(cache.field_array_off),
+             static_cast<unsigned>(cache.field_stride),
+             static_cast<unsigned>(cache.field_name_off),
+             static_cast<unsigned>(cache.field_offset_off));
+  }
+  if (cache.flags & NA_CACHE_HAS_TYPES) {
+    for (size_t i = 0; i < NA_CACHE_TYPE_SLOTS; ++i) {
+      if (!cache.type_rva[i]) continue;
+      g_type_slot_rva[i] = cache.type_rva[i];
+      g_type_slot_rva_valid[i] = true;
+    }
+    ++applied;
+  }
+  if ((cache.flags & NA_CACHE_HAS_CHAIN) && cache.chain_resolved) {
+    unsigned stages = 0;
+    for (size_t i = 0; i < NA_CHAIN_STAGES; ++i) {
+      if (!(cache.chain_resolved & (1u << i))) continue;
+      uint32_t* const slot = chain_slot(off, i);
+      if (!slot) continue;
+      const uint32_t was = *slot;
+      *slot = static_cast<uint32_t>(cache.chain[i]);
+      if (was != *slot)
+        log_line("[cache] chain %-30s = +0x%X (profile said 0x%X)\n", kChainStageNames[i],
+                 static_cast<unsigned>(*slot), static_cast<unsigned>(was));
+      ++stages;
+    }
+    g_chain_resolved_mask |= cache.chain_resolved;
+    ++applied;
+    log_line("[cache] chain: %u of %u stage(s) from the saved profile\n", stages,
+             static_cast<unsigned>(NA_CHAIN_STAGES));
+  }
+  g_cache_data = cache;
+  g_cache_data_valid = true;
+  log_line("[cache] HIT %s (%u group(s) applied, build size=%llu sha=%s)\n", path.c_str(),
+           static_cast<unsigned>(applied),
+           static_cast<unsigned long long>(cache.build_size), cache.build_sha);
+  return applied != 0;
+}
+
+// Writes what this session measured, keyed by the build it was measured on.
+// Called once, after the classes are anchored and the chain is resolved.
+static void cache_save(const nzl::Offsets& off) {
+  const std::string path = profile_cache_path();
+  if (path.empty() || !g_measured_build_size) return;
+  na_cached_profile cache{};
+  na_cache_invalidate(&cache);
+  cache.build_size = g_measured_build_size;
+  cache.build_timestamp = g_measured_build_stamp;
+  for (size_t i = 0; i < NA_CACHE_SHA_HEX && i < g_measured_build_sha.size(); ++i)
+    cache.build_sha[i] = g_measured_build_sha[i];
+  {
+    bool any = false;
+    for (size_t i = 0; i < NA_CACHE_TYPE_SLOTS; ++i) {
+      if (g_type_slot_rva_valid[i])
+        cache.type_rva[i] = g_type_slot_rva[i];
+      else if (g_cache_data_valid)
+        cache.type_rva[i] = g_cache_data.type_rva[i];   // keep what an earlier run found
+      any = any || cache.type_rva[i] != 0;
+    }
+    if (any) cache.flags |= NA_CACHE_HAS_TYPES;
+  }
+  if (off.il2cpp_class_name) {
+    cache.class_name_off = off.il2cpp_class_name;
+    cache.flags |= NA_CACHE_HAS_CLASS_NAME;
+  }
+  if (g_il2cpp_ready) {
+    cache.field_array_off = g_il2cpp_fields.class_fields_off;
+    cache.field_stride = g_il2cpp_fields.stride;
+    cache.field_name_off = g_il2cpp_fields.name_off;
+    cache.field_offset_off = g_il2cpp_fields.offset_off;
+    cache.field_evidence = g_il2cpp_fields.name_evidence > g_il2cpp_fields.offset_evidence
+                               ? g_il2cpp_fields.name_evidence
+                               : g_il2cpp_fields.offset_evidence;
+    cache.flags |= NA_CACHE_HAS_FIELDS;
+  }
+  if (g_chain_resolved_mask) {
+    for (size_t i = 0; i < NA_CHAIN_STAGES; ++i) {
+      const uint32_t* slot = chain_slot(const_cast<nzl::Offsets&>(off), i);
+      cache.chain[i] = slot ? static_cast<NA_I32>(*slot) : 0;
+    }
+    cache.chain_resolved = g_chain_resolved_mask;
+    cache.flags |= NA_CACHE_HAS_CHAIN;
+  }
+  if (!cache.flags) return;
+  char text[NA_CACHE_MAX_BYTES] = {0};
+  const NA_U32 used = na_cache_write(&cache, text, sizeof(text));
+  if (!used) {
+    log_line("[cache] not written: %u flag(s) do not fit %u bytes\n",
+             static_cast<unsigned>(cache.flags), static_cast<unsigned>(sizeof(text)));
+    return;
+  }
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) {
+    log_line("[cache] cannot write %s\n", path.c_str());
+    return;
+  }
+  std::fwrite(text, 1, used, f);
+  std::fclose(f);
+  log_line("[cache] saved %u bytes to %s (flags=0x%X)\n", static_cast<unsigned>(used),
+           path.c_str(), static_cast<unsigned>(cache.flags));
+}
+
 // A crash used to leave nothing behind but a missing file. These two handlers
 // put the reason in the log: the exception code and address for an access
 // violation, the message for an uncaught C++ exception.
@@ -6754,7 +6964,10 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
       failed = slot.class_name.data();
       return false;
     }
-    auto class_ptr = mem.ptr(ga + slot.rva.value);
+    // A cache from a previous session on this exact build knows the slot RVA the
+    // anchor found; the profile in game_profile.h may still carry the old one.
+    const uint64_t rva = g_type_slot_rva_valid[i] ? g_type_slot_rva[i] : slot.rva.value;
+    auto class_ptr = mem.ptr(ga + rva);
     klass[i] = class_ptr ? *class_ptr : 0;
     if (!klass[i] || !klass_name_is(mem, klass[i], off.il2cpp_class_name,
                                     slot.class_name.data())) {
@@ -6787,13 +7000,6 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // Il2CppClass::name from +0x10 to +0x18 is discovered, not guessed. Returns how
 // many of the profile classes were anchored; the caller still requires the
 // three essential ones (Game, BattleEntitiesModel, WorldEntitiesModel).
-// FieldInfo layout measured once per session by anchor_classes(), reused by
-// retune_chain() below. Zero when the measurement failed, which is exactly the
-// gate retune_chain checks.
-static na_il2cpp_pe g_il2cpp_pe{};
-static na_il2cpp_fieldinfo g_il2cpp_fields{};
-static NA_U32 g_il2cpp_name_off = 0;
-static bool g_il2cpp_ready = false;
 
 static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
                              const nzl::game_profile::GameProfile& profile,
@@ -6930,6 +7136,10 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
              "reads=%u\n",
              static_cast<unsigned>(slots), static_cast<unsigned>(count),
              static_cast<unsigned>(il2cpp.reads_used));
+    for (size_t i = 0; i < count && i < 7; ++i) {
+      g_type_slot_rva[i] = rvas[i];
+      g_type_slot_rva_valid[i] = rvas[i] != 0;
+    }
     log_line("[il2cpp] paste: %s\n", [&] {
       static char line[512];
       size_t used = 0;
@@ -6949,15 +7159,55 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
 }
 
 
+
+// Measures the FieldInfo layout on demand. anchor_classes() does this too, but
+// the chain can need it on a launch where the class RVAs in the profile were
+// still valid - in that case the anchor path never ran and the chain retune
+// would otherwise have no field layout to work with.
+static bool ensure_field_layout(nzl::IMemory& mem, uint64_t ga, const uint64_t klass[7]) {
+  if (g_il2cpp_ready) return true;
+  if (!ga || !klass[0]) return false;
+  struct ReadCtx { const nzl::IMemory* mem; };
+  ReadCtx read_ctx{&mem};
+  const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!ctx || !out) return 0;
+    return static_cast<ReadCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+  };
+  char why[192] = {0};
+  na_il2cpp_pe pe{};
+  if (!na_il2cpp_pe_parse(read, &read_ctx, ga, &pe, why, sizeof(why))) {
+    log_line("[field] no PE: %s\n", why);
+    return false;
+  }
+  na_il2cpp_fieldinfo fi{};
+  const NA_U32 got = na_il2cpp_measure_fieldinfo(read, &read_ctx, ga, &pe, &fi);
+  if (!na_il2cpp_probe_field_array(read, &read_ctx, klass[0], &fi, why, sizeof(why))) {
+    log_line("[field] field layout not found (%u/2 getters): %s\n",
+             static_cast<unsigned>(got), why);
+    return false;
+  }
+  g_il2cpp_pe = pe;
+  g_il2cpp_fields = fi;
+  g_il2cpp_ready = true;
+  g_measured_build_stamp = pe.time_date_stamp;
+  log_line("[field] layout measured: getters %u/2 name=+0x%X offset=+0x%X "
+           "klass->fields=+0x%X sizeof(FieldInfo)=0x%X\n",
+           static_cast<unsigned>(got), static_cast<unsigned>(fi.name_off),
+           static_cast<unsigned>(fi.offset_off),
+           static_cast<unsigned>(fi.class_fields_off), static_cast<unsigned>(fi.stride));
+  return true;
+}
+
 // Rebuild the chain offsets from the live object graph after a patch.
 //
 // Every hop is confirmed by the class pointer of its target, so a wrong field
 // cannot be picked: Game's field that points at a GameModel object is Game.GameModel
 // whatever that field's offset became. Only hops that resolve are written; the
 // profile value stays for the rest. Returns the number of stages resolved.
-static size_t retune_chain(nzl::IMemory& mem, uint64_t game_obj, const uint64_t klass[7],
-                           nzl::Offsets& off) {
-  if (!g_il2cpp_ready || !game_obj) return 0;
+static size_t retune_chain(nzl::IMemory& mem, uint64_t ga, uint64_t game_obj,
+                           const uint64_t klass[7], nzl::Offsets& off) {
+  if (!game_obj) return 0;
+  if (!ensure_field_layout(mem, ga, klass)) return 0;
   struct ReadCtx { const nzl::IMemory* mem; };
   ReadCtx read_ctx{&mem};
   const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
@@ -7010,6 +7260,7 @@ static size_t retune_chain(nzl::IMemory& mem, uint64_t game_obj, const uint64_t 
              was == static_cast<uint32_t>(r.offset[i]) ? "" : "says ", was);
   }
   if (resolved != 0xFFu) log_line("[chain] retune partial: %s\n", why);
+  g_chain_resolved_mask |= resolved;
   return static_cast<size_t>(resolved);
 }
 
@@ -7068,6 +7319,8 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
         if (commit) {
           found[i] = true;
           klass[i] = entry.first;
+          g_type_slot_rva[i] = entry.second;
+          g_type_slot_rva_valid[i] = true;
           log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX\n",
                    profile.type_info[i].class_name.data(),
                    static_cast<unsigned long long>(entry.second),
@@ -7246,15 +7499,30 @@ static void log_transport_selftest(nzl::DriverMemory& mem, uint64_t ga, uint32_t
            static_cast<unsigned long long>(ms), verdict);
 }
 static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
-                               const uint64_t klass[7], const nzl::Offsets& off,
-                               Ctx* ui) {
+                               const uint64_t klass[7], nzl::Offsets& off, Ctx* ui) {
   uint64_t start = 0x10000, candidates[256];
   uint32_t attempt = 0;
+  // One successful retune per scan is enough: the offsets are per build, not per
+  // candidate.
+  bool chain_retuned = false;
   while (start && !g_stop.load()) {
     uint64_t next = 0;
     const uint32_t found = NaScan(pid, klass[0], start, candidates, 256, &next);
     for (uint32_t i = 0; i < found && !g_stop.load(); ++i) {
-      const auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
+      auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
+      // After a patch the classes resolve but the profile's field offsets do
+      // not, so every candidate fails here and the scan runs forever - which the
+      // owner saw as "it does not read the game, ESP does not work". Before
+      // giving up on a candidate that already *is* a Game object, rebuild the
+      // chain from its real fields (class-confirmed, see na_il2cpp_chain.h).
+      if ((!candidate.ok ||
+           !nzl::read_dict(mem, candidate.dict, off).has_value()) &&
+          !chain_retuned) {
+        if (retune_chain(mem, ga, candidates[i], klass, off)) {
+          chain_retuned = true;
+          candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
+        }
+      }
       if (!candidate.ok) continue;
       // The dictionary decides, not the class pointers. The scan already found
       // this object by the game class, so a resolved chain whose roster dictionary
@@ -7443,6 +7711,13 @@ static void esp_worker(Ctx* ui) {
       }
       ga_image_size = image_size;
       profile_identity_ok = true;
+      // The build key of the file on disk: what a saved measurement is tied to.
+      g_measured_build_size = file_check.actual_size;
+      g_measured_build_sha = file_check.actual_sha256;
+      if (!g_cache_loaded) {
+        g_cache_loaded = true;
+        cache_load(off);
+      }
       std::string status = "Profile ";
       status += profile.fingerprint.steam_build_id;
       status += fingerprint_note.empty() ? " fingerprint OK; validating TypeInfo classes"
@@ -7512,7 +7787,7 @@ static void esp_worker(Ctx* ui) {
     if ((!chain.ok || !chain_classes_match(*mem, chain, klass) ||
          !nzl::read_dict(*mem, chain.dict, off)) && !chain_tuned) {
       chain_tuned = true;
-      const size_t staged = retune_chain(*mem, game_obj, klass, off);
+      const size_t staged = retune_chain(*mem, ga, game_obj, klass, off);
       if (staged) {
         chain = nzl::resolve_chain_from_game(*mem, game_obj, off);
         log_line("[chain] retried with %zu measured stage(s): stage=%s\n", staged,
@@ -7524,6 +7799,10 @@ static void esp_worker(Ctx* ui) {
       game_obj = 0; player_cache = {};
       set_runtime(ui, pid, false, "Build-profile chain/dictionary check failed; reconnecting", true);
       Sleep(1000); continue;
+    }
+    if (!g_cache_saved) {
+      g_cache_saved = true;
+      cache_save(off);
     }
     Ctx work; work.pid = pid; work.mem = mem.get(); work.off = off;
     work.chain = chain; work.player_class = klass[6];

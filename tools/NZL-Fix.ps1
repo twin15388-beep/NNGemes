@@ -75,6 +75,26 @@ if (-not (Test-Path $reg)) {
     if ($probeExit -ne 0) { $exit = $probeExit }
 }
 
+# 3b. measured profile ---------------------------------------------------
+# The point of the whole run: the numbers the probe measured are saved next to
+# the exe and the overlay applies them on its next start by itself.
+$cacheFiles = @(
+    (Join-Path $root "build-nzl\Release\nzl_profile_cache.ini"),
+    (Join-Path $root "nzl_profile_cache.ini"),
+    (Join-Path $env:LOCALAPPDATA "NZL\nzl_profile_cache.ini")
+)
+$cachePath = $null
+foreach ($candidate in $cacheFiles) {
+    if (Test-Path $candidate) { $cachePath = $candidate; break }
+}
+if ($cachePath) {
+    Write-Nzl "профиль билда сохранён: $cachePath"
+    Get-Content $cachePath | Where-Object { $_ -match '^(build_size|build_timestamp|chain_resolved|flags)' } |
+        ForEach-Object { Write-Nzl "    $_" }
+} else {
+    Write-Nzl "профиль билда НЕ сохранён: probe не дошёл до FieldInfo/chain (см. nzl_paste.txt)"
+}
+
 # 4. paste --------------------------------------------------------------
 Write-Nzl "4/4 собираю диагностику в nzl_paste.txt"
 $sources = @(
@@ -84,7 +104,7 @@ $sources = @(
     (Join-Path $root "nzl_overlay.txt")
 )
 $patterns = @("^\[il2cpp\]", "^\[field\]", "^\[chain\]", "^\[profile\]", "^\[klass\]",
-              "^\[probe\] RESULT", "^\[root\]", "^\[bench\]", "^\[classes\]")
+              "^\[cache\]", "^\[probe\] RESULT", "^\[root\]", "^\[bench\]", "^\[classes\]")
 $out = Join-Path $root "nzl_paste.txt"
 $lines = New-Object System.Collections.Generic.List[string]
 foreach ($src in $sources) {
@@ -102,6 +122,10 @@ if ((Get-Item $out).Length -le 64) {
 } else {
     Write-Nzl "готово: $out"
     Get-Content $out | ForEach-Object { Write-Host $_ }
-    Write-Nzl "пришли этот файл: $out"
+    if ($cachePath) {
+        Write-Nzl "nzl_overlay.exe применит этот профиль сам - перезапусти оверлей, ничего присылать не надо."
+    } else {
+        Write-Nzl "профиль не сохранён, поэтому нужен этот файл: $out"
+    }
 }
 exit $exit

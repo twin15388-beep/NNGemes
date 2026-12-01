@@ -21,6 +21,7 @@
  */
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
+#include "nzl/na_profile_cache.h"
 
 #include <cstdio>
 #include <cstring>
@@ -1028,6 +1029,133 @@ void test_chain_resolve() {
   CHECK(std::strstr(why, "BattleModel") != nullptr);
 }
 
+void test_profile_cache() {
+  std::printf("-- profile cache: measured values survive a session, never cross builds\n");
+  na_cached_profile c{};
+  na_cache_clear(&c);
+  c.build_size = 148546048ull;
+  c.build_timestamp = 0x6543ABCDu;
+  std::snprintf(c.build_sha, sizeof(c.build_sha),
+                "2dc3326915eb1e62e86dee32d9fd64f8020623f6220de747272cd7ade767b5cf");
+  c.flags = NA_CACHE_HAS_TYPES | NA_CACHE_HAS_CLASS_NAME | NA_CACHE_HAS_FIELDS |
+            NA_CACHE_HAS_CHAIN;
+  for (NA_U32 i = 0; i < NA_CACHE_TYPE_SLOTS; ++i) c.type_rva[i] = 0x81B7710ull + i * 0x10000ull;
+  c.class_name_off = 0x10;
+  c.class_name_evidence = NA_IL2CPP_EV_PROBE;
+  c.field_array_off = 0x28;
+  c.field_stride = 0x20;
+  c.field_name_off = 0x00;
+  c.field_offset_off = 0x18;
+  c.field_evidence = NA_IL2CPP_EV_PROBE;
+  const NA_I32 chain_values[NA_CACHE_CHAIN_SLOTS] = {0x28, 0xD8, 0x40, 0x18, 0x18, 0x10, 0x50};
+  for (NA_U32 i = 0; i < NA_CACHE_CHAIN_SLOTS; ++i) c.chain[i] = chain_values[i];
+  c.chain_resolved = 0x7Fu;
+
+  char text[NA_CACHE_MAX_BYTES] = {};
+  const NA_U32 written = na_cache_write(&c, text, sizeof(text));
+  CHECK(written > 64);
+  CHECK(std::strstr(text, "nzl_profile_cache=1") != nullptr);
+  CHECK(std::strstr(text, "type0=0x81B7710") != nullptr);
+
+  na_cached_profile back{};
+  CHECK(na_cache_read(text, written, &back));
+  CHECK_EQ(back.build_size, c.build_size);
+  CHECK_EQ(back.build_timestamp, c.build_timestamp);
+  CHECK(std::strcmp(back.build_sha, c.build_sha) == 0);
+  CHECK_EQ(back.flags, c.flags);
+  for (NA_U32 i = 0; i < NA_CACHE_TYPE_SLOTS; ++i) CHECK_EQ(back.type_rva[i], c.type_rva[i]);
+  CHECK_EQ(back.class_name_off, 0x10u);
+  CHECK_EQ(back.field_array_off, 0x28u);
+  CHECK_EQ(back.field_stride, 0x20u);
+  for (NA_U32 i = 0; i < NA_CACHE_CHAIN_SLOTS; ++i)
+    CHECK_EQ(static_cast<NA_I32>(back.chain[i]), chain_values[i]);
+  CHECK_EQ(back.chain_resolved, 0x7Fu);
+
+  /* Wrong build: same values must not be reused. */
+  CHECK(na_cache_matches_build(&back, c.build_size, c.build_sha, c.build_timestamp));
+  /* The SHA is not available after an update (the file check stops at the size
+   * mismatch), so size + TimeDateStamp has to be enough on its own. */
+  CHECK(na_cache_matches_build(&back, c.build_size, "", c.build_timestamp));
+  CHECK(!na_cache_matches_build(&back, c.build_size, "", c.build_timestamp + 1u));
+  /* A SHA match is enough on its own; a size match is not. */
+  CHECK(na_cache_matches_build(&back, 0, c.build_sha, c.build_timestamp));
+  CHECK(!na_cache_matches_build(&back, c.build_size, "", 0));
+  char other_sha[NA_CACHE_SHA_HEX + 1];
+  std::snprintf(other_sha, sizeof(other_sha), "%s", c.build_sha);
+  other_sha[0] = 'f';
+  CHECK(!na_cache_matches_build(&back, c.build_size, other_sha, c.build_timestamp));
+  CHECK(!na_cache_matches_build(&back, c.build_size + 222208ull, c.build_sha,
+                                c.build_timestamp));
+
+  /* Every refusal names its reason: "the cache did not apply" is never silent. */
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size, c.build_sha,
+                                             c.build_timestamp), "matched by sha256") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size, "", c.build_timestamp),
+                    "matched by size and timestamp") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size, "", 0),
+                    "size matches but no sha256/TimeDateStamp to confirm it") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size + 222208ull, c.build_sha,
+                                             c.build_timestamp),
+                    "GameAssembly size differs") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size, "", c.build_timestamp + 1u),
+                    "PE TimeDateStamp differs") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(&back, c.build_size, other_sha, c.build_timestamp),
+                    "GameAssembly sha256 differs") == 0);
+  CHECK(std::strcmp(na_cache_mismatch_reason(nullptr, 0, nullptr, 0), "no cache") == 0);
+
+  /* Uppercase SHA from a different tool still matches. */
+  char upper[NA_CACHE_SHA_HEX + 1];
+  for (NA_U32 i = 0; i < NA_CACHE_SHA_HEX; ++i) {
+    const char ch = c.build_sha[i];
+    upper[i] = (ch >= 'a' && ch <= 'f') ? static_cast<char>(ch - 'a' + 'A') : ch;
+  }
+  upper[NA_CACHE_SHA_HEX] = '\0';
+  CHECK(na_cache_matches_build(&back, c.build_size, upper, c.build_timestamp));
+
+  /* Rejections: wrong version, broken digits, no version line, absurd chain. */
+  {
+    na_cached_profile bad{};
+    char copy[NA_CACHE_MAX_BYTES];
+    std::snprintf(copy, sizeof(copy), "%s", text);
+    char* v = std::strstr(copy, "nzl_profile_cache=1");
+    v[18] = '2';
+    CHECK(!na_cache_read(copy, static_cast<NA_U32>(std::strlen(copy)), &bad));
+    CHECK_EQ(bad.flags, 0u);
+  }
+  {
+    na_cached_profile bad{};
+    char copy[NA_CACHE_MAX_BYTES];
+    std::snprintf(copy, sizeof(copy), "%s", text);
+    char* v = std::strstr(copy, "chain0=0x");
+    if (v) v[9] = 'Z';
+    CHECK(!na_cache_read(copy, static_cast<NA_U32>(std::strlen(copy)), &bad));
+  }
+  {
+    na_cached_profile bad{};
+    char copy[NA_CACHE_MAX_BYTES];
+    std::snprintf(copy, sizeof(copy), "build_size=0x100\nchain0=0x10\n");
+    CHECK(!na_cache_read(copy, static_cast<NA_U32>(std::strlen(copy)), &bad));
+  }
+  {
+    na_cached_profile bad{};
+    char copy[NA_CACHE_MAX_BYTES];
+    std::snprintf(copy, sizeof(copy), "nzl_profile_cache=1\nbuild_size=0x100\nchain0=0x9000\n");
+    CHECK(!na_cache_read(copy, static_cast<NA_U32>(std::strlen(copy)), &bad));
+  }
+  /* Empty and oversized input are refused outright. */
+  {
+    na_cached_profile bad{};
+    CHECK(!na_cache_read("", 0, &bad));
+    std::vector<char> huge(NA_CACHE_MAX_BYTES + 8, 'x');
+    CHECK(!na_cache_read(huge.data(), static_cast<NA_U32>(huge.size()), &bad));
+  }
+  /* A buffer that cannot hold the file reports failure instead of truncating. */
+  {
+    char small[96];
+    CHECK_EQ(na_cache_write(&c, small, sizeof(small)), 0u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1039,6 +1167,7 @@ int main() {
   test_layout_f_short_count();
   test_fieldinfo_measure();
   test_chain_resolve();
+  test_profile_cache();
   test_budget_and_limits();
   std::printf("%d checks, %d failures\n", checks, failures);
   if (failures) {
