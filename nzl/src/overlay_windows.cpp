@@ -6988,15 +6988,24 @@ static void esp_worker(Ctx* ui) {
       profile_identity_checked = true;
       set_runtime(ui, pid, false, "Checking GameAssembly fingerprint...", false);
       const auto file_check = nzl::windows_profile::verify_gameassembly_file(pid, profile);
+      // A changed GameAssembly is the game patching itself, not a broken profile:
+      // on 2026-12-01 Steam shipped a build whose file grew by 222 KB and every
+      // session ended at "Build profile blocked: FILE_SIZE_MISMATCH" with no way
+      // forward. The fingerprint is a bookkeeping check; the real safety net is
+      // the TypeInfo class table validated a few lines below, plus the PE bounds.
+      // So a mismatch is now announced and survived, and a build whose classes do
+      // not resolve still stops - at the class check, naming the class.
+      std::string fingerprint_note;
       if (!file_check.matched()) {
-        std::string status = "Build profile blocked: ";
-        status += nzl::windows_profile::status_name(file_check.status);
-        status += " size=" + std::to_string(file_check.actual_size) + "/" +
-                  std::to_string(profile.fingerprint.gameassembly_file_size);
+        fingerprint_note = "fingerprint differs (game updated): ";
+        fingerprint_note += nzl::windows_profile::status_name(file_check.status);
+        fingerprint_note += " size=" + std::to_string(file_check.actual_size) + "/" +
+                            std::to_string(profile.fingerprint.gameassembly_file_size);
         if (!file_check.actual_sha256.empty())
-          status += " sha256=" + file_check.actual_sha256;
-        set_runtime(ui, pid, false, status, true);
-        Sleep(2000); continue;
+          fingerprint_note += " sha256=" + file_check.actual_sha256;
+        log_line("[profile] %s - tolerated, the TypeInfo class check decides\n",
+                 fingerprint_note.c_str());
+        set_runtime(ui, pid, false, fingerprint_note + " - checking classes", true);
       }
       const auto remote_read = [&](uint64_t address, void* output, size_t size) {
         return mem->read(address, output, size);
@@ -7014,7 +7023,8 @@ static void esp_worker(Ctx* ui) {
       profile_identity_ok = true;
       std::string status = "Profile ";
       status += profile.fingerprint.steam_build_id;
-      status += " fingerprint OK; validating TypeInfo classes";
+      status += fingerprint_note.empty() ? " fingerprint OK; validating TypeInfo classes"
+                                         : " game updated; validating TypeInfo classes anyway";
       set_runtime(ui, pid, false, status, true);
     }
     if (!profile_identity_ok) { Sleep(2000); continue; }

@@ -47,6 +47,9 @@ if /i "%TOOL%"=="dist" set "PS1=%ROOT%tools\NZL-Package.ps1"
 if /i "%TOOL%"=="crash" set "PS1=%ROOT%tools\NZL-CrashInfo.ps1"
 if /i "%TOOL%"=="dump" set "PS1=%ROOT%tools\NZL-SetKernelDump.ps1"
 if /i "%TOOL%"=="analyze" set "PS1=%ROOT%tools\NZL-AnalyzeDump.ps1"
+rem repin: the game patched itself and GameAssembly.dll no longer matches the
+rem fingerprint in game_profile.h - this re-records size + SHA-256.
+if /i "%TOOL%"=="repin" set "PS1=%ROOT%tools\NZL-Repin.ps1"
 if not exist "%PS1%" goto unknown
 
 rem The scripts locate the project through $PSScriptRoot, so the caller's
@@ -80,7 +83,7 @@ echo [NZL] No such tool: %TOOL%
 echo [NZL] Looked for: %PS1%
 echo.
 echo   Verbs:
-echo     doctor build load overlay probe report crash dump collect package analyze update clean
+echo     doctor build load overlay probe report crash dump collect package analyze repin update clean
 echo.
 echo   Files in tools\:
 for %%F in ("%ROOT%tools\NZL-*.ps1") do echo     %%~nF
