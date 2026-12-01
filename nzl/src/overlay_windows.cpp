@@ -4728,6 +4728,23 @@ static void load_settings(Ctx& c) {
     log_line("[settings] revision 3: foot offset 0, head height 2.02, shoulder "
              "half 0.26 (measured)\n");
   }
+  if (c.settings_rev < 10) {
+    // Revision 10: the owner's own body is not drawn. It sat three metres from the
+    // third-person camera, so its frame was the largest thing on the screen and it
+    // followed the camera instead of the player - half of "не удобно смотреть".
+    // The skeleton comes back on, filtered (see the paint pass).
+    c.hide_self = 1;
+    c.show_skeleton = 1;
+    // The projection scale is a fudge from the days when the field of view was a
+    // guess. It is read from the game's own matrix now, and a slider left at
+    // anything but 1.0 pushes every frame away from the middle of the screen -
+    // nothing at the crosshair, everything off-centre, which is precisely "the ESP
+    // flies off when I am not looking straight at the player". Zeroed once.
+    c.proj_scale_x = 1.0f;
+    c.proj_scale_y = 1.0f;
+    c.settings_rev = 10;
+    log_line("[settings] revision 10: own body hidden, skeleton back on\n");
+  }
   if (c.settings_rev < 9) {
     // Revision 9: corner brackets instead of a closed rectangle, and the role tab
     // beside the name is gone. A four line frame around every body was the busiest
@@ -5763,6 +5780,20 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // in tone.
         HBRUSH panel_brush = CreateSolidBrush(RGB(12, 12, 14));
         HBRUSH armor_brush = CreateSolidBrush(RGB(198, 216, 238));
+        // The role read is one shared description for the whole lobby (see the
+        // [roles] line), so every box came out the same colour - "цвета у esp
+        // сделай". When the roles in this pass are literally all identical there is
+        // nothing to colour by, so the colour comes from the entity id instead: four
+        // palette slots, stable for a given player, different between players.
+        bool role_varied = false;
+        for (size_t i = 0; i < g_ctx->render.size() && !role_varied; ++i) {
+          for (size_t j = i + 1; j < g_ctx->render.size(); ++j) {
+            if (g_ctx->render[i].role != g_ctx->render[j].role) {
+              role_varied = true;
+              break;
+            }
+          }
+        }
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
           if (e.self_player && g_ctx->hide_self) continue;
@@ -5802,7 +5833,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           // A teammate is green whatever the role is: role colour is a guess from
           // an unverified enum, the friend list is the owner's own answer.
           const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
-                           : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
+                           : (e.dead ? 5
+                                     : (g_ctx->role_colors
+                                            ? (role_varied ? role_slot(e.role)
+                                                           : 1 + (std::abs(e.id) % 4))
+                                            : 4));
           const COLORREF col = role_slot_color(slot);
           int top = box_top;
           int bottom = box_bottom;
@@ -5923,31 +5958,33 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // result is the sausage the owner described, and the game's own
             // two-hundred-joint hierarchy looks like a cloud. Neither is drawn any
             // more: an untrusted rig shows the box, which is measured and checked.
-            if (e.rig_solid && e.part_count >= 12) {
-              // One hairline over the dark underlay, and no joint dots. The dots
-              // were the "cloud of points" that made a body look like a debug
-              // render; the bones alone carry the pose. A circle around the head
-              // is the one thing that tells the eye at a glance which end of the
-              // figure it is looking at.
+            // The part map does not match this game's joint order, so the fourteen
+            // named points are useless - but the game's own hierarchy is not. Drawn
+            // with a filter that is geometry, not a table: a bone is a parent-child
+            // link between four and ninety pixels long whose both ends fall inside
+            // the drawn frame. Fingers project to one or two pixels even up close
+            // and weapons are longer than the man, so the filter removes exactly the
+            // two things that made this a cloud.
+            const auto inside_body = [&](float x, float y) {
+              const float mx = std::max((right - left) * 0.35f, 12.0f);
+              const float my = std::max(hgt * 0.15f, 10.0f);
+              return x >= left - mx && x <= right + mx && y >= top - my && y <= bottom + my;
+            };
+            if (e.skel_count > 1) {
               for (int pass = 0; pass < 2; ++pass) {
                 SelectObject(dc, pass == 0 ? skeleton_back_pen : hair_pens[slot]);
-                for (const auto& link : kPartLinks) {
-                  const int a = link[0], b = link[1];
-                  if (!e.part_ok[a] || !e.part_ok[b]) continue;
-                  MoveToEx(dc, static_cast<int>(e.part_x[a]), static_cast<int>(e.part_y[a]),
-                           nullptr);
-                  LineTo(dc, static_cast<int>(e.part_x[b]), static_cast<int>(e.part_y[b]));
+                for (int j = 0; j < e.skel_count; ++j) {
+                  const int parent = e.skel_parent[j];
+                  if (parent < 0 || parent >= e.skel_count) continue;
+                  const float x1 = e.skel_x[parent], y1 = e.skel_y[parent];
+                  const float x2 = e.skel_x[j], y2 = e.skel_y[j];
+                  const float dx = x2 - x1, dy = y2 - y1;
+                  const float length = std::sqrt(dx * dx + dy * dy);
+                  if (length < 4.0f || length > 90.0f) continue;
+                  if (!inside_body(x1, y1) || !inside_body(x2, y2)) continue;
+                  MoveToEx(dc, static_cast<int>(x1), static_cast<int>(y1), nullptr);
+                  LineTo(dc, static_cast<int>(x2), static_cast<int>(y2));
                 }
-              }
-              if (e.part_ok[kPartHead]) {
-                const int radius = std::clamp(static_cast<int>(wid * 0.22f), 4, 14);
-                SelectObject(dc, hair_pens[slot]);
-                HGDIOBJ head_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-                Ellipse(dc, static_cast<int>(e.part_x[kPartHead]) - radius,
-                        static_cast<int>(e.part_y[kPartHead]) - radius,
-                        static_cast<int>(e.part_x[kPartHead]) + radius,
-                        static_cast<int>(e.part_y[kPartHead]) + radius);
-                SelectObject(dc, head_brush);
               }
             }
           }
@@ -6182,7 +6219,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             blip_fill[i] = CreateSolidBrush(role_slot_color(i));
             blip_pen[i] = CreatePen(PS_SOLID, 1, role_slot_color(i));
           }
-          HPEN sweep_pen = CreatePen(PS_SOLID, 1, RGB(70, 104, 138));
           SelectObject(dc, rim);
           Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
           SelectObject(dc, grid);
@@ -6204,19 +6240,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             LineTo(dc, cx + static_cast<int>(cos_a * (radius - 2)),
                    cy + static_cast<int>(sin_a * (radius - 2)));
           }
-          {
-            const float sweep =
-                static_cast<float>(GetTickCount64() % 4000ull) * 0.0062831853f;
-            SelectObject(dc, sweep_pen);
-            for (int tail = 0; tail < 6; ++tail) {
-              const float angle = sweep - static_cast<float>(tail) * 0.055f;
-              const float reach = static_cast<float>(radius - 3) * (1.0f - 0.09f * static_cast<float>(tail));
-              MoveToEx(dc, cx, cy, nullptr);
-              LineTo(dc, cx + static_cast<int>(std::cos(angle) * reach),
-                     cy + static_cast<int>(std::sin(angle) * reach));
-            }
-            SelectObject(dc, grid);
-          }
+          // No sweep. The owner's verdict on it was "радар рисует какие-то
+          // вращающиеся линии", and he is right - a radar in a game that already
+          // shows the world does not need an animation, and a fan of lines is read
+          // as a rendering fault rather than as a sweep.
+
           SelectObject(dc, oldbrush);
           DeleteObject(back);
           // Numbers on the rings and a north marker: without them the radar is a
@@ -6331,7 +6359,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           DeleteObject(me);
           DeleteObject(rim);
           DeleteObject(grid);
-          DeleteObject(sweep_pen);
           for (int i = 0; i < 7; ++i) {
             DeleteObject(blip_fill[i]);
             DeleteObject(blip_pen[i]);
@@ -7509,7 +7536,9 @@ static void esp_worker(Ctx* ui) {
               nzl::Vec3f v{(p.pos.x - tr.pos.x) / dt, (p.pos.y - tr.pos.y) / dt,
                            (p.pos.z - tr.pos.z) / dt};
               const float speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-              if (speed > 0.05f && speed < 14.0f) e.vel = v;
+              // 40 m/s, not 14: a car is faster than a sprint, and dropping its
+              // velocity is what made the aim trail a moving car.
+              if (speed > 0.05f && speed < 40.0f) e.vel = v;
             }
           }
           tr.pos = p.pos;
@@ -7755,10 +7784,20 @@ static void esp_worker(Ctx* ui) {
           // Three box fractions, filled only for a body whose hierarchy never
           // resolved. The side component of all three is zero, so this needs no
           // camera axis - it is a plain point above the feet.
+          // Two things the owner asked for by name: "aim is late when the man is
+          // moving or in a car" and "aim sometimes jumps up".
+          //   - the box points are projected at the position the body will have in
+          //     aim_lead_ms, using the tracked velocity;
+          //   - the aim height is capped at 1.90 m even though the frame is 2.02 m
+          //     tall, because 2.02 is the top of the skull: aiming there put the
+          //     reticle on the hair and read as the crosshair jumping upwards.
+          const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 250.0f) / 1000.0f;
+          const float aim_h = std::min(std::clamp(e.hh, 1.0f, 3.4f), 1.90f);
           e.point_count = 0;
           for (const AimBodyPoint& body_point : kAimBodyPoints) {
-            const nzl::Vec3f fallback{e.pos.x, feet_m + std::clamp(e.hh, 1.0f, 3.4f) * body_point.up,
-                                      e.pos.z};
+            const nzl::Vec3f fallback{e.pos.x + e.vel.x * lead_s,
+                                      feet_m + aim_h * body_point.up,
+                                      e.pos.z + e.vel.z * lead_s};
             float sx = 0, sy = 0, depth = 0;
             if (!nzl::world_to_screen_loose(view, fallback, sx, sy, depth)) continue;
             e.point_x[e.point_count] = sx;
@@ -8452,7 +8491,7 @@ static void esp_worker(Ctx* ui) {
             view.proj_y > 1e-6f ? static_cast<double>(view.height) * 0.5 / view.proj_y : 0.0;
         log_line("[geom] screen=%dx%d fov=%.1f (%s) pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
                  "pitch=%.1f eye_off=%.2f head_h=%.2f foot_off=%.2f entities=%zu "
-                 "proj=(%.3f,%.3f) focal=%.0fpx px_per_m@10m=%.1f\n",
+                 "proj=(%.3f,%.3f) scale=(%.2f,%.2f) focal=%.0fpx px_per_m@10m=%.1f\n",
                     view.width, view.height, view.fov_deg,
                     fov_from_camera ? "camera" : "assumed", cpos.x, cpos.y, cpos.z,
                     cfwd.x, cfwd.y, cfwd.z,
@@ -8461,6 +8500,8 @@ static void esp_worker(Ctx* ui) {
                     work.head_height_m, work.foot_offset_m,
                     work.render.size(),
                     static_cast<double>(view.proj_x), static_cast<double>(view.proj_y),
+                    static_cast<double>(work.proj_scale_x),
+                    static_cast<double>(work.proj_scale_y),
                     focal_px, focal_px / 10.0);
         for (const auto& e : work.render) {
           if (!e.on_screen) continue;
