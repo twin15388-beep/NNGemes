@@ -1670,6 +1670,46 @@ static bool weapon_text_ok(const std::wstring& text) {
   }
   return true;
 }
+// The second, equally deterministic item chain, straight out of probe run 33:
+//   BattleCharacterModel +0x170 -> ItemInHandsModel
+//   ItemInHandsModel      +0x10 -> EquipItemModel     (+0x50 is the other hand)
+//   EquipItemModel        +0x30 -> ReferenceData`1    (the description wrapper)
+//   ReferenceData`1       +0x18 -> *InventoryItemDescription
+// The replicated CommonData+0xB8 wrapper IS this ReferenceData object: both routes
+// must agree, which is what makes an empty label diagnosable - if the game says
+// armed and this chain has no value, the value offset is wrong, not the player.
+struct ItemChain {
+  uint64_t hands = 0, equip = 0, wrapper = 0, description = 0;
+};
+static ItemChain item_chain_of(Ctx& c, uint64_t character) {
+  ItemChain chain;
+  if (!c.mem || !nzl::plausible_ptr(character) ||
+      character > UINT64_MAX - kItemInHandsOffset)
+    return chain;
+  const auto hands = c.mem->ptr(character + kItemInHandsOffset);
+  if (!hands || !nzl::plausible_ptr(*hands)) return chain;
+  chain.hands = *hands;
+  const uint32_t slots[] = {0x10, 0x50};
+  for (uint32_t slot : slots) {
+    if (chain.hands > UINT64_MAX - slot) continue;
+    const auto equip = c.mem->ptr(chain.hands + slot);
+    if (!equip || !nzl::plausible_ptr(*equip) || *equip > UINT64_MAX - 0x30) continue;
+    const auto wrapper = c.mem->ptr(*equip + 0x30);
+    if (!wrapper || !nzl::plausible_ptr(*wrapper) || *wrapper > UINT64_MAX - 0x18)
+      continue;
+    if (!chain.equip) {
+      chain.equip = *equip;
+      chain.wrapper = *wrapper;
+    }
+    const auto value = c.mem->ptr(*wrapper + 0x18);
+    if (!value || !nzl::plausible_ptr(*value)) continue;
+    chain.equip = *equip;
+    chain.wrapper = *wrapper;
+    chain.description = *value;
+    break;
+  }
+  return chain;
+}
 // The weapon's own description chain, assembled from the 2026-11-30 deep-3
 // dump instead of a blind string scan:
 //   BattleCharacterModel +0x150 -> WeaponModel   (the same object is at
@@ -1699,7 +1739,19 @@ static bool weapon_id_from(Ctx& c, uint64_t character, std::wstring& out) {
   if (!is_weapon_model(model)) {
     const uint64_t animation = field(character, 0x130);
     model = animation ? field(animation, 0x38) : 0;
-    if (!is_weapon_model(model)) return false;
+    if (!is_weapon_model(model)) {
+      // WeaponModel is not there: fall back on the hands chain before giving up.
+      // It is four fixed hops, so it costs less than the string scan that used to
+      // run instead, and it is the same object the game replicates.
+      const ItemChain chain = item_chain_of(c, character);
+      if (!chain.description) return false;
+      const uint64_t string_object = field(chain.description, 0x10);
+      if (!string_object) return false;
+      const auto text = read_system_string(*c.mem, string_object, c.off, 40);
+      if (!text || !weapon_text_ok(*text)) return false;
+      out = *text;
+      return true;
+    }
   }
   const uint64_t reference = field(model, 0x90);
   if (!reference) return false;
@@ -7928,12 +7980,22 @@ static void esp_worker(Ctx* ui) {
               char weapon[28]{};
               for (size_t i = 0; i < e.weapon.size() && i < 27; ++i)
                 weapon[i] = e.weapon[i] < 128 ? static_cast<char>(e.weapon[i]) : '?';
+              // Both item routes side by side: the replicated wrapper the ESP
+              // reads (item) and the model chain the game itself uses (equip /
+              // gdesc). "item=0x0 equip=0x.. gdesc=0x0" means the hands are empty;
+              // "item=0x0" with a valid gdesc means the replicated offset is wrong.
+              const ItemChain gear = item_chain_of(work, e.character);
               log_line("[core] id=%d char=0x%llX role=%d(\"%s\") slot=0x%llX item=0x%llX "
-                       "shot=0x%llX \"%s\" hp=%d/%d dead=%d armor=%d veh=%d\n",
+                       "shot=0x%llX \"%s\" equip=0x%llX gwrap=0x%llX gdesc=0x%llX "
+                       "hp=%d/%d dead=%d armor=%d veh=%d\n",
                        e.id, static_cast<unsigned long long>(e.character), e.role,
                        e.role_name, static_cast<unsigned long long>(e.role_desc),
                        static_cast<unsigned long long>(e.item_desc),
-                       static_cast<unsigned long long>(e.shot_desc), weapon, e.hp, e.maxhp,
+                       static_cast<unsigned long long>(e.shot_desc), weapon,
+                       static_cast<unsigned long long>(gear.equip),
+                       static_cast<unsigned long long>(gear.wrapper),
+                       static_cast<unsigned long long>(gear.description),
+                       e.hp, e.maxhp,
                        e.dead ? 1 : 0, e.armor ? 1 : 0, e.in_vehicle ? 1 : 0);
             }
           }

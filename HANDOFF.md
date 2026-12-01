@@ -3765,3 +3765,43 @@ item_in_hands= weapon_model= skeleton= cars=` раз в 15 с: молчалив�
 `InventoryModels (+0x20)`, `SettlementModel (+0x38)`, `PlayerEntityModel (+0xD0)`.
 Если деньги или инвентарь вообще реплицируются клиенту, они в одном из них; после
 следующего `report -Zip` будет видно, в каком именно, без гаданий.
+
+### Раунд 4: точная цепочка предмета (из дампа probe-33) и проверка обеих дорог
+
+В `[deep]`/`[deep2]` пробы-33 нашлась точная цепочка, а не «где-то рядом»:
+
+```
+BattleCharacterModel +0x170 -> ItemInHandsModel
+ItemInHandsModel      +0x10 -> EquipItemModel     (второй слот - +0x50)
+EquipItemModel        +0x30 -> ReferenceData`1    (та самая обёртка описания)
+ReferenceData`1       +0x18 -> *InventoryItemDescription
+```
+
+Адрес этой обёртки (`0x22B2B93B330`) совпал с `[esp] hands wrap=` - то есть
+`CommonData+0xB8` и модель рук указывают на **один и тот же объект**. Это и есть
+критерий правды: если игра говорит `armed=1`, а `+0x18` пуст - неверен офсет значения,
+а не инвентарь игрока; если `+0x18` заполнен, а наш `item` пуст - неверен
+реплицируемый офсет.
+
+Сделано:
+
+- `item_chain_of()` - четыре фиксированных хопа (дешевле любого скана), используется
+  вторым путём в `weapon_id_from` (после `WeaponModel+0x90`);
+- `[core]` теперь печатает обе дороги рядом: `item=0x… shot=0x… equip=0x… gwrap=0x…
+  gdesc=0x…`. Пустая подпись сразу объяснима: `gdesc=0x0` - руки пусты,
+  `gdesc!=0` при `item=0x0` - виноват наш офсет.
+
+**Разведка под всё сразу** (следующий `report -Zip` отвечает на все вопросы одним
+прогоном):
+
+| тег | что покажет |
+| --- | --- |
+| `[gates]` | живые офсеты профиля (nickname / class_name / primitive_value / модели) |
+| `[weapon] scanned= found=` | пошёл ли проход за оружием и сколько id нашёл |
+| `[core] … equip= gwrap= gdesc=` | какая из двух дорог предмета реально заполнена |
+| `[esp] … hands raw= armed= stance=` | держит ли игрок оружие по мнению игры |
+| `[uitext] "12345"` | метки HUD с голыми числами - кандидат в счётчик денег |
+| `[model] +0x18/0x20/0x38/0xD0` | `PlayerBattleModel`, `InventoryModels`, `SettlementModel`, `PlayerEntityModel` целиком |
+| `[cash]` | контроль: `DirtyCashModel` по-прежнему без кошелька |
+| `[aim] … cap= parts= pick=` | замок без `pick=none` и без прыжков |
+| `[geom] … width=` | измеренная ширина коробки, а не `0.0` |
