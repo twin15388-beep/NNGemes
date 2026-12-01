@@ -4360,3 +4360,36 @@ id, когда роли «одинаковые») - она удалена. Па�
 .\NZL.bat probe
 .\NZL.bat report -Zip
 ```
+
+## Команды с полным путём (после перезапуска PowerShell)
+
+`NZL.bat` сам находит корень проекта через `%~dp0`, поэтому `cd` не нужен -
+достаточно полного пути. Из **любой** папки, включая только что открытую:
+
+```
+& "D:\NZL Rob run\NZL.bat" update -Apply
+& "D:\NZL Rob run\NZL.bat" build
+& "D:\NZL Rob run\NZL.bat" doctor
+& "D:\NZL Rob run\NZL.bat" load
+& "D:\NZL Rob run\NZL.bat" play
+& "D:\NZL Rob run\NZL.bat" probe
+& "D:\NZL Rob run\NZL.bat" report -Zip
+```
+
+В обычном `cmd.exe` без `&`:
+
+```
+"D:\NZL Rob run\NZL.bat" build
+```
+
+Чтобы не вспоминать путь после каждого перезапуска, один раз завести функцию
+`nzl` в профиле PowerShell (живёт между сессиями):
+
+```powershell
+New-Item -ItemType File -Force $PROFILE | Out-Null
+Add-Content $PROFILE 'function nzl { & "D:\NZL Rob run\NZL.bat" @args }'
+```
+
+Дальше в любой сессии: `nzl build`, `nzl probe`, `nzl report -Zip`.
+Первая строка вывода всегда `[NZL] Project: D:\NZL Rob run\` - если путь другой,
+значит запущена вторая, старая копия (такое уже было), и правки «не работают».
