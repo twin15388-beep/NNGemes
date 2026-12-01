@@ -1,0 +1,996 @@
+/* NZL Studio — IL2CPP class anchors measured from the binary itself.
+ *
+ * WHY THIS FILE EXISTS
+ *
+ * Rounds 15 and 16 both tried to recover the Il2CppClass pointers by brute
+ * force: walk the loaded GameAssembly image, collect every qword that looks
+ * like a heap pointer, read klass+name_off for each, and hope a name matches.
+ * On a 148 MB image that is 36 000 page reads through the driver, it depends
+ * on guessing the name field offset, and it produced both
+ *
+ *   [classes] relocation: 0 class pointers reachable from the image
+ *
+ * and a 600-candidate budget that ran out before the correct slot.
+ *
+ * The class objects do not have to be searched for at all. GameAssembly.dll
+ * exports the IL2CPP runtime API, and several of those exports are one-line
+ * getters over exactly the structures needed here:
+ *
+ *   il2cpp_class_get_name(klass)          -> klass->name          (field offset)
+ *   il2cpp_image_get_name(image)          -> image->name          (field offset)
+ *   il2cpp_image_get_class(image, index)  -> image->types[index]  (array offset)
+ *   il2cpp_image_get_class_count(image)   -> image->typeCount     (count offset)
+ *   il2cpp_domain_get()                   -> s_domain global      (rip-relative)
+ *
+ * Decoding those stubs yields the Il2CppClass::name offset *of this build*
+ * instead of 0x10/0x08/0x18 from a forum post, and from the domain the walk is
+ * exact and needs no scan:
+ *
+ *   domain -> assemblies[] -> assembly->image
+ *          -> image->name == "Assembly-CSharp.dll"
+ *          -> image->types[] -> klass->name == wanted
+ *
+ * Every measurement is decoded from machine code or verified against the
+ * game's own strings, every loop has a hard bound, and when a step cannot be
+ * measured the function says which one in `why` and leaves the caller's value
+ * untouched. Unmeasured stays distinguishable from measured-zero.
+ *
+ * The last piece is the inverse: the profile stores slot RVAs (the address of
+ * the `Il2CppClass* Foo_TypeInfo` global, which is what Il2CppDumper's
+ * script.json prints). Those globals live in the writable sections the PE
+ * header already gave us, so one bounded pass turns found klasses back into
+ * paste-ready RVAs for game_profile.h.
+ *
+ * Header-only, C11, no allocation, no libc I/O — same contract as
+ * na_pebwalk.h / na_klass.h: the host tests drive it against synthetic memory,
+ * the Windows overlay drives it against a live process, nothing else changes.
+ */
+#ifndef NZL_NA_IL2CPP_H
+#define NZL_NA_IL2CPP_H
+
+#include "na_validate.h"
+
+#define NA_IL2CPP_PAGE                 4096u
+#define NA_IL2CPP_MAX_SECTIONS         16u
+#define NA_IL2CPP_MAX_CLASSES          8u
+#define NA_IL2CPP_MAX_NAME             96u
+#define NA_IL2CPP_MAX_EXPORT_NAME      160u
+#define NA_IL2CPP_MAX_EXPORTS          65536u
+#define NA_IL2CPP_CODE_BYTES           64u
+#define NA_IL2CPP_MAX_TYPES            131072u
+#define NA_IL2CPP_THUNK_HOPS           4u
+#define NA_IL2CPP_OFFSET_LIMIT         0x4000u
+#define NA_IL2CPP_SCN_MEM_WRITE        0x80000000u
+#define NA_IL2CPP_SCN_MEM_EXECUTE      0x20000000u
+
+/* Evidence level attached to every measured value, so the log can say how a
+ * number was obtained and a caller can refuse an unmeasured one. */
+#define NA_IL2CPP_EV_NONE              0u
+#define NA_IL2CPP_EV_EXPORT_DECODE     1u  /* decoded from the exported stub */
+#define NA_IL2CPP_EV_PROBE             2u  /* verified against target memory */
+
+typedef int (*na_il2cpp_read_fn)(void* ctx, NA_U64 va, void* out, NA_U32 size);
+
+typedef long long na_il2cpp_i64;
+
+typedef struct na_il2cpp_section {
+    NA_U32 va;
+    NA_U32 vsize;
+    NA_U32 characteristics;
+} na_il2cpp_section;
+
+typedef struct na_il2cpp_pe {
+    NA_U32 size_of_image;
+    NA_U32 export_rva;
+    NA_U32 export_size;
+    NA_U32 num_sections;
+    NA_U32 image_base_hint;   /* 0: sections are RVAs of the supplied base */
+    na_il2cpp_section sections[NA_IL2CPP_MAX_SECTIONS];
+} na_il2cpp_pe;
+
+typedef struct na_il2cpp_layout {
+    NA_U32 class_name_off;         /* Il2CppClass::name                  */
+    NA_U32 image_name_off;         /* Il2CppImage::name                  */
+    NA_U32 image_types_off;        /* Il2CppImage::types (Il2CppClass**) */
+    NA_U32 image_type_count_off;   /* Il2CppImage::typeCount             */
+    NA_U32 assembly_image_off;     /* Il2CppAssembly::image              */
+    NA_U32 domain_assemblies_off;  /* Il2CppDomain::assemblies           */
+    NA_U32 domain_assembly_count_off;
+    NA_U64 domain_global_va;       /* global holding Il2CppDomain*       */
+    NA_U64 domain_va;
+    NA_U64 image_va;
+    NA_U8  class_name_evidence;
+    NA_U8  image_name_evidence;
+    NA_U8  types_evidence;
+    NA_U8  image_found;
+    NA_U32 exports_found;          /* how many of the five exports resolved */
+    NA_U32 reads_used;
+} na_il2cpp_layout;
+
+/* ---- tiny string helpers (no libc; usable from any TU) ---------------- */
+
+static inline void na_il2cpp_str_set(char* dst, NA_U32 cap, const char* src)
+{
+    NA_U32 i = 0;
+    if (!dst || !cap) return;
+    if (src) {
+        while (src[i] && i + 1 < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static inline void na_il2cpp_str_cat(char* dst, NA_U32 cap, const char* src)
+{
+    NA_U32 i = 0;
+    if (!dst || !cap || !src) return;
+    while (i < cap && dst[i]) i++;
+    if (i + 1 >= cap) return;
+    na_il2cpp_str_set(dst + i, cap - i, src);
+}
+
+static inline int na_il2cpp_streq(const char* a, const char* b)
+{
+    NA_U32 i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+/* ---- little-endian loads ---------------------------------------------- */
+
+static inline NA_U32 na_il2cpp_u16(const NA_U8* p)
+{
+    return (NA_U32)p[0] | ((NA_U32)p[1] << 8);
+}
+
+static inline NA_U32 na_il2cpp_u32(const NA_U8* p)
+{
+    return (NA_U32)p[0] | ((NA_U32)p[1] << 8) | ((NA_U32)p[2] << 16) |
+           ((NA_U32)p[3] << 24);
+}
+
+static inline NA_U64 na_il2cpp_u64(const NA_U8* p)
+{
+    return (NA_U64)na_il2cpp_u32(p) | ((NA_U64)na_il2cpp_u32(p + 4) << 32);
+}
+
+/* base + signed 32-bit displacement, two's complement safe. */
+static inline NA_U64 na_il2cpp_add_rel(NA_U64 at, NA_I32 rel)
+{
+    return at + (NA_U64)(na_il2cpp_i64)rel;
+}
+
+/* A pointer worth spending a read on: canonical user address, 8-byte
+ * aligned, above the first 64 KB where no managed object ever lives. */
+static inline int na_il2cpp_heap_ptr(NA_U64 v)
+{
+    return v > 0x10000ull && v < NA_USER_LIMIT && (v & 7u) == 0;
+}
+
+/* Printable ASCII text up to NUL, at least NA_KLASS-style two characters.
+ * A byte outside 0x20..0x7E means "not a class name". */
+static inline NA_U32 na_il2cpp_text_len(const char* text, NA_U32 size)
+{
+    NA_U32 n = 0;
+    if (!text) return 0;
+    while (n < size && text[n]) {
+        const unsigned char c = (unsigned char)text[n];
+        if (c < 0x20 || c > 0x7E) return 0;
+        n++;
+    }
+    return n >= 2u ? n : 0;
+}
+
+/* ---- PE header -------------------------------------------------------- */
+
+/* Parses DOS/NT(PE32+)/optional/data directories/section table.
+ * Returns 1 on success; on failure returns 0, zeroes *pe and writes a short
+ * reason into `why`. */
+static inline int na_il2cpp_pe_parse(na_il2cpp_read_fn read, void* ctx, NA_U64 base,
+                                     na_il2cpp_pe* pe, char* why, NA_U32 why_len)
+{
+    NA_U8 dos[0x40];
+    NA_U8 nt[0x18 + 0x240];
+    NA_U8 sec[NA_IL2CPP_MAX_SECTIONS * 40u];
+    NA_U32 e_lfanew, opt_size, num_sections, opt_off, dd_off, i, n;
+
+    if (why && why_len) why[0] = '\0';
+    if (pe) {
+        pe->size_of_image = 0;
+        pe->export_rva = 0;
+        pe->export_size = 0;
+        pe->num_sections = 0;
+        pe->image_base_hint = 0;
+        for (i = 0; i < NA_IL2CPP_MAX_SECTIONS; ++i) {
+            pe->sections[i].va = 0;
+            pe->sections[i].vsize = 0;
+            pe->sections[i].characteristics = 0;
+        }
+    }
+    if (!read || !pe) {
+        na_il2cpp_str_set(why, why_len, "PE: no reader");
+        return 0;
+    }
+    if (!na_user_range(base, 0x1000)) {
+        na_il2cpp_str_set(why, why_len, "PE: base outside user range");
+        return 0;
+    }
+    if (!read(ctx, base, dos, sizeof(dos))) {
+        na_il2cpp_str_set(why, why_len, "PE: DOS header unreadable");
+        return 0;
+    }
+    if (dos[0] != 'M' || dos[1] != 'Z') {
+        na_il2cpp_str_set(why, why_len, "PE: no MZ signature");
+        return 0;
+    }
+    e_lfanew = na_il2cpp_u32(dos + 0x3C);
+    if (e_lfanew < 0x40u || e_lfanew > 0x10000u) {
+        na_il2cpp_str_set(why, why_len, "PE: e_lfanew out of range");
+        return 0;
+    }
+    if (!read(ctx, base + e_lfanew, nt, sizeof(nt))) {
+        na_il2cpp_str_set(why, why_len, "PE: NT headers unreadable");
+        return 0;
+    }
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] || nt[3]) {
+        na_il2cpp_str_set(why, why_len, "PE: no PE signature");
+        return 0;
+    }
+    num_sections = na_il2cpp_u16(nt + 4 + 2);
+    opt_size = na_il2cpp_u16(nt + 4 + 16);
+    if (num_sections == 0 || num_sections > NA_IL2CPP_MAX_SECTIONS) {
+        na_il2cpp_str_set(why, why_len, "PE: section count unusable");
+        return 0;
+    }
+    if (opt_size < 0x70u || opt_size > 0x200u) {
+        na_il2cpp_str_set(why, why_len, "PE: optional header size unusable");
+        return 0;
+    }
+    opt_off = 4 + 20;
+    if (na_il2cpp_u16(nt + opt_off) != 0x20Bu) {
+        na_il2cpp_str_set(why, why_len, "PE: not PE32+ (x64)");
+        return 0;
+    }
+    pe->size_of_image = na_il2cpp_u32(nt + opt_off + 56);
+    if (pe->size_of_image < 0x1000u || pe->size_of_image > 0x40000000u) {
+        na_il2cpp_str_set(why, why_len, "PE: SizeOfImage out of range");
+        pe->size_of_image = 0;
+        return 0;
+    }
+    /* Data directory array starts at optional header + 112 for PE32+;
+     * entry 0 is the export directory. */
+    dd_off = opt_off + 112;
+    if (dd_off + 8u <= opt_off + opt_size) {
+        pe->export_rva = na_il2cpp_u32(nt + dd_off);
+        pe->export_size = na_il2cpp_u32(nt + dd_off + 4);
+    }
+    if (pe->export_rva >= pe->size_of_image) {
+        pe->export_rva = 0;
+        pe->export_size = 0;
+    }
+    n = num_sections * 40u;
+    if (!read(ctx, base + e_lfanew + 4 + 20 + opt_size, sec, n)) {
+        na_il2cpp_str_set(why, why_len, "PE: section table unreadable");
+        return 0;
+    }
+    for (i = 0; i < num_sections; ++i) {
+        na_il2cpp_section* s = &pe->sections[i];
+        const NA_U8* raw = sec + i * 40u;
+        s->vsize = na_il2cpp_u32(raw + 8);
+        s->va = na_il2cpp_u32(raw + 12);
+        s->characteristics = na_il2cpp_u32(raw + 36);
+        if (!s->va || s->va >= pe->size_of_image) {
+            s->va = 0;
+            s->vsize = 0;
+        } else if (s->vsize > pe->size_of_image - s->va) {
+            s->vsize = pe->size_of_image - s->va;
+        }
+    }
+    pe->num_sections = num_sections;
+    return 1;
+}
+
+/* VA of one export by name. The name pointer table is read in 4 KiB pages
+ * with a one-page cache: export names are packed together, so the cache hits
+ * for nearly every entry and the lookup costs a handful of reads instead of
+ * one per name. */
+static inline int na_il2cpp_export_va(na_il2cpp_read_fn read, void* ctx, NA_U64 base,
+                                      const na_il2cpp_pe* pe, const char* want,
+                                      NA_U64* out_va)
+{
+    NA_U8 dir[40];
+    NA_U8 page[NA_IL2CPP_PAGE];
+    NA_U32 funcs_rva, names_rva, ords_rva, count, funcs_count, i;
+    NA_U64 cached_page = 0;
+
+    if (out_va) *out_va = 0;
+    if (!read || !pe || !want || !out_va) return 0;
+    if (!pe->export_rva || !pe->export_size) return 0;
+    if (!read(ctx, base + pe->export_rva, dir, sizeof(dir))) return 0;
+    (void)na_il2cpp_u32(dir + 16);        /* OrdinalBase: not needed, the
+                                           * ordinal table already indexes
+                                           * AddressOfFunctions directly */
+    count = na_il2cpp_u32(dir + 24);            /* NumberOfNames   */
+    funcs_count = na_il2cpp_u32(dir + 20);      /* NumberOfFunctions */
+    funcs_rva = na_il2cpp_u32(dir + 28);        /* AddressOfFunctions */
+    names_rva = na_il2cpp_u32(dir + 32);        /* AddressOfNames     */
+    ords_rva = na_il2cpp_u32(dir + 36);         /* AddressOfNameOrdinals */
+    if (!count || count > NA_IL2CPP_MAX_EXPORTS) return 0;
+    if (!funcs_rva || !names_rva || !ords_rva) return 0;
+    if (names_rva >= pe->size_of_image || funcs_rva >= pe->size_of_image ||
+        ords_rva >= pe->size_of_image)
+        return 0;
+
+    for (i = 0; i < count; ++i) {
+        NA_U8 raw[4];
+        NA_U32 name_rva, in_page, k;
+        NA_U64 page_base;
+        char text[NA_IL2CPP_MAX_EXPORT_NAME];
+
+        if (!read(ctx, base + names_rva + i * 4u, raw, sizeof(raw))) return 0;
+        name_rva = na_il2cpp_u32(raw);
+        if (!name_rva || name_rva >= pe->size_of_image) continue;
+        page_base = base + (name_rva & ~(NA_IL2CPP_PAGE - 1u));
+        if (page_base != cached_page) {
+            if (!read(ctx, page_base, page, NA_IL2CPP_PAGE)) continue;
+            cached_page = page_base;
+        }
+        in_page = name_rva & (NA_IL2CPP_PAGE - 1u);
+        if (in_page + NA_IL2CPP_MAX_EXPORT_NAME > NA_IL2CPP_PAGE) continue;
+        for (k = 0; k + 1 < NA_IL2CPP_MAX_EXPORT_NAME; ++k) {
+            text[k] = (char)page[in_page + k];
+            if (!text[k]) break;
+        }
+        text[NA_IL2CPP_MAX_EXPORT_NAME - 1] = '\0';
+        if (!na_il2cpp_streq(text, want)) continue;
+        {
+            NA_U8 ord_bytes[2];
+            NA_U8 func_bytes[4];
+            NA_U32 ordinal, func_rva;
+            if (!read(ctx, base + ords_rva + i * 2u, ord_bytes, sizeof(ord_bytes)))
+                return 0;
+            ordinal = na_il2cpp_u16(ord_bytes);
+            if (ordinal >= funcs_count) continue;
+            if (!read(ctx, base + funcs_rva + ordinal * 4u, func_bytes, sizeof(func_bytes)))
+                return 0;
+            func_rva = na_il2cpp_u32(func_bytes);
+            if (!func_rva || func_rva >= pe->size_of_image) return 0;
+            *out_va = base + func_rva;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- stub decoding ---------------------------------------------------- */
+
+static inline int na_il2cpp_read_code(na_il2cpp_read_fn read, void* ctx, NA_U64 va,
+                                      NA_U8* code)
+{
+    if (!read || !code) return 0;
+    if (!na_user_range(va, NA_IL2CPP_CODE_BYTES)) return 0;
+    return read(ctx, va, code, NA_IL2CPP_CODE_BYTES);
+}
+
+/* Follows `jmp rel32` (E9) and `jmp qword ptr [rip+disp32]` (FF 25) thunks so
+ * the decoder sees real code. Returns 1 with *out_va and the code bytes at the
+ * final address, or 0 when the very first bytes are already code (which is not
+ * an error: *out_va is then the input address and `code` holds its bytes). */
+static inline int na_il2cpp_resolve_stub(na_il2cpp_read_fn read, void* ctx, NA_U64 va,
+                                        NA_U64* out_va, NA_U8* code)
+{
+    NA_U32 hop;
+    NA_U64 at = va;
+    if (!read || !out_va || !code) return 0;
+    for (hop = 0; hop < NA_IL2CPP_THUNK_HOPS; ++hop) {
+        NA_U64 target;
+        if (!na_il2cpp_read_code(read, ctx, at, code)) return 0;
+        if (code[0] == 0xE9u) {
+            target = na_il2cpp_add_rel(at + 5u, (NA_I32)na_il2cpp_u32(code + 1));
+        } else if (code[0] == 0xFFu && code[1] == 0x25u) {
+            NA_U8 slot[8];
+            const NA_U64 slot_va = na_il2cpp_add_rel(at + 6u, (NA_I32)na_il2cpp_u32(code + 2));
+            if (!read(ctx, slot_va, slot, sizeof(slot))) return 0;
+            target = na_il2cpp_u64(slot);
+        } else {
+            *out_va = at;
+            return 1;
+        }
+        if (!target || !na_user_range(target, 16)) return 0;
+        at = target;
+    }
+    *out_va = at;
+    return na_il2cpp_read_code(read, ctx, at, code);
+}
+
+/* First `mov r64/eax, [rcx + disp]` in a stub:
+ *   48 8B 41 10            mov rax, [rcx+0x10]
+ *   48 8B 81 10 00 00 00   mov rax, [rcx+0x10]
+ *   48 8B 01               mov rax, [rcx]
+ *   8B 41 18               mov eax, [rcx+0x18]
+ *   any REX prefix is accepted (4C 8B 41 08 -> mov r8, [rcx+0x08]).
+ * Scanning stops at the first `ret` so an immediate cannot be mistaken for an
+ * opcode deeper in the function. Returns 1 and the displacement, else 0. */
+static inline int na_il2cpp_decode_field(const NA_U8* code, NA_U32 size, NA_U32* out_off)
+{
+    NA_U32 i;
+    if (out_off) *out_off = 0;
+    if (!code || !out_off) return 0;
+    for (i = 0; i + 2 < size; ++i) {
+        NA_U32 j = i;
+        NA_U8 op, modrm;
+        if (code[j] == 0xC3u) return 0;                 /* ret  */
+        if (code[j] == 0xC2u && j + 2 < size) return 0u; /* ret imm16 */
+        if (code[j] >= 0x40u && code[j] <= 0x4Fu) {
+            j++;
+            if (j + 1 >= size) return 0;
+        }
+        op = code[j];
+        if (op != 0x8Bu) continue;
+        modrm = code[j + 1];
+        if ((modrm & 0xC7u) == 0x01u) {                 /* [rcx]        */
+            *out_off = 0;
+            return 1;
+        }
+        if ((modrm & 0xC7u) == 0x41u) {                 /* [rcx+disp8]  */
+            if (j + 2 >= size) return 0;
+            *out_off = (NA_U32)code[j + 2];
+            return 1;
+        }
+        if ((modrm & 0xC7u) == 0x81u) {                 /* [rcx+disp32] */
+            if (j + 5 >= size) return 0;
+            *out_off = na_il2cpp_u32(code + j + 2);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* `mov rax, [rip+disp32]` (48 8B 05), the shape of a singleton getter such as
+ * il2cpp_domain_get(). Returns the VA of the global it reads. */
+static inline int na_il2cpp_decode_rip_global(const NA_U8* code, NA_U32 size,
+                                             NA_U64 func_va, NA_U64* out_va)
+{
+    NA_U32 i;
+    if (out_va) *out_va = 0;
+    if (!code || !out_va || size < 7) return 0;
+    for (i = 0; i + 6 < size; ++i) {
+        if (code[i] == 0xC3u) return 0;
+        if (code[i] != 0x48u || code[i + 1] != 0x8Bu) continue;
+        if ((code[i + 2] & 0xC7u) != 0x05u) continue;   /* mod=00 rm=101 */
+        *out_va = na_il2cpp_add_rel(func_va + i + 7u, (NA_I32)na_il2cpp_u32(code + i + 3));
+        return 1;
+    }
+    return 0;
+}
+
+/* Resolves one exported getter and decodes a field offset out of it. Returns 1
+ * with *out_off (0 = field at +0, which is legal, so the return value — not
+ * the offset — is the "measured" flag). */
+static inline int na_il2cpp_export_field(na_il2cpp_read_fn read, void* ctx, NA_U64 ga,
+                                        const na_il2cpp_pe* pe, const char* export_name,
+                                        NA_U32* out_off, NA_U64* out_stub_va)
+{
+    NA_U64 api_va = 0, code_va = 0;
+    NA_U8 code[NA_IL2CPP_CODE_BYTES];
+    if (out_off) *out_off = 0;
+    if (out_stub_va) *out_stub_va = 0;
+    if (!na_il2cpp_export_va(read, ctx, ga, pe, export_name, &api_va)) return 0;
+    if (!na_il2cpp_resolve_stub(read, ctx, api_va, &code_va, code)) return 0;
+    if (out_stub_va) *out_stub_va = code_va;
+    if (!na_il2cpp_decode_field(code, NA_IL2CPP_CODE_BYTES, out_off)) return 0;
+    if (*out_off > NA_IL2CPP_OFFSET_LIMIT) {
+        *out_off = 0;
+        return 0;
+    }
+    return 1;
+}
+
+/* Reads the string a class/image name field points at. */
+static inline int na_il2cpp_read_name_field(na_il2cpp_read_fn read, void* ctx,
+                                            NA_U64 object, NA_U32 name_off,
+                                            char* out, NA_U32 out_len)
+{
+    NA_U8 raw[8];
+    NA_U64 text_va;
+    NA_U32 n;
+    if (out && out_len) out[0] = '\0';
+    if (!read || !out || out_len < 3) return 0;
+    if (!object || object > 0xFFFFFFFFFFFFFFFFull - name_off) return 0;
+    if (!read(ctx, object + name_off, raw, sizeof(raw))) return 0;
+    text_va = na_il2cpp_u64(raw);
+    if (!na_il2cpp_heap_ptr(text_va) && text_va <= 0x10000ull) return 0;
+    if (!na_user_range(text_va, out_len - 1)) return 0;
+    if (!read(ctx, text_va, out, out_len - 1)) return 0;
+    out[out_len - 1] = '\0';
+    n = na_il2cpp_text_len(out, out_len - 1);
+    if (!n) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+/* ---- layout measurement ---------------------------------------------- */
+
+/* Fills a layout from the exports alone: field offsets decoded out of the
+ * getters plus the domain pointer taken from its global. Returns the number of
+ * measurements obtained (0..5). Nothing is inferred when an export is missing;
+ * `why` names the first step that did not work. */
+static inline NA_U32 na_il2cpp_measure(na_il2cpp_read_fn read, void* ctx, NA_U64 ga,
+                                       const na_il2cpp_pe* pe, na_il2cpp_layout* L,
+                                       char* why, NA_U32 why_len)
+{
+    NA_U32 got = 0;
+    NA_U64 stub = 0;
+
+    if (why && why_len) why[0] = '\0';
+    if (!read || !pe || !L) {
+        na_il2cpp_str_set(why, why_len, "measure: bad arguments");
+        return 0;
+    }
+    L->class_name_off = 0;
+    L->image_name_off = 0;
+    L->image_types_off = 0;
+    L->image_type_count_off = 0;
+    L->assembly_image_off = 0;
+    L->domain_assemblies_off = 0;
+    L->domain_assembly_count_off = 0;
+    L->domain_global_va = 0;
+    L->domain_va = 0;
+    L->image_va = 0;
+    L->class_name_evidence = NA_IL2CPP_EV_NONE;
+    L->image_name_evidence = NA_IL2CPP_EV_NONE;
+    L->types_evidence = NA_IL2CPP_EV_NONE;
+    L->image_found = 0;
+    L->exports_found = 0;
+    L->reads_used = 0;
+
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_class_get_name",
+                               &L->class_name_off, &stub)) {
+        L->class_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+        got++;
+    }
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_name",
+                               &L->image_name_off, &stub)) {
+        L->image_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+        got++;
+    }
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class",
+                               &L->image_types_off, &stub)) {
+        L->types_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+        got++;
+    }
+    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class_count",
+                               &L->image_type_count_off, &stub))
+        got++;
+
+    /* il2cpp_domain_get() is `mov rax, [rip+disp]; ret` over s_domain. */
+    {
+        NA_U64 api_va = 0, code_va = 0, global = 0;
+        NA_U8 code[NA_IL2CPP_CODE_BYTES];
+        NA_U8 raw[8];
+        if (na_il2cpp_export_va(read, ctx, ga, pe, "il2cpp_domain_get", &api_va) &&
+            na_il2cpp_resolve_stub(read, ctx, api_va, &code_va, code) &&
+            na_il2cpp_decode_rip_global(code, NA_IL2CPP_CODE_BYTES, code_va, &global) &&
+            read(ctx, global, raw, sizeof(raw))) {
+            NA_U64 domain = na_il2cpp_u64(raw);
+            L->domain_global_va = global;
+            if (na_il2cpp_heap_ptr(domain)) {
+                L->domain_va = domain;
+                got++;
+            }
+        }
+    }
+
+    L->exports_found = got;
+    if (!got) {
+        na_il2cpp_str_set(why, why_len, "measure: no IL2CPP export resolved "
+                                        "(exports stripped or names changed)");
+        return 0;
+    }
+    if (!L->domain_va) {
+        na_il2cpp_str_set(why, why_len, "measure: il2cpp_domain_get did not yield "
+                                        "a heap domain pointer");
+        return got;
+    }
+    return got;
+}
+
+/* Finds Il2CppImage for `image_name` ("Assembly-CSharp.dll") by walking
+ * domain -> assemblies[] -> assembly->image. Everything that has to be an
+ * offset (domain_assemblies_off, assembly_image_off, and image_name_off when
+ * the export decode failed) is discovered by trying candidates and requiring
+ * the image *name string* to match, so a wrong offset cannot pass. Bounded:
+ * <= 96 domain slots, <= 32 assemblies, <= 8+6 candidate offsets. */
+static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
+                                       na_il2cpp_layout* L, const char* image_name,
+                                       char* why, NA_U32 why_len)
+{
+    static const NA_U32 k_name_offs[] = {0x00u, 0x08u, 0x10u, 0x18u, 0x20u, 0x28u};
+    NA_U8 domain_buf[0x400];
+    NA_U8 arr_buf[0x100];
+    NA_U8 asm_buf[0x60];
+    NA_U32 d_off, a_i, a_off, n_off, domain_len, pass;
+    char text[NA_IL2CPP_MAX_NAME];
+
+    if (why && why_len) why[0] = '\0';
+    if (!read || !L || !image_name) return 0;
+    if (!L->domain_va) {
+        na_il2cpp_str_set(why, why_len, "image: no domain pointer");
+        return 0;
+    }
+    /* The domain object may sit at the end of a page; a 1 KiB read can fail
+     * where 64 bytes succeed, and a failed read here would look exactly like
+     * "no assemblies". Shrink instead of giving up. */
+    {
+        NA_U32 probe = sizeof(domain_buf);
+        while (probe >= 0x40u) {
+            if (read(ctx, L->domain_va, domain_buf, probe)) break;
+            probe /= 4u;
+        }
+        if (probe < 0x40u) {
+            na_il2cpp_str_set(why, why_len, "image: domain unreadable");
+            return 0;
+        }
+        domain_len = probe;
+    }
+    /* Pass 1 trusts the offset decoded from il2cpp_image_get_name. If that
+     * decoder picked the wrong field (Il2CppImage holds `name` and `nameNoExt`
+     * eight bytes apart, and either stub can be optimised into a plain load),
+     * pass 2 tries every known layout. The image *name string* is what decides,
+     * so a wrong pass-1 offset cannot produce a false match here. */
+    for (pass = 0; pass < 2u; ++pass) {
+        const int trust_decode = (pass == 0u);
+        if (trust_decode && L->image_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE)
+            continue;   /* nothing decoded: go straight to the probe pass */
+        for (d_off = 0; d_off + 8u <= domain_len; d_off += 8u) {
+            const NA_U64 arr = na_il2cpp_u64(domain_buf + d_off);
+            if (!na_il2cpp_heap_ptr(arr)) continue;
+            if (!read(ctx, arr, arr_buf, sizeof(arr_buf))) continue;
+            for (a_i = 0; a_i < sizeof(arr_buf) / 8u; ++a_i) {
+                const NA_U64 asm_va = na_il2cpp_u64(arr_buf + a_i * 8u);
+                if (!na_il2cpp_heap_ptr(asm_va)) continue;
+                if (!read(ctx, asm_va, asm_buf, sizeof(asm_buf))) continue;
+                for (a_off = 0; a_off + 8u <= sizeof(asm_buf); a_off += 8u) {
+                    const NA_U64 img = na_il2cpp_u64(asm_buf + a_off);
+                    if (!na_il2cpp_heap_ptr(img)) continue;
+                    for (n_off = 0; n_off < sizeof(k_name_offs) / sizeof(k_name_offs[0]);
+                         ++n_off) {
+                        const NA_U32 cand = k_name_offs[n_off];
+                        if (trust_decode && cand != L->image_name_off) continue;
+                        if (!na_il2cpp_read_name_field(read, ctx, img, cand, text,
+                                                       sizeof(text)))
+                            continue;
+                        if (!na_il2cpp_streq(text, image_name)) continue;
+                        L->domain_assemblies_off = d_off;
+                        L->assembly_image_off = a_off;
+                        if (cand != L->image_name_off ||
+                            L->image_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE)
+                            L->image_name_evidence = NA_IL2CPP_EV_PROBE;
+                        L->image_name_off = cand;
+                        L->image_va = img;
+                        L->image_found = 1;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    na_il2cpp_str_cat(why, why_len, "image: no assembly image named ");
+    na_il2cpp_str_cat(why, why_len, image_name);
+    return 0;
+}
+
+/* Re-measures the Il2CppClass::name offset and the image types/count offsets
+ * against live memory. A decoded offset is used as the first candidate, a probe
+ * decides: a valid (name_off, types_off) pair answers with printable names for
+ * at least 80% of the first 16 classes. This is what makes a stripped or
+ * re-generated export table survivable — and it is why a forum "0x10" is never
+ * trusted alone. */
+static inline int na_il2cpp_calibrate_types(na_il2cpp_read_fn read, void* ctx,
+                                            na_il2cpp_layout* L, char* why,
+                                            NA_U32 why_len)
+{
+    NA_U32 name_c[6];
+    NA_U32 type_c[6];
+    NA_U32 n_name = 0, n_type = 0, i, j;
+    NA_U8 ptrs[16 * 8];
+
+    if (why && why_len) why[0] = '\0';
+    if (!read || !L || !L->image_va) return 0;
+    if (L->class_name_evidence == NA_IL2CPP_EV_EXPORT_DECODE) name_c[n_name++] = L->class_name_off;
+    {
+        static const NA_U32 k[] = {0x10u, 0x08u, 0x18u, 0x00u, 0x20u, 0x28u};
+        for (i = 0; i < 6 && n_name < 6; ++i) {
+            NA_U32 dup = 0, k2;
+            for (k2 = 0; k2 < n_name; ++k2)
+                if (name_c[k2] == k[i]) dup = 1;
+            if (!dup) name_c[n_name++] = k[i];
+        }
+    }
+    if (L->types_evidence == NA_IL2CPP_EV_EXPORT_DECODE) type_c[n_type++] = L->image_types_off;
+    {
+        static const NA_U32 k[] = {0x18u, 0x20u, 0x10u, 0x28u, 0x30u, 0x08u};
+        for (i = 0; i < 6 && n_type < 6; ++i) {
+            NA_U32 dup = 0, k2;
+            for (k2 = 0; k2 < n_type; ++k2)
+                if (type_c[k2] == k[i]) dup = 1;
+            if (!dup) type_c[n_type++] = k[i];
+        }
+    }
+
+    for (i = 0; i < n_type; ++i) {
+        NA_U8 types_raw[8];
+        NA_U64 types_va;
+        if (!read(ctx, L->image_va + type_c[i], types_raw, sizeof(types_raw))) continue;
+        types_va = na_il2cpp_u64(types_raw);
+        if (!na_il2cpp_heap_ptr(types_va)) continue;
+        if (!read(ctx, types_va, ptrs, sizeof(ptrs))) continue;
+        for (j = 0; j < n_name; ++j) {
+            NA_U32 k, printable = 0, plausible = 0;
+            char text[NA_IL2CPP_MAX_NAME];
+            for (k = 0; k < 16; ++k) {
+                const NA_U64 klass = na_il2cpp_u64(ptrs + k * 8u);
+                if (!na_il2cpp_heap_ptr(klass)) continue;
+                ++plausible;
+                if (na_il2cpp_read_name_field(read, ctx, klass, name_c[j], text,
+                                              sizeof(text)))
+                    ++printable;
+            }
+            /* 80% of the plausible entries must yield printable names. The
+             * ratio, not an absolute count, is what survives a small types
+             * array (a test scene can hold a dozen types) as well as a
+             * 20 000-type Assembly-CSharp. */
+            if (plausible < 6u) continue;
+            if ((NA_U64)printable * 10u < (NA_U64)plausible * 8u) continue;
+            /* Keep the evidence honest: the export-decoded value keeps its
+             * provenance only when the probe agreed with it, and anything the
+             * probe had to search for is marked as probed. */
+            if (!(L->types_evidence == NA_IL2CPP_EV_EXPORT_DECODE &&
+                  L->image_types_off == type_c[i]))
+                L->types_evidence = NA_IL2CPP_EV_PROBE;
+            if (!(L->class_name_evidence == NA_IL2CPP_EV_EXPORT_DECODE &&
+                  L->class_name_off == name_c[j]))
+                L->class_name_evidence = NA_IL2CPP_EV_PROBE;
+            L->image_types_off = type_c[i];
+            L->class_name_off = name_c[j];
+            return 1;
+        }
+    }
+    na_il2cpp_str_cat(why, why_len, "calibrate: no (name, types) offset pair "
+                                    "produced printable class names");
+    return 0;
+}
+
+/* One pass over image->types looking for the wanted names. Split out of
+ * na_il2cpp_find_classes so a short walk (bounded by the declared type count)
+ * can be followed by a full one when the declared count turned out to be wrong
+ * or unreadable. Returns how many names were resolved. */
+static inline NA_U32 na_il2cpp_count_set(const NA_U64* values, NA_U32 count)
+{
+    NA_U32 i, n = 0;
+    if (!values) return 0;
+    for (i = 0; i < count; ++i)
+        if (values[i]) ++n;
+    return n;
+}
+
+/* One pass over image->types looking for the wanted names. Split out of
+ * na_il2cpp_find_classes so a short walk (bounded by the declared type count)
+ * can be followed by a full one when the declared count turned out to be wrong
+ * or unreadable. Returns the TOTAL number of resolved names, not just the ones
+ * this pass added, so a retry cannot lose the first pass's result. */
+static inline NA_U32 na_il2cpp_walk_types(na_il2cpp_read_fn read, void* ctx,
+                                          const na_il2cpp_layout* L,
+                                          const char* const* names, NA_U32 count,
+                                          NA_U64* out_klass, NA_U64 types_va,
+                                          NA_U32 type_count, NA_U32 max_reads,
+                                          NA_U32* reads_io)
+{
+    NA_U8 klass_raw[8];
+    NA_U8 page[NA_IL2CPP_PAGE];
+    NA_U8 text_page[NA_IL2CPP_PAGE];
+    NA_U64 cached_text_page = 0;
+    NA_U32 i, found, reads = reads_io ? *reads_io : 0;
+    char text[NA_IL2CPP_MAX_NAME];
+
+    found = na_il2cpp_count_set(out_klass, count);
+
+    if (type_count > NA_IL2CPP_MAX_TYPES) type_count = NA_IL2CPP_MAX_TYPES;
+    for (i = 0; i < type_count; i += NA_IL2CPP_PAGE / 8u) {
+        const NA_U32 chunk = (type_count - i >= NA_IL2CPP_PAGE / 8u)
+                                 ? NA_IL2CPP_PAGE
+                                 : (type_count - i) * 8u;
+        NA_U32 k;
+        if (reads + 3u >= max_reads) break;
+        if (!read(ctx, types_va + (NA_U64)i * 8u, page, chunk)) {
+            ++reads;
+            continue;
+        }
+        ++reads;
+        for (k = 0; k < chunk / 8u; ++k) {
+            const NA_U64 klass = na_il2cpp_u64(page + k * 8u);
+            const NA_U64 name_page = 0;   /* placeholder, set below */
+            NA_U64 name_va;
+            NA_U32 off_in_page, m, len;
+            (void)name_page;
+            if (!na_il2cpp_heap_ptr(klass)) continue;
+            if (reads + 2u >= max_reads) break;
+            if (!read(ctx, klass + L->class_name_off, klass_raw, sizeof(klass_raw))) continue;
+            ++reads;
+            name_va = na_il2cpp_u64(klass_raw);
+            if (!na_user_range(name_va, NA_IL2CPP_MAX_NAME - 1)) continue;
+            off_in_page = (NA_U32)(name_va & (NA_IL2CPP_PAGE - 1u));
+            if (off_in_page + NA_IL2CPP_MAX_NAME > NA_IL2CPP_PAGE) continue;
+            if ((name_va & ~(NA_U64)(NA_IL2CPP_PAGE - 1u)) != cached_text_page) {
+                const NA_U64 base = name_va & ~(NA_U64)(NA_IL2CPP_PAGE - 1u);
+                if (!read(ctx, base, text_page, NA_IL2CPP_PAGE)) continue;
+                cached_text_page = base;
+                ++reads;
+            }
+            for (len = 0; len + 1 < NA_IL2CPP_MAX_NAME; ++len) {
+                text[len] = (char)text_page[off_in_page + len];
+                if (!text[len]) break;
+            }
+            text[NA_IL2CPP_MAX_NAME - 1] = '\0';
+            if (!na_il2cpp_text_len(text, NA_IL2CPP_MAX_NAME - 1)) continue;
+            for (m = 0; m < count; ++m) {
+                if (out_klass[m]) continue;
+                if (!na_il2cpp_streq(text, names[m])) continue;
+                out_klass[m] = klass;
+                ++found;
+            }
+            if (found >= count) break;
+        }
+        if (found >= count) break;
+    }
+    if (reads_io) *reads_io = reads;
+    return found;
+}
+
+/* Finds the requested class names among image->types. The array is walked in
+ * 512-pointer pages; each class costs one 8-byte read plus one string read that
+ * is served from a one-page cache (class names are packed in the metadata blob,
+ * so the cache absorbs most of them). Stops early when every name is found;
+ * `max_reads` bounds the worst case. Returns how many of `count` names were
+ * found, so a partial result is visible instead of being rounded to "ok".
+ *
+ * The declared type count is a hint, not a fact: when the export that yields it
+ * does not decode, the layout is probed, and when a bounded walk misses names
+ * the walk is repeated once with the ceiling. A stale count must never hide a
+ * class. */
+static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
+                                            na_il2cpp_layout* L,
+                                            const char* const* names, NA_U32 count,
+                                            NA_U64* out_klass, NA_U32 max_reads,
+                                            char* why, NA_U32 why_len)
+{
+    NA_U8 raw[8];
+    NA_U64 types_va;
+    NA_U32 type_count = NA_IL2CPP_MAX_TYPES, found, i, reads = 0;
+
+    if (why && why_len) why[0] = '\0';
+    if (!read || !L || !names || !out_klass || !count) return 0;
+    if (!L->image_va) {
+        na_il2cpp_str_set(why, why_len, "classes: image not resolved");
+        return 0;
+    }
+    if (!max_reads) max_reads = 400000u;
+    for (i = 0; i < count; ++i) out_klass[i] = 0;
+    if (!L->class_name_off && L->class_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE) {
+        na_il2cpp_str_set(why, why_len, "classes: class name offset not measured");
+        return 0;
+    }
+    if (!L->image_types_off) {
+        na_il2cpp_str_set(why, why_len, "classes: types array offset not measured");
+        return 0;
+    }
+    if (!read(ctx, L->image_va + L->image_types_off, raw, sizeof(raw))) {
+        na_il2cpp_str_set(why, why_len, "classes: image->types unreadable");
+        return 0;
+    }
+    types_va = na_il2cpp_u64(raw);
+    if (!na_il2cpp_heap_ptr(types_va)) {
+        na_il2cpp_str_set(why, why_len, "classes: image->types is not a heap pointer");
+        return 0;
+    }
+    if (L->image_type_count_off) {
+        if (read(ctx, L->image_va + L->image_type_count_off, raw, sizeof(raw))) {
+            const NA_U32 declared = na_il2cpp_u32(raw);
+            if (declared && declared < NA_IL2CPP_MAX_TYPES) type_count = declared;
+            ++reads;
+        }
+    } else {
+        /* No decoded count: probe the two fields Unity has always kept
+         * adjacent in Il2CppImage (typeStart then typeCount) plus the layouts
+         * seen in newer metadata revisions. */
+        static const NA_U32 k_count_offs[] = {0x1Cu, 0x18u, 0x20u, 0x28u, 0x30u, 0x34u};
+        for (i = 0; i < sizeof(k_count_offs) / sizeof(k_count_offs[0]); ++i) {
+            if (!read(ctx, L->image_va + k_count_offs[i], raw, sizeof(raw))) continue;
+            ++reads;
+            {
+                const NA_U32 declared = na_il2cpp_u32(raw);
+                if (declared >= 8u && declared < NA_IL2CPP_MAX_TYPES) {
+                    L->image_type_count_off = k_count_offs[i];
+                    type_count = declared;
+                    break;
+                }
+            }
+        }
+    }
+
+    found = na_il2cpp_walk_types(read, ctx, L, names, count, out_klass, types_va,
+                                 type_count, max_reads, &reads);
+    if (found < count && type_count < NA_IL2CPP_MAX_TYPES) {
+        /* The count lied or was cut short: walk with the ceiling once. */
+        found = na_il2cpp_walk_types(read, ctx, L, names, count, out_klass, types_va,
+                                     NA_IL2CPP_MAX_TYPES, max_reads, &reads);
+    }
+    L->reads_used += reads;
+    if (found < count) {
+        for (i = 0; i < count; ++i) {
+            if (out_klass[i]) continue;
+            na_il2cpp_str_cat(why, why_len, "classes: not found ");
+            na_il2cpp_str_cat(why, why_len, names[i]);
+            na_il2cpp_str_cat(why, why_len, " ");
+        }
+    }
+    return found;
+}
+
+/* Finds the data slots that hold the given class pointers and returns each as
+ * an image-relative RVA — the form game_profile.h stores. Only writable,
+ * non-executable sections are walked (that is where `Il2CppClass* Foo_TypeInfo`
+ * globals live), one page at a time, stopping as soon as every class has a
+ * slot. A slot with a *different* class pointer in it is not reported. */
+static inline NA_U32 na_il2cpp_find_slot_rvas(na_il2cpp_read_fn read, void* ctx,
+                                              NA_U64 base, const na_il2cpp_pe* pe,
+                                              const NA_U64* klass, NA_U32 count,
+                                              NA_U64* out_rva, NA_U32 max_pages)
+{
+    NA_U8 page[NA_IL2CPP_PAGE];
+    NA_U32 s, found = 0, pages = 0;
+    if (!read || !pe || !klass || !out_rva || !count) return 0;
+    if (!max_pages) max_pages = 65536u;
+    for (s = 0; s < count; ++s) out_rva[s] = 0;
+    for (s = 0; s < pe->num_sections && found < count; ++s) {
+        const na_il2cpp_section* sec = &pe->sections[s];
+        NA_U32 off;
+        if (!sec->va || !sec->vsize) continue;
+        if (!(sec->characteristics & NA_IL2CPP_SCN_MEM_WRITE)) continue;
+        if (sec->characteristics & NA_IL2CPP_SCN_MEM_EXECUTE) continue;
+        for (off = 0; off + 8u <= sec->vsize && found < count && pages < max_pages;
+             off += NA_IL2CPP_PAGE) {
+            const NA_U32 chunk =
+                (sec->vsize - off >= NA_IL2CPP_PAGE) ? NA_IL2CPP_PAGE : sec->vsize - off;
+            NA_U32 w;
+            if (!read(ctx, base + sec->va + off, page, chunk)) {
+                ++pages;
+                continue;
+            }
+            ++pages;
+            for (w = 0; w + 8u <= chunk; w += 8u) {
+                const NA_U64 value = na_il2cpp_u64(page + w);
+                NA_U32 k;
+                if (!na_il2cpp_heap_ptr(value)) continue;
+                for (k = 0; k < count; ++k) {
+                    if (out_rva[k] || value != klass[k]) continue;
+                    out_rva[k] = (NA_U64)sec->va + off + w;
+                    ++found;
+                }
+                if (found >= count) break;
+            }
+        }
+    }
+    return found;
+}
+
+#endif /* NZL_NA_IL2CPP_H */

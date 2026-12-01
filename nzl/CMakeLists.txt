@@ -54,6 +54,18 @@ add_test(NAME nzl_skeleton_tests COMMAND nzl_skeleton_tests)
 # Driver wire protocol: layout ABI, address validation, batch checks, the
 # kernel scan state machine and the PEB module walk. Host-side only; the
 # same headers are compiled into driver.sys by MSVC+WDK.
+# IL2CPP anchors: PE export parsing, stub decoding, the domain -> assemblies ->
+# image -> types walk, and the klass -> slot RVA pass. Host-only, driven against
+# a synthetic GameAssembly image with a real export directory.
+add_executable(nzl_il2cpp_tests tests/test_il2cpp.cpp)
+target_include_directories(nzl_il2cpp_tests PRIVATE include)
+if(MSVC)
+  target_compile_options(nzl_il2cpp_tests PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(nzl_il2cpp_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME nzl_il2cpp_tests COMMAND nzl_il2cpp_tests)
+
 add_executable(nzl_protocol_tests tests/test_protocol.cpp)
 target_include_directories(nzl_protocol_tests PRIVATE include)
 if(MSVC)

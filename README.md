@@ -273,12 +273,53 @@ CULLED dead/far/proj/edge 0/0/23/0 | RD-FAIL 0 | CAM-FAIL 0/0/0 | FOV 90 VIEW 19
 - `NaUnload` не был назначен в `DriverEntry` (мёртвый код). Назначен; при таймауте ожидания воркера view не размапливается, чтобы не освобождать память под работающим потоком.
 - `NaPeb` и `NaAlloc` получили проверки диапазона/размера.
 
+## Якоря IL2CPP: классы берутся у рантайма, а не сканом образа
+
+Профиль адресует классы через RVA (`Game` = 0x81B7710 и т.д.), и после каждого
+патча игры эти числа устаревают целиком. Раньше их восстанавливали перебором:
+проход по всему загруженному `GameAssembly` (148 МБ), каждый похожий на
+heap-указатель qword проверялся чтением имени класса по угаданному смещению.
+Отсюда и `0 class pointers reachable`, и «бюджет кандидатов кончился раньше
+правильного слота».
+
+`nzl/include/nzl/na_il2cpp.h` делает это иначе. `GameAssembly.dll` экспортирует
+API IL2CPP, и пять этих экспортов — однострочные геттеры:
+
+| экспорт | что даёт |
+|---|---|
+| `il2cpp_class_get_name(klass)` | смещение поля `klass->name` для этого билда |
+| `il2cpp_image_get_name(image)` | смещение `image->name` |
+| `il2cpp_image_get_class(image, i)` | смещение массива `image->types` |
+| `il2cpp_image_get_class_count(image)` | смещение `image->typeCount` |
+| `il2cpp_domain_get()` | глобал с указателем на `Il2CppDomain` |
+
+Дальше путь точный и без сканирования:
+
+```
+domain -> assemblies[] -> assembly->image -> image->name == "Assembly-CSharp.dll"
+       -> image->types[] -> klass->name == "Game"
+```
+
+Смещения не берутся из форумов: они декодируются из байтов самого стаба
+(`mov rax,[rcx+disp]`) и проверяются на живой памяти — валидная пара
+`(name, types)` обязана дать печатаемые имена у ≥80% первых 16 записей массива
+типов. Поэтому сдвиг `Il2CppClass::name` с +0x10 на +0x18 в новом билде
+обнаруживается, а не гадается. Обратный проход по записываемым секциям находит
+слоты `Il2CppClass* Foo_TypeInfo` и печатает строку `paste:` с готовыми RVA для
+`game_profile.h`.
+
+Если якорь не дал три обязательных класса, оверлей откатывается на старый скан
+образа; `probe` печатает `[il2cpp] exports N/5`, `[il2cpp] layout: ...` и
+`[il2cpp] paste: ...` до проверки RVA. Гейты и уровни доверия: `evidence=1` —
+декодировано из стаба, `evidence=2` — найдено перебором и подтверждено именами.
+
 ## Проверки и текущий статус
 
 **В sandbox проверено:**
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 125 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре.
 - `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
 - `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 

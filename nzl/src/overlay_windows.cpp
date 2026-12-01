@@ -35,6 +35,7 @@
 
 #include "nzl/chain.h"
 #include "nzl/na_klass.h"
+#include "nzl/na_il2cpp.h"
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/skeleton.h"
@@ -6763,6 +6764,148 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
   failed = nullptr;
   return true;
 }
+
+// Anchor the profile's class pointers through the IL2CPP runtime instead of
+// through the profile RVAs.
+//
+// The image scan in relocate_classes() (kept below as a fallback) walks the
+// whole 148 MB GameAssembly and asks every heap-looking qword whether it holds
+// a class with the expected name. It reported "0 class pointers reachable",
+// depends on a guessed Il2CppClass::name offset, and costs thousands of driver
+// reads after every patch.
+//
+// GameAssembly exports the IL2CPP API, and five of those exports are one-line
+// getters over the structures that matter, so the class list can be reached
+// exactly:
+//
+//   il2cpp_domain_get -> domain -> assemblies[] -> assembly->image
+//     -> image->name == "Assembly-CSharp.dll" -> image->types[] -> klass->name
+//
+// na_il2cpp.h measures every offset involved from the stub bytes and verifies
+// each one against the game's own strings, so a patch that moves
+// Il2CppClass::name from +0x10 to +0x18 is discovered, not guessed. Returns how
+// many of the profile classes were anchored; the caller still requires the
+// three essential ones (Game, BattleEntitiesModel, WorldEntitiesModel).
+static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
+                             const nzl::game_profile::GameProfile& profile,
+                             uint32_t& class_name_offset, uint64_t klass[7]) {
+  struct ReadCtx { const nzl::IMemory* mem; };
+  ReadCtx read_ctx{&mem};
+  const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!ctx || !out) return 0;
+    return static_cast<ReadCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+  };
+  char why[192] = {0};
+  na_il2cpp_pe pe{};
+  if (!na_il2cpp_pe_parse(read, &read_ctx, ga, &pe, why, sizeof(why))) {
+    log_line("[il2cpp] anchor unavailable: %s\n", why);
+    return 0;
+  }
+  log_line("[il2cpp] PE ok size_of_image=0x%X (profile image 0x%X) sections=%u "
+           "export=0x%X+0x%X\n",
+           static_cast<unsigned>(pe.size_of_image), static_cast<unsigned>(image_size),
+           static_cast<unsigned>(pe.num_sections),
+           static_cast<unsigned>(pe.export_rva), static_cast<unsigned>(pe.export_size));
+  if (image_size && pe.size_of_image != image_size) {
+    log_line("[il2cpp] WARNING: loaded SizeOfImage 0x%X != stored 0x%X; using the "
+             "loaded value\n",
+             static_cast<unsigned>(pe.size_of_image), static_cast<unsigned>(image_size));
+  }
+
+  na_il2cpp_layout il2cpp{};
+  const NA_U32 measured = na_il2cpp_measure(read, &read_ctx, ga, &pe, &il2cpp, why,
+                                            sizeof(why));
+  log_line("[il2cpp] exports %u/5: class_name=+0x%X image_name=+0x%X types=+0x%X "
+           "type_count=+0x%X domain=0x%llX\n",
+           static_cast<unsigned>(measured), static_cast<unsigned>(il2cpp.class_name_off),
+           static_cast<unsigned>(il2cpp.image_name_off),
+           static_cast<unsigned>(il2cpp.image_types_off),
+           static_cast<unsigned>(il2cpp.image_type_count_off),
+           static_cast<unsigned long long>(il2cpp.domain_va));
+  if (!measured) {
+    log_line("[il2cpp] measurement failed: %s\n", why);
+    return 0;
+  }
+  if (!na_il2cpp_find_image(read, &read_ctx, &il2cpp, "Assembly-CSharp.dll", why,
+                            sizeof(why))) {
+    log_line("[il2cpp] %s\n", why);
+    return 0;
+  }
+  log_line("[il2cpp] image Assembly-CSharp.dll at 0x%llX (domain+0x%X -> assemblies, "
+           "assembly+0x%X -> image, name at +0x%X)\n",
+           static_cast<unsigned long long>(il2cpp.image_va),
+           static_cast<unsigned>(il2cpp.domain_assemblies_off),
+           static_cast<unsigned>(il2cpp.assembly_image_off),
+           static_cast<unsigned>(il2cpp.image_name_off));
+  if (!na_il2cpp_calibrate_types(read, &read_ctx, &il2cpp, why, sizeof(why))) {
+    log_line("[il2cpp] calibrate: %s\n", why);
+  }
+  log_line("[il2cpp] layout: class_name=+0x%X (evidence=%u) types=+0x%X (evidence=%u) "
+           "type_count=+0x%X name_field=+0x%X (evidence=%u)\n",
+           static_cast<unsigned>(il2cpp.class_name_off),
+           static_cast<unsigned>(il2cpp.class_name_evidence),
+           static_cast<unsigned>(il2cpp.image_types_off),
+           static_cast<unsigned>(il2cpp.types_evidence),
+           static_cast<unsigned>(il2cpp.image_type_count_off),
+           static_cast<unsigned>(il2cpp.image_name_off),
+           static_cast<unsigned>(il2cpp.image_name_evidence));
+
+  const char* names[7] = {};
+  const size_t count = std::min<size_t>(profile.type_info.size(), 7);
+  for (size_t i = 0; i < count; ++i) names[i] = profile.type_info[i].class_name.data();
+  NA_U64 anchored[7] = {0};
+  const NA_U32 found = na_il2cpp_find_classes(read, &read_ctx, &il2cpp, names,
+                                              static_cast<NA_U32>(count), anchored, 0, why,
+                                              sizeof(why));
+  for (size_t i = 0; i < count; ++i) {
+    if (!anchored[i]) {
+      log_line("[il2cpp] %s NOT anchored\n", names[i]);
+      continue;
+    }
+    klass[i] = anchored[i];
+    log_line("[il2cpp] %s klass=0x%llX\n", names[i],
+             static_cast<unsigned long long>(anchored[i]));
+  }
+  // The name offset the rest of the overlay validates against must be the one
+  // measured here; a build that moved it would otherwise fail every later
+  // class check.
+  if (il2cpp.class_name_evidence != NA_IL2CPP_EV_NONE) {
+    if (il2cpp.class_name_off != class_name_offset) {
+      log_line("[il2cpp] Il2CppClass::name moved to +0x%X (profile said +0x%X) - "
+               "using the measured offset for this session\n",
+               static_cast<unsigned>(il2cpp.class_name_off),
+               static_cast<unsigned>(class_name_offset));
+    }
+    class_name_offset = il2cpp.class_name_off;
+  }
+  // Turn the found klasses back into the RVAs game_profile.h stores, so one
+  // session's log is enough to repin the profile without a dump.
+  if (found) {
+    NA_U64 rvas[7] = {0};
+    const NA_U32 slots = na_il2cpp_find_slot_rvas(read, &read_ctx, ga, &pe, anchored,
+                                                  static_cast<NA_U32>(count), rvas, 0);
+    log_line("[il2cpp] %u of %u slot RVAs located in the writable sections; "
+             "reads=%u\n",
+             static_cast<unsigned>(slots), static_cast<unsigned>(count),
+             static_cast<unsigned>(il2cpp.reads_used));
+    log_line("[il2cpp] paste: %s\n", [&] {
+      static char line[512];
+      size_t used = 0;
+      for (size_t i = 0; i < count && used + 40 < sizeof(line); ++i) {
+        const int written = std::snprintf(line + used, sizeof(line) - used, "%s%s=0x%llX",
+                                          used ? " " : "", names[i],
+                                          static_cast<unsigned long long>(rvas[i]));
+        if (written <= 0) break;
+        used += static_cast<size_t>(written);
+      }
+      return line;
+    }());
+  }
+  if (found < count) log_line("[il2cpp] anchor partial: %u of %zu (%s)\n",
+                              static_cast<unsigned>(found), count, why);
+  return found;
+}
+
 // The game patches itself and every RVA in the profile moves at once: on
 // 2026-12-01 the file grew by 222 KB and the very first check said
 // "Profile class check failed: Game". The class objects themselves are still in
@@ -7202,13 +7345,23 @@ static void esp_worker(Ctx* ui) {
       // profile are stale, but the classes are still findable by name.
       if (!classes_relocated && ga_image_size) {
         classes_relocated = true;
-        set_runtime(ui, pid, false, "Profile classes moved - searching by name", false);
+        set_runtime(ui, pid, false, "Profile classes moved - anchoring via IL2CPP", false);
         // Start from nothing: a pointer left over from the stale profile slot is
         // worse than no pointer, because the rest of the chain would happily read
         // whatever object it happens to point at.
         std::fill(std::begin(klass), std::end(klass), 0);
-        const size_t hits = relocate_classes(*mem, ga, ga_image_size,
-                                             off.il2cpp_class_name, profile, klass);
+        // Exact route first: five exported getters give every structure offset,
+        // the image is found by name, and the classes come out of image->types.
+        size_t hits = anchor_classes(*mem, ga, ga_image_size, profile,
+                                     off.il2cpp_class_name, klass);
+        if (!(klass[0] && klass[3] && klass[4])) {
+          // Anchor did not produce the three classes the overlay reads through:
+          // fall back to the bounded image scan of round 16.
+          log_line("[il2cpp] anchor incomplete (%zu of %zu) - falling back to the "
+                   "image scan\n", hits, profile.type_info.size());
+          hits = relocate_classes(*mem, ga, ga_image_size,
+                                  off.il2cpp_class_name, profile, klass);
+        }
         // Only the three classes the overlay actually reads through are
         // required; the rest are hints (see chain_classes_match).
         if (hits && klass[0] && klass[3] && klass[4]) {

@@ -24,6 +24,7 @@
 #include "nzl/esp_pipeline.h"
 #include "nzl/windows_profile.h"
 #include "nzl/na_klass.h"
+#include "nzl/na_il2cpp.h"
 #include "../client/sc_client.h"
 
 static FILE* g_log = nullptr;
@@ -305,7 +306,10 @@ int main(int argc, char** argv) {
   }
 
   constexpr const auto& profile = nzl::game_profile::kOwnerProfile26866884;
-  const nzl::Offsets offsets(profile);
+  // Not const: the anchor block below replaces il2cpp_class_name with the value
+  // measured from this build's il2cpp_class_get_name stub, and every later name
+  // check has to use the measured offset, not the profile's guess.
+  nzl::Offsets offsets(profile);
   int result_code = transport ? 0 : 5;
   bool profile_identity_ok = false;
   bool classes_ok = false;
@@ -353,6 +357,111 @@ int main(int argc, char** argv) {
       profile_identity_ok = true;
       logf("[profile] loaded SizeOfImage=0x%x; profile TypeInfo RVAs fit; Game.GameModel=+0x%x (no fallback).\n",
            image_size, offsets.game_model);
+    }
+  }
+
+
+  // ---- IL2CPP anchors -------------------------------------------------
+  // Before any profile RVA is trusted, ask the IL2CPP runtime where the classes
+  // are. Five exported getters give every structure offset for this build, the
+  // image is located by name, and the classes come out of image->types. This is
+  // the route that survives a patch, and its log lines are paste-ready for
+  // game_profile.h.
+  uint64_t anchored[7]{};
+  na_il2cpp_layout anchor_layout{};
+  bool anchor_ok = false;
+  if (transport && ga) {
+    struct AnchorCtx { UINT32 pid; };
+    AnchorCtx actx{static_cast<UINT32>(pid)};
+    const na_il2cpp_read_fn anchor_read = [](void* ctx, NA_U64 va, void* out,
+                                             NA_U32 size) -> int {
+      if (!ctx || !out) return 0;
+      return NaRead(static_cast<AnchorCtx*>(ctx)->pid, va, size, out) ? 1 : 0;
+    };
+    char why[192] = {0};
+    na_il2cpp_pe anchor_pe{};
+    if (!na_il2cpp_pe_parse(anchor_read, &actx, ga, &anchor_pe, why, sizeof(why))) {
+      logf("[il2cpp] anchor unavailable: %s\n", why);
+    } else {
+      logf("[il2cpp] PE ok size_of_image=0x%x sections=%u export=0x%x+0x%x\n",
+           static_cast<unsigned>(anchor_pe.size_of_image),
+           static_cast<unsigned>(anchor_pe.num_sections),
+           static_cast<unsigned>(anchor_pe.export_rva),
+           static_cast<unsigned>(anchor_pe.export_size));
+      const NA_U32 measured = na_il2cpp_measure(anchor_read, &actx, ga, &anchor_pe,
+                                               &anchor_layout, why, sizeof(why));
+      logf("[il2cpp] exports %u/5: class_name=+0x%x image_name=+0x%x types=+0x%x "
+           "type_count=+0x%x domain=0x%llx\n",
+           static_cast<unsigned>(measured),
+           static_cast<unsigned>(anchor_layout.class_name_off),
+           static_cast<unsigned>(anchor_layout.image_name_off),
+           static_cast<unsigned>(anchor_layout.image_types_off),
+           static_cast<unsigned>(anchor_layout.image_type_count_off),
+           static_cast<unsigned long long>(anchor_layout.domain_va));
+      if (!measured) {
+        logf("[il2cpp] measurement failed: %s\n", why);
+      } else if (!na_il2cpp_find_image(anchor_read, &actx, &anchor_layout,
+                                       "Assembly-CSharp.dll", why, sizeof(why))) {
+        logf("[il2cpp] %s\n", why);
+      } else {
+        logf("[il2cpp] image Assembly-CSharp.dll at 0x%llx (domain+0x%x -> assemblies, "
+             "assembly+0x%x -> image, name at +0x%x)\n",
+             static_cast<unsigned long long>(anchor_layout.image_va),
+             static_cast<unsigned>(anchor_layout.domain_assemblies_off),
+             static_cast<unsigned>(anchor_layout.assembly_image_off),
+             static_cast<unsigned>(anchor_layout.image_name_off));
+        if (!na_il2cpp_calibrate_types(anchor_read, &actx, &anchor_layout, why,
+                                       sizeof(why)))
+          logf("[il2cpp] calibrate: %s\n", why);
+        logf("[il2cpp] layout: class_name=+0x%x (evidence=%u) types=+0x%x (evidence=%u) "
+             "type_count=+0x%x name_field=+0x%x (evidence=%u)\n",
+             static_cast<unsigned>(anchor_layout.class_name_off),
+             static_cast<unsigned>(anchor_layout.class_name_evidence),
+             static_cast<unsigned>(anchor_layout.image_types_off),
+             static_cast<unsigned>(anchor_layout.types_evidence),
+             static_cast<unsigned>(anchor_layout.image_type_count_off),
+             static_cast<unsigned>(anchor_layout.image_name_off),
+             static_cast<unsigned>(anchor_layout.image_name_evidence));
+        const char* anchor_names[7] = {};
+        const size_t anchor_count = std::min<size_t>(profile.type_info.size(), 7);
+        for (size_t i = 0; i < anchor_count; ++i)
+          anchor_names[i] = profile.type_info[i].class_name.data();
+        const NA_U32 anchor_found =
+            na_il2cpp_find_classes(anchor_read, &actx, &anchor_layout, anchor_names,
+                                   static_cast<NA_U32>(anchor_count), anchored, 0, why,
+                                   sizeof(why));
+        for (size_t i = 0; i < anchor_count; ++i) {
+          if (anchored[i])
+            logf("[il2cpp] %-24s klass=0x%llx\n", anchor_names[i],
+                 static_cast<unsigned long long>(anchored[i]));
+          else
+            logf("[il2cpp] %-24s NOT anchored\n", anchor_names[i]);
+        }
+        if (anchor_layout.class_name_evidence != NA_IL2CPP_EV_NONE) {
+          if (anchor_layout.class_name_off != offsets.il2cpp_class_name)
+            logf("[il2cpp] Il2CppClass::name is +0x%x in this build (profile says "
+                 "+0x%x); name checks below use the measured offset\n",
+                 static_cast<unsigned>(anchor_layout.class_name_off),
+                 static_cast<unsigned>(offsets.il2cpp_class_name));
+          offsets.il2cpp_class_name = anchor_layout.class_name_off;
+        }
+        NA_U64 anchor_rvas[7] = {0};
+        const NA_U32 slots =
+            na_il2cpp_find_slot_rvas(anchor_read, &actx, ga, &anchor_pe, anchored,
+                                     static_cast<NA_U32>(anchor_count), anchor_rvas, 0);
+        logf("[il2cpp] %u of %zu slot RVAs located in the writable sections; reads=%u\n",
+             static_cast<unsigned>(slots), anchor_count,
+             static_cast<unsigned>(anchor_layout.reads_used));
+        logf("[il2cpp] paste: ");
+        for (size_t i = 0; i < anchor_count; ++i)
+          logf("%s=0x%llx ", anchor_names[i],
+               static_cast<unsigned long long>(anchor_rvas[i]));
+        logf("\n");
+        anchor_ok = anchor_found == anchor_count;
+        logf("[il2cpp] RESULT: %s (%u of %zu anchored)\n",
+             anchor_ok ? "ANCHOR_OK" : "ANCHOR_PARTIAL",
+             static_cast<unsigned>(anchor_found), anchor_count);
+      }
     }
   }
 
@@ -461,6 +570,28 @@ int main(int argc, char** argv) {
       }
     }
     if (!classes_ok) result_code = 8;
+  }
+
+  // After an update every profile RVA is stale and the TypeInfo check above says
+  // so; the anchors are then the only route to the classes. Use them, keep the
+  // three essential classes as the gate, and let the rest of the probe run with
+  // the measured class pointers instead of stopping at "NAME_MISMATCH".
+  if (!classes_ok && (anchored[0] || anchored[3] || anchored[4])) {
+    for (size_t i = 0; i < profile.type_info.size(); ++i)
+      if (anchored[i]) klass[i] = anchored[i];
+    if (klass[0] && klass[3] && klass[4]) {
+      classes_ok = true;
+      result_code = 0;
+      logf("[il2cpp] classes taken from image->types: Game=0x%llx "
+           "BattleEntitiesModel=0x%llx WorldEntitiesModel=0x%llx; continuing\n",
+           static_cast<unsigned long long>(klass[0]),
+           static_cast<unsigned long long>(klass[3]),
+           static_cast<unsigned long long>(klass[4]));
+    } else {
+      logf("[il2cpp] anchors incomplete (Game=%d BattleEntities=%d WorldEntities=%d); "
+           "the profile RVA table stays the only source and it failed\n",
+           klass[0] ? 1 : 0, klass[3] ? 1 : 0, klass[4] ? 1 : 0);
+    }
   }
 
   if (profile_identity_ok && classes_ok) {

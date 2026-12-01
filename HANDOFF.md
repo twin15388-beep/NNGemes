@@ -4554,3 +4554,124 @@ Add-Content $PROFILE 'function nzl { & "D:\NZL Rob run\NZL.bat" @args }'
 `[classes] relocation: ...`, `[classes] <Класс> now in slot rva ...`,
 `[classes] paste: ...`. Если их нет - `NZL.bat probe` и строки `[klass]` из
 `nzl_probe.txt`.
+
+## Раунд 17: классы берутся у самого IL2CPP-рантайма, а не сканом 148 МБ
+
+### Что было не так в раунде 16
+
+`relocate_classes` искал таблицу TypeInfo перебором: страница за страницей по всему
+образу `GameAssembly`, каждый «похожий на heap-указатель» qword проверялся чтением
+имени класса по угаданному смещению. Итог — `0 class pointers reachable` в одном
+прогоне и «бюджет 600 кандидатов кончился раньше правильного слота» в другом.
+Диагноз: это не тот инструмент. Таблица указателей на `Il2CppClass` не является
+чем-то, что нужно искать — её отдаёт сам рантайм, если спросить правильные функции.
+
+`GameAssembly.dll` экспортирует API IL2CPP (`il2cpp_domain_get`,
+`il2cpp_class_get_name`, `il2cpp_image_get_class_count` и прочее). Часть этих
+экспортов — однострочные геттеры над нужными структурами:
+
+```
+il2cpp_class_get_name(klass)          -> klass->name            (смещение поля)
+il2cpp_image_get_name(image)          -> image->name            (смещение поля)
+il2cpp_image_get_class(image, index)  -> image->types[index]    (смещение массива)
+il2cpp_image_get_class_count(image)   -> image->typeCount       (смещение счётчика)
+il2cpp_domain_get()                   -> s_domain               (глобал, rip+disp32)
+```
+
+### Что сделано
+
+1. **`nzl/include/nzl/na_il2cpp.h`** — переносимый резолвер (C99/C11, без
+   аллокаций и libc), те же правила, что у `na_pebwalk.h`/`na_klass.h`: чтение
+   только через колбэк `read(ctx, va, out, size)`, всё ограничено бюджетами.
+   - разбор PE32+: `SizeOfImage`, data directory[0] (экспорты), таблица секций;
+   - поиск экспорта по имени: таблица имён читается страницами по 4 КБ с кэшем
+     одной страницы (имена экспортов лежат подряд, поэтому кэш поглощает почти
+     все обращения);
+   - переход по thunk'ам `E9 rel32` / `FF 25 [rip+disp]` перед декодированием;
+   - декодер `mov rax/eax, [rcx+disp]` с любым REX-префиксом — это и есть
+     измерение смещений полей, вместо 0x10/0x08/0x18 из форума;
+   - `na_il2cpp_find_image`: `domain -> assemblies[] -> assembly->image`, образ
+     принимается только по строке `"Assembly-CSharp.dll"`; сначала проход с
+     декодированным смещением, потом проход по всем известным раскладкам —
+     `Il2CppImage` держит `name` и `nameNoExt` в восьми байтах друг от друга;
+   - `na_il2cpp_calibrate_types`: смещения `Il2CppClass::name` и `image->types`
+     проверяются на живой памяти — печатаемое имя должно получиться у ≥80%
+     первых 16 записей массива типов;
+   - `na_il2cpp_find_classes`: обход `image->types` страницами по 512 указателей,
+     кэш страницы имён, бюджет чтений; объявленный `typeCount` — подсказка, а не
+     факт: при частичном результате обход повторяется с потолком;
+   - `na_il2cpp_find_slot_rvas`: обратный проход по записываемым секциям образа —
+     находит слоты `Il2CppClass* Foo_TypeInfo` и превращает их в RVA для
+     `game_profile.h` (то, что печатается строкой `paste:`).
+2. **`nzl/tests/test_il2cpp.cpp`** — 125 проверок на синтетическом образе с
+   настоящим export directory, thunk'ами, decoy-сборкой `mscorlib` впереди
+   `Assembly-CSharp`, decoy-именами классов (`GameModel` рядом с `Game`),
+   невалидным указателем внутри массива типов и шестью раскладками:
+   обычная, «все поля сдвинуты + экспорты за `E9`», «геттеры не декодируются»,
+   «экспорты вырезаны», «`image_get_name` декодируется в `nameNoExt`»,
+   «образ объявляет 4 типа вместо 16».
+3. **`nzl/src/overlay_windows.cpp`** — `anchor_classes()` вызывается в том же
+   месте, где раньше начинался скан образа; если якорь не дал три обязательных
+   класса (`Game`, `BattleEntitiesModel`, `WorldEntitiesModel`), путь откатывается
+   на `relocate_classes`. Измеренное смещение `Il2CppClass::name` заменяет
+   профильное на сессию — иначе все последующие проверки имён падали бы на
+   устаревшем числе.
+4. **`nzl/src/probe_windows.cpp`** — блок `[il2cpp]` идёт до проверки RVA и умеет
+   подменить `klass[]` найденными классами: после патча `probe` больше не
+   останавливается на `NAME_MISMATCH`, а показывает, что реально лежит в памяти.
+
+### Что печатается (это и нужно присылать)
+
+```
+[il2cpp] PE ok size_of_image=0x... sections=8 export=0x... +0x...
+[il2cpp] exports 5/5: class_name=+0x10 image_name=+0x10 types=+0x18 type_count=+0x1C domain=0x...
+[il2cpp] image Assembly-CSharp.dll at 0x... (domain+0x10 -> assemblies, assembly+0x18 -> image, name at +0x10)
+[il2cpp] layout: class_name=+0x10 (evidence=1) types=+0x18 (evidence=1) type_count=+0x1C name_field=+0x10 (evidence=1)
+[il2cpp] Game                     klass=0x...
+[il2cpp] paste: Game=0x... GameModel=0x... BattleModel=0x... BattleEntitiesModel=0x... WorldEntitiesModel=0x... BattleCameraModel=0x... BattleCharacterModel=0x...
+```
+
+`evidence=1` — значение декодировано из стаба, `evidence=2` — найдено перебором и
+подтверждено живыми именами. Если экспорт не найден, в логе будет
+`[il2cpp] measurement failed: ...` с названием шага.
+
+### Измерено в этой сессии (Linux sandbox)
+
+- `cmake -S nzl -B build -G "Unix Makefiles"` + `cmake --build` + `ctest`: 6/6
+  наборов прошли, среди них новый `nzl_il2cpp_tests` (125 проверок, 0 падений).
+- `sh nzl/driver/check_driver.sh` → `DRIVER_SYNTAX_OK` (exit 0);
+  `sh nzl/client/check_client.sh` → `CLIENT_SYNTAX_OK` (exit 0).
+- `tools/check_overlay_compile.sh` с zig-clang: `OVERLAY_COMPILE_OK` (overlay,
+  probe, studio, driver memory, client) — то есть Windows-only TU действительно
+  компилируются, а не только линтуются текстом.
+- `tools/check_overlay_members.py` → `OVERLAY_MEMBERS_OK`; `check_win_types.py`,
+  `check_structs.py`, `check_overlay_options.py`, `check_overlay_scopes.py`,
+  `check_ps1.py`, `nzl/tests/check_wire_types.sh` — зелёные.
+- `na_il2cpp.h` отдельно проверен как C99 и C11 (`gcc -Wall -Wextra -Wpedantic
+  -fsyntax-only`) и как C++20 с `-Wpedantic`.
+
+### Не проверено (и что именно проверить)
+
+- **Набор экспортов на живом билде 26866884 не измерен.** В этой сессии игры нет.
+  Первый же прогон `NZL.bat probe` печатает `[il2cpp] exports N/5`; если N < 5, в
+  логе будет имя шага, который не сработал. Тогда — `dumpbin /exports
+  GameAssembly.dll` на машине владельца, и набор имён уточняется по факту.
+- **Смещения полей на живом билде не подтверждены.** Строка `[il2cpp] layout:`
+  показывает их с уровнем evidence; при `evidence=2` значение найдено перебором,
+  а не декодировано.
+- **Поведение драйвера на 4-КБ чтениях** принято по логу раунда 16 («драйвер молча
+  отказывает в мегабайтном чтении, страницы читаются»); отдельно не перемерено.
+- Класс-якорь не отменяет серверные проверки и не влияет на них: он только
+  находит объекты классов, никаких записей в игру не делает.
+
+### Команды
+
+```
+& "D:\NZL Rob run\NZL.bat" build
+& "D:\NZL Rob run\NZL.bat" load
+& "D:\NZL Rob run\NZL.bat" probe     (до play: печатает [il2cpp] ... и paste:)
+& "D:\NZL Rob run\NZL.bat" play
+```
+
+Если `[il2cpp] anchor incomplete` — в `nzl_overlay.txt` будет строка
+`[il2cpp] <Класс> NOT anchored` и причина, плюс откат на скан образа.
