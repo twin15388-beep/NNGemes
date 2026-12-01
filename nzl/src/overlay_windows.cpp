@@ -7385,7 +7385,22 @@ static void esp_worker(Ctx* ui) {
             if (part_latches.size() > 128) part_latches.clear();
             PartLatch& latch = part_latches[e.id];
             const ULONGLONG part_now = GetTickCount64();
+            // A rig frame is only worth keeping when the joints are on this body:
+            // a half-read hierarchy lands them all at the origin, and a latched
+            // frame like that would keep projecting them for another 600 ms -
+            // trading one visible bug for a worse one.
+            bool believable = false;
             if (e.part_count >= 8) {
+              believable = true;
+              for (int part = 0; part < kAimPartCount && believable; ++part) {
+                if (!e.part_ok[part]) continue;
+                const float dx = e.part_world[part].x - e.pos.x;
+                const float dy = e.part_world[part].y - e.pos.y;
+                const float dz = e.part_world[part].z - e.pos.z;
+                if (dx * dx + dz * dz > 9.0f || std::fabs(dy) > 3.0f) believable = false;
+              }
+            }
+            if (believable) {
               for (int part = 0; part < kAimPartCount; ++part) {
                 latch.ok[part] = e.part_ok[part];
                 if (e.part_ok[part]) latch.world[part] = e.part_world[part];
