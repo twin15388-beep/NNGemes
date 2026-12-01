@@ -72,7 +72,20 @@ cd /d "%ROOT%"
 rem Say WHICH copy is running: this project has been run from a second,
 rem stale copy before, and then every fix "did not work" because it was not
 rem in that copy.
-echo [NZL] Project: %ROOT%
+rem Which source is in THIS folder, before anything runs.
+rem 2026-12-01: D:\NZL Rob run v2 was a copy with no fix/version/cache verbs
+rem and an exe that printed lines existing in no commit of this repository.
+rem Nothing said so, and three rounds were spent on logs from that binary.
+set "NZLSRC=unknown"
+if exist "%ROOT%nzl\include\nzl\nzl_version.h" (
+    for /f "tokens=3" %%v in ('findstr /C:"#define NZL_SOURCE_ID" "%ROOT%nzl\include\nzl\nzl_version.h"') do set "NZLSRC=%%~v"
+)
+echo [NZL] Project: %ROOT% source=%NZLSRC%
+if "%NZLSRC%"=="unknown" (
+    echo [NZL] WARNING: no nzl\include\nzl\nzl_version.h here.
+    echo [NZL]          This folder is NOT a checkout of this project; its exe cannot
+    echo [NZL]          report anything about the game. See docs\RECOVER-OLD-COPY.md
+)
 
 if /i "%TOOL%"=="report" if "%2"=="" (
     echo [NZL] report with -Zip -CopyToDropbox

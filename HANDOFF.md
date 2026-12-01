@@ -5076,3 +5076,61 @@ relocated by name)`. Это не наш код (`git log --all -S` по этим
 `not verified in-game`: живого процесса нет. Канал данных — зеркало логов в
 `Dropbox\NZL` (раунд 22) плюс теперь гарантия, что запускается именно собранный
 бинарь.
+
+## Round 24 — выяснилось, что `D:\NZL Rob run v2` не этот проект
+
+Владелец прислал вывод:
+
+```
+PS D:\NZL Rob run v2> .\NZL.bat fix
+[NZL] No such tool: fix
+[NZL] Looked for: D:\NZL Rob run v2\tools\NZL-fix.ps1
+    doctor build load overlay probe report crash dump collect package analyze repin update clean
+PS D:\NZL Rob run v2> .\NZL.bat version
+[NZL] No such tool: version
+```
+
+Это объясняет всё сразу: в его папке нет `tools\NZL-Fix.ps1`, `NZL-Version.ps1`,
+`NZL-Cache.ps1`, `NZL-Drop.ps1`, нет вербов `fix`/`version`/`cache`/`drop`, и
+список вербов не совпадает ни с одним коммитом этого репозитория. Значит папка не
+является клоном этого проекта, `git pull` в ней никогда не работал, а exe в
+`build-nzl\Release` собран из чужого кода — отсюда `[classes] run 0: rva=…`, строки
+которых нет ни в одном коммите (`git log --all -S` пуст), и статус формата Round 19
+при ветке на r23.
+
+### Что сделано
+
+- `NZL.bat`: первая строка любой команды теперь
+  `[NZL] Project: <путь> source=rNN`, где `rNN` читается из
+  `nzl\include\nzl\nzl_version.h`. Если файла нет — `source=unknown` и
+  предупреждение `This folder is NOT a checkout of this project`, со ссылкой на
+  `docs\RECOVER-OLD-COPY.md`. Это ровно тот признак, которого не хватало три
+  раунда.
+- `docs/RECOVER-OLD-COPY.md`: переезд в новую папку двумя путями — `git clone`
+  или ZIP ветки
+  (`https://codeload.github.com/twin15388-beep/NNGemes/zip/refs/heads/arena/2d89aa16-nngemes`,
+  проверено: HTTP 200, 2 077 912 байт), плюс что именно должно напечатать
+  `.\NZL.bat version`.
+- `README.md`: раздел «Первое, что нужно проверить: это вообще этот проект?» в
+  начале раздела проверок.
+- `NZL_SOURCE_ROUND 24`, `NZL_SOURCE_ID "r24"`.
+- `NZL-Fix.ps1` уже умеет работать без `.git` (`not a git checkout - skipping the
+  update`), поэтому вариант с ZIP проходит до конца.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin7 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release` +
+  build: exit 0; `ctest`: 6/6; `nzl_il2cpp_tests`: `257 checks, 0 failures`.
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK`; `check_structs.py` ->
+  `STRUCT_MEMBERS_OK`; `check_win_types.py` -> `WIN_TYPES_OK`;
+  `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK (37 structs, 434 members)`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`;
+  `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`; `check_ps1.py` ->
+  `PS1_CHECKS_OK`.
+- ZIP ветки скачан здесь: HTTP 200, 2 077 912 байт.
+
+### Не проверено в игре
+
+`not verified in-game`: живого процесса нет. Но до игры дело и не доходило — на
+машине владельца запускался бинарь из чужой папки; теперь это видно первой
+строкой любой команды.
