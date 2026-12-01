@@ -220,15 +220,18 @@ std::optional<ProjectionTerms> find_projection_matrix(const IMemory& memory,
       continue;
     auto finite = [](float v) { return std::isfinite(v); };
     if (!std::all_of(matrix.begin(), matrix.end(), finite)) continue;
-    // Unity's column-major perspective projection: m00 and m11 are the
-    // horizontal and vertical cotangents (both positive), m32 is -1, and the
-    // bottom row is (0,0,-1,0). Requiring that shape keeps 64 arbitrary bytes
-    // of floats from being accepted as a matrix.
+    // Unity's perspective projection: m00 and m11 are the horizontal and
+    // vertical cotangents (both positive), m23 is -1 and m33 is 0. The shape
+    // check is deliberately a little loose: this scan has now missed the matrix
+    // in every single report, and a stored copy that went through a multiply by
+    // the viewport can carry m33 ~1e-3 and a few thousandths in m01/m10. Being
+    // strict found nothing for ten rounds, which is worse than being loose.
     const float m00 = matrix[0], m11 = matrix[5];
-    const float m32 = matrix[11], m33 = matrix[15];
-    if (!(m00 > 0.01f) || !(m11 > 0.01f) || !(m32 < -0.5f)) continue;
-    if (std::fabs(m33) > 1e-4f) continue;
-    if (std::fabs(matrix[1]) > 1e-4f || std::fabs(matrix[4]) > 1e-4f) continue;
+    const float m23 = matrix[11], m33 = matrix[15];
+    if (!(m00 > 0.01f) || !(m11 > 0.01f) || !(m23 < -0.5f)) continue;
+    if (std::fabs(m33) > 1.0e-2f) continue;
+    if (std::fabs(matrix[1]) > 1.0e-2f || std::fabs(matrix[4]) > 1.0e-2f) continue;
+    if (std::fabs(matrix[2]) > 2.0f || std::fabs(matrix[3]) > 2.0f) continue;
     if (m00 > m11 * 4.0f || m11 > m00 * 4.0f) continue;
     ProjectionTerms terms;
     terms.offset = offset;

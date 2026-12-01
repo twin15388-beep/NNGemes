@@ -4613,7 +4613,7 @@ static void load_settings(Ctx& c) {
     else if (k == "cars") c.show_cars = val != 0; else if (k == "radar") c.show_radar = val != 0;
     else if (k == "tracers") c.tracers = val != 0; else if (k == "aim") c.aim = val != 0;
     else if (k == "auto_fov") c.auto_fov = val != 0;
-    else if (k == "fov_mode") c.fov_mode = val != 0 ? 1 : 0;
+    else if (k == "fov_mode") c.fov_mode = val < 0 ? 0 : (val > 2 ? 2 : val);
     else if (k == "proj_scale_x") c.proj_scale_x = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "proj_scale_y") c.proj_scale_y = std::clamp((float)val, 0.4f, 2.5f);
     else if (k == "cam_lead_frames") c.cam_lead_frames = (int)std::clamp((float)val, 0.0f, 3.0f);
@@ -6916,6 +6916,7 @@ static void esp_worker(Ctx* ui) {
   // Projection terms come from the game's own matrix, refreshed once a second
   // so a resolution or FOV change is picked up without a restart.
   std::optional<nzl::ProjectionTerms> projection;
+  uint64_t proj_object = 0;
   ULONGLONG last_projection_check = 0;
   char projection_detail[96] = "PROJ guess (not measured yet)";
   // Humanized aim needs to remember which target it acquired and when, plus the
@@ -7238,6 +7239,23 @@ static void esp_worker(Ctx* ui) {
       const ULONGLONG projection_now = GetTickCount64();
       if (!last_projection_check || projection_now - last_projection_check >= 1000) {
         projection = nzl::find_projection_matrix(*mem, chain.camera_model);
+        proj_object = chain.camera_model;
+        // Not on the camera model itself: the matrix usually hangs off the
+        // transform or the Camera component that the model points at. Walk the
+        // first eight pointers instead of giving up - this scan has never once
+        // found the matrix, and without it the field at +0x58 is only a guess
+        // about which axis it describes, which is exactly the "ESP flies up away
+        // from the crosshair" story.
+        if (!projection && nzl::plausible_ptr(chain.camera_model)) {
+          uint64_t words[8]{};
+          if (mem->read(chain.camera_model, words, sizeof(words))) {
+            for (uint64_t word : words) {
+              if (!nzl::plausible_ptr(word) || word == chain.camera_model) continue;
+              const auto terms = nzl::find_projection_matrix(*mem, word);
+              if (terms) { projection = terms; proj_object = word; break; }
+            }
+          }
+        }
         // The scan accepts the *shape* of a Unity perspective matrix anywhere in
         // the camera object, and that object also carries the shadow and UI
         // cameras' matrices. Binding the wrong one rescales the whole picture at
@@ -7258,9 +7276,10 @@ static void esp_worker(Ctx* ui) {
         last_projection_check = projection_now;
         if (projection)
           std::snprintf(projection_detail, sizeof(projection_detail),
-                        "PROJ exact m00=%.4f m11=%.4f @0x%X fovY=%.1f",
+                        "PROJ exact m00=%.4f m11=%.4f obj=0x%llX+0x%X fovY=%.1f",
                         projection->proj_x, projection->proj_y,
-                        projection->offset, projection->fov_y_deg);
+                        static_cast<unsigned long long>(proj_object), projection->offset,
+                        projection->fov_y_deg);
         else if (projection_detail[0] == 0 || std::strncmp(projection_detail, "PROJ rejected", 13) != 0)
           std::snprintf(projection_detail, sizeof(projection_detail),
                         "PROJ guess fov=%.0f (no matrix found)", work.fov);
@@ -8502,6 +8521,7 @@ static void esp_worker(Ctx* ui) {
                  fov_from_camera ? 1 : 0, static_cast<double>(view.fov_deg),
                  static_cast<double>(2.0f * std::atan(view.proj_x) / 0.01745329252f),
                  static_cast<double>(fov_aspect), static_cast<double>(cam_fov_neighbour));
+        log_line("[projmatrix] %s\n", projection_detail);
         // A projection self-test, because four rounds of "the ESP flies off when I
         // am not looking straight at them" cannot be settled from a screenshot.
         // Three points are built from the view basis itself, so their correct pixel
