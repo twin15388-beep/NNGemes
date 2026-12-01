@@ -694,7 +694,7 @@ static COLORREF loot_rarity_color(uint8_t rarity) {
 // screen for as long as he is looking at the game's map. It is north-up, centred
 // on the owner, and it is not culled by distance or by the camera: a map that
 // only shows what is in front of you is a radar, and there already is one.
-static void draw_big_map(HDC dc, const Ctx& c) {
+[[maybe_unused]] static void draw_big_map(HDC dc, const Ctx& c) {
   const int width = c.width, height = c.height;
   if (width < 240 || height < 240) return;
   int side = static_cast<int>(static_cast<float>(std::min(width, height)) * 0.86f);
@@ -4662,6 +4662,10 @@ static void load_settings(Ctx& c) {
   c.lobby_x = std::clamp(c.lobby_x, 0, 2200);
   c.lobby_y = std::clamp(c.lobby_y, 0, 1400);
   c.aim_bone = std::clamp(c.aim_bone, 0, 9);
+  // The big map is out of the menu; an ini from an older build still says
+  // big_map=1 and would keep drawing it, so it is forced off here.
+  c.show_big_map = false;
+  c.map_on_m = false;
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
   std::fclose(f);
@@ -4723,6 +4727,15 @@ static void load_settings(Ctx& c) {
     c.settings_rev = 3;
     log_line("[settings] revision 3: foot offset 0, head height 2.02, shoulder "
              "half 0.26 (measured)\n");
+  }
+  if (c.settings_rev < 9) {
+    // Revision 9: corner brackets instead of a closed rectangle, and the role tab
+    // beside the name is gone. A four line frame around every body was the busiest
+    // thing on the screen; four short strokes say the same and leave the body
+    // visible.
+    c.box_corners = 1;
+    c.settings_rev = 9;
+    log_line("[settings] revision 9: box corners on, role tab removed\n");
   }
   if (c.settings_rev < 8) {
     // Revision 8: the skeleton is off by default. The part map this build
@@ -4939,13 +4952,10 @@ static const MenuOption kRadarOptions[] = {
    "own health, armour and gun in the top-left block", "HUD"},
   {OptionId::LobbyList, "Lobby list", OptionKind::Toggle, 0, 0, 0, "",
    "every name the match knows, including players whose model is far away", "RADAR"},
-  {OptionId::BigMap, "Big map", OptionKind::Toggle, 0, 0, 0, "",
-   "north-up map of the whole match: players, cars, loot, houses, own view cone", "MAP"},
-  {OptionId::MapOnM, "Big map on M", OptionKind::Toggle, 0, 0, 0, "",
-   "show it while the game's own map is open; the key is only watched, never pressed",
-   "MAP"},
-  {OptionId::MapRange, "Map range", OptionKind::Slider, 100, 1500, 50, " m",
-   "distance from the centre to the edge of the big map", "MAP"},
+  // The big map left the menu on the owner's request ("мапу убирай вообще с меню").
+  // The rows, the M-key watcher and the draw call are gone; the code stays because
+  // a north-up map is the only thing that can show the whole match at once, and it
+  // can come back as a key bind rather than a menu row.
   {OptionId::RadarSize, "Radar size", OptionKind::Slider, 70, 240, 10, " px",
    "radius of the round radar", "LAYOUT"},
   {OptionId::RadarX, "Radar X", OptionKind::Slider, 0, 2200, 10, " px",
@@ -5868,7 +5878,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // filled from the bottom: two identical instruments read as one
             // design, and the shield badge that used to sit here read as a
             // sticker glued to the box.
-            const int bar_x = right + 5;
+            const int bar_x = right + 4;
             RECT track{bar_x, top, bar_x + 3, bottom};
             FillRect(dc, &track, panel_brush);
             const int lit_h = std::max(static_cast<int>(hgt * 0.5f), 3);
@@ -5879,7 +5889,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // Magazine-style segmented bar: 3 px lit, 1 px gap. A solid block
             // tells the same number but reads as a progress bar from a desktop
             // app, not as something that belongs in this game.
-            const int bar_x = left - 8;
+            const int bar_x = left - 6;
             RECT track{bar_x, top, bar_x + 3, bottom};
             FillRect(dc, &track, panel_brush);
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
@@ -5995,8 +6005,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (name_x < 2) name_x = 2;
             const int block_h = head_size.cy + (show_meta ? meta_size.cy - 1 : 0);
             const int name_y = top - 6 - block_h;
-            RECT tab{name_x - 6, name_y + 1, name_x - 4, name_y + head_size.cy - 1};
-            FillRect(dc, &tab, role_fill[slot]);
             SelectObject(dc, overlay_esp_font());
             SetTextColor(dc, RGB(6, 6, 8));
             TextOutW(dc, name_x + 1, name_y + 1, headline.c_str(),
@@ -6149,7 +6157,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           FillRect(dc, &centre, centre_brush);
           DeleteObject(centre_brush);
         }
-        if (g_ctx->show_big_map || g_ctx->big_map_open) draw_big_map(dc, *g_ctx);
+        // Big map removed from the menu; nothing draws it any more.
         if (g_ctx->show_radar) {
           // Round, north-stable-under-camera radar: rings, cross hairs, a sweep
           // arm, role coloured blips and an arrow for the owner.
@@ -6163,8 +6171,18 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           // with the role colours of the blips inside it.
           HBRUSH back = CreateSolidBrush(RGB(12, 13, 18));
           HGDIOBJ oldbrush = SelectObject(dc, back);
-          HPEN rim = CreatePen(PS_SOLID, 2, RGB(92, 100, 122));
+          HPEN rim = CreatePen(PS_SOLID, 1, RGB(112, 120, 144));
           HPEN grid = CreatePen(PS_SOLID, 1, RGB(44, 48, 60));
+          // One brush and one pen per role for the whole radar: the blips used to
+          // create and delete a brush each, which at forty contacts is eighty GDI
+          // objects per frame for a picture of dots.
+          HBRUSH blip_fill[7];
+          HPEN blip_pen[7];
+          for (int i = 0; i < 7; ++i) {
+            blip_fill[i] = CreateSolidBrush(role_slot_color(i));
+            blip_pen[i] = CreatePen(PS_SOLID, 1, role_slot_color(i));
+          }
+          HPEN sweep_pen = CreatePen(PS_SOLID, 1, RGB(70, 104, 138));
           SelectObject(dc, rim);
           Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
           SelectObject(dc, grid);
@@ -6174,6 +6192,31 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           }
           MoveToEx(dc, cx - radius, cy, nullptr); LineTo(dc, cx + radius, cy);
           MoveToEx(dc, cx, cy - radius, nullptr); LineTo(dc, cx, cy + radius);
+          // Eight ticks on the bezel and a slow sweep arm. The radar had no moving
+          // part at all, which is a large part of why it looked like a still
+          // picture of dots rather than an instrument.
+          for (int tick = 0; tick < 8; ++tick) {
+            if (tick % 2 == 0) continue;  // the cross hairs already mark the axes
+            const float angle = static_cast<float>(tick) * 0.7853982f;
+            const float cos_a = std::cos(angle), sin_a = std::sin(angle);
+            MoveToEx(dc, cx + static_cast<int>(cos_a * (radius - 5)),
+                     cy + static_cast<int>(sin_a * (radius - 5)), nullptr);
+            LineTo(dc, cx + static_cast<int>(cos_a * (radius - 2)),
+                   cy + static_cast<int>(sin_a * (radius - 2)));
+          }
+          {
+            const float sweep =
+                static_cast<float>(GetTickCount64() % 4000ull) * 0.0062831853f;
+            SelectObject(dc, sweep_pen);
+            for (int tail = 0; tail < 6; ++tail) {
+              const float angle = sweep - static_cast<float>(tail) * 0.055f;
+              const float reach = static_cast<float>(radius - 3) * (1.0f - 0.09f * static_cast<float>(tail));
+              MoveToEx(dc, cx, cy, nullptr);
+              LineTo(dc, cx + static_cast<int>(std::cos(angle) * reach),
+                     cy + static_cast<int>(std::sin(angle) * reach));
+            }
+            SelectObject(dc, grid);
+          }
           SelectObject(dc, oldbrush);
           DeleteObject(back);
           // Numbers on the rings and a north marker: without them the radar is a
@@ -6190,7 +6233,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             g_ctx->radar_range * static_cast<float>(ring) / 4.0f);
               TextOutA(dc, cx + 3, cy - r - 12, label, static_cast<int>(std::strlen(label)));
             }
-            SetTextColor(dc, RGB(196, 168, 236));
+            SetTextColor(dc, RGB(150, 158, 178));
             TextOutA(dc, cx - 4, cy - radius - 14, "N", 1);
             SelectObject(dc, old_font);
           }
@@ -6227,34 +6270,30 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (on_rim) {
               // A rim blip is small and hollow: it says "there, further", not
               // "right here", which a full-size square would claim.
-              HBRUSH edge = CreateSolidBrush(role_slot_color(slot));
               RECT blip{bx - 2, by - 2, bx + 2, by + 2};
-              FillRect(dc, &blip, edge);
-              DeleteObject(edge);
+              FillRect(dc, &blip, blip_fill[slot]);
               continue;
             }
             // Shape carries meaning as well as colour, which is what makes the
             // radar readable at a glance instead of "однотипный": teammates are
             // triangles, the dead are crosses, everyone else a square.
             if (slot == 6) {
-              POINT tri[3] = {POINT{bx, by - 5}, POINT{bx + 5, by + 4}, POINT{bx - 5, by + 4}};
-              HBRUSH brush = CreateSolidBrush(role_slot_color(slot));
-              HGDIOBJ old = SelectObject(dc, brush);
+              POINT tri[3] = {POINT{bx, by - 5}, POINT{bx + 4, by + 4}, POINT{bx - 4, by + 4}};
+              HGDIOBJ old = SelectObject(dc, blip_fill[slot]);
               Polygon(dc, tri, 3);
               SelectObject(dc, old);
-              DeleteObject(brush);
             } else if (slot == 5) {
-              HPEN cross = CreatePen(PS_SOLID, 2, role_slot_color(slot));
-              HGDIOBJ old = SelectObject(dc, cross);
+              HGDIOBJ old = SelectObject(dc, blip_pen[slot]);
               MoveToEx(dc, bx - 4, by - 4, nullptr); LineTo(dc, bx + 4, by + 4);
               MoveToEx(dc, bx + 4, by - 4, nullptr); LineTo(dc, bx - 4, by + 4);
               SelectObject(dc, old);
-              DeleteObject(cross);
             } else {
-              HBRUSH dot = CreateSolidBrush(role_slot_color(slot));
+              // A dark one pixel border around every blip: on the slate disc a warm
+              // colour alone was hard to separate from the rings behind it.
+              RECT halo{bx - 4, by - 4, bx + 4, by + 4};
+              FillRect(dc, &halo, back);
               RECT blip{bx - 3, by - 3, bx + 3, by + 3};
-              FillRect(dc, &blip, dot);
-              DeleteObject(dot);
+              FillRect(dc, &blip, blip_fill[slot]);
             }
           }
           for (auto& structure : g_ctx->structures) {
@@ -6264,13 +6303,11 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             plot(structure.pos.x, structure.pos.z, px, py);
             const float ox = px - cx, oy = py - cy;
             if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
-            HBRUSH dot = CreateSolidBrush(structure.kind == 0 ? RGB(200, 206, 222)
-                                                             : RGB(255, 120, 120));
-            const int size = structure.kind == 0 ? 3 : 2;
-            RECT blip{static_cast<int>(px) - size, static_cast<int>(py) - size,
-                      static_cast<int>(px) + size, static_cast<int>(py) + size};
-            FillRect(dc, &blip, dot);
-            DeleteObject(dot);
+            RECT blip{static_cast<int>(px) - (structure.kind == 0 ? 2 : 1),
+                      static_cast<int>(py) - (structure.kind == 0 ? 2 : 1),
+                      static_cast<int>(px) + (structure.kind == 0 ? 2 : 1),
+                      static_cast<int>(py) + (structure.kind == 0 ? 2 : 1)};
+            FillRect(dc, &blip, blip_fill[structure.kind == 0 ? 3 : 0]);
           }
           for (auto& car : g_ctx->cars) {
             if (g_ctx->radar_players_only) break;
@@ -6279,31 +6316,26 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             plot(car.pos.x, car.pos.z, px, py);
             const float ox = px - cx, oy = py - cy;
             if (ox * ox + oy * oy > (radius - 5.0f) * (radius - 5.0f)) continue;
-            HBRUSH dot = CreateSolidBrush(RGB(255, 190, 90));
-            RECT blip{static_cast<int>(px) - 2, static_cast<int>(py) - 2,
-                      static_cast<int>(px) + 2, static_cast<int>(py) + 2};
-            FillRect(dc, &blip, dot);
-            DeleteObject(dot);
+            Rectangle(dc, static_cast<int>(px) - 3, static_cast<int>(py) - 2,
+                      static_cast<int>(px) + 3, static_cast<int>(py) + 2);
           }
-          // Owner: a triangle pointing where the camera looks.
-          POINT arrow[3];
-          const float tip = 9.0f, side = 6.0f;
-          arrow[0] = POINT{cx + static_cast<int>(std::sin(yaw) * tip),
-                           cy - static_cast<int>(std::cos(yaw) * tip)};
-          arrow[1] = POINT{cx + static_cast<int>(std::sin(yaw + 2.5f) * side),
-                           cy - static_cast<int>(std::cos(yaw + 2.5f) * side)};
-          arrow[2] = POINT{cx + static_cast<int>(std::sin(yaw - 2.5f) * side),
-                           cy - static_cast<int>(std::cos(yaw - 2.5f) * side)};
+          // Owner: a triangle pointing where the camera looks. plot() already
+          // rotates the world so that the camera forward is straight up, so this
+          // triangle is fixed - it used to be rotated by yaw a second time and
+          // swung around the disc as the owner turned.
+          POINT arrow[3] = {POINT{cx, cy - 8}, POINT{cx - 5, cy + 5}, POINT{cx + 5, cy + 5}};
           HBRUSH me = CreateSolidBrush(RGB(255, 255, 255));
           HGDIOBJ me_old = SelectObject(dc, me);
           Polygon(dc, arrow, 3);
           SelectObject(dc, me_old);
           DeleteObject(me);
-          SetTextColor(dc, RGB(190, 145, 255));
-          SetBkMode(dc, TRANSPARENT);
-          TextOutA(dc, cx - 5, cy - radius - 16, "N", 1);
           DeleteObject(rim);
           DeleteObject(grid);
+          DeleteObject(sweep_pen);
+          for (int i = 0; i < 7; ++i) {
+            DeleteObject(blip_fill[i]);
+            DeleteObject(blip_pen[i]);
+          }
         }
         if (g_ctx->show_self_hud) {
           const LobbyPlayer* me = nullptr;
@@ -7707,13 +7739,18 @@ static void esp_worker(Ctx* ui) {
             const bool top_ok = top_y > -0.35f * static_cast<float>(view.height);
             const bool plausible = measured && span > 2.0f && span_ok && top_ok;
             if (measured && !plausible) ++g_box_rejects;
-            if (!plausible) {
-              top_y = std::min(e.hy, e.fy);
-              bottom_y = std::max(e.hy, e.fy);
-            }
+            // ...and even a plausible rig box is no longer used. The part map does
+            // not match this game's joint order, so the measured box is right about
+            // one body and wrong about the next, and the frame visibly jumped
+            // between the two geometries from pass to pass - that jump is what the
+            // owner described as the ESP flying off when he was not looking straight
+            // at the player. One source of truth now: the body position and the
+            // measured 2.02 m height. It cannot crouch, and it cannot fly either.
+            top_y = std::min(e.hy, e.fy);
+            bottom_y = std::max(e.hy, e.fy);
             e.top_y = top_y;
             e.bottom_y = bottom_y;
-            e.box_measured = plausible;
+            e.box_measured = false;
           }
           // Three box fractions, filled only for a body whose hierarchy never
           // resolved. The side component of all three is zero, so this needs no
@@ -8503,14 +8540,9 @@ static void esp_worker(Ctx* ui) {
       // The game's map key. Only watched: nothing here ever presses M, so the
       // game map opens exactly when the owner opens it, and the big map comes up
       // with it and goes away with it.
-      static bool map_key_down = false;
-      const bool map_down = (GetAsyncKeyState('M') & 0x8000) != 0;
-      if (work.map_on_m && map_down && !map_key_down && !work.menu &&
-          foreground_pid == pid) {
-        work.big_map_open = !work.big_map_open;
-        log_line("[map] big map %s (M)\n", work.big_map_open ? "shown" : "hidden");
-      }
-      map_key_down = map_down;
+      // The M-key watcher is gone with the map: the overlay must not hold a key
+      // that belongs to the game, and nothing draws the map any more.
+      work.big_map_open = false;
       const bool aim_held = work.aim && !work.menu && foreground_pid == pid &&
                             (GetAsyncKeyState(aim_key) & 0x8000) != 0;
       if (!aim_held) {
@@ -8862,7 +8894,7 @@ static void esp_worker(Ctx* ui) {
         include_rect(0, 90, 288, 96 + 30 + 24 * 15);  // lobby panel
       if (work.show_radar)
         include_rect(work.width - 220, 0, work.width, 220);
-      if (work.show_big_map || work.big_map_open) include_rect(0, 0, work.width, work.height);
+
       if (work.tracers) include_rect(0, 0, work.width, work.height);
       HWND menu_wnd = nullptr;
       bool menu_open = false;
