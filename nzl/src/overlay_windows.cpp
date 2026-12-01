@@ -181,6 +181,42 @@ static std::optional<std::wstring> read_string_data(
 // player's, which is why the log said skel=0 while [rigraw] read all 226 joints
 // of the same body.
 inline constexpr int kSkelMaxJoints = 320;
+// ---- body parts -----------------------------------------------------------
+// Every aim point is a joint of the game's own skeleton, not a fraction of a
+// constant-height box. That is the difference between "aim at the head" and
+// "aim at 94% of two metres above wherever the model says the feet are": a
+// crouching or seated player keeps his own anatomy, and a target in a car no
+// longer has one point floating above the roof, which is what the owner saw.
+enum AimPart {
+  kPartHead = 0, kPartNeck, kPartChest, kPartPelvis,
+  kPartShoulderL, kPartShoulderR, kPartElbowL, kPartElbowR,
+  kPartHandL, kPartHandR, kPartKneeL, kPartKneeR, kPartFootL, kPartFootR,
+  kAimPartCount
+};
+inline constexpr const char* kAimPartNames[kAimPartCount] = {
+    "head", "neck", "chest", "pelvis", "shoulder L", "shoulder R",
+    "elbow L", "elbow R", "hand L", "hand R", "knee L", "knee R", "foot L", "foot R"};
+// What the menu offers. A pair name takes whichever side is closer to the
+// crosshair; "Nearest" is the old behaviour over head/chest/pelvis only, because
+// fifteen candidates a few pixels apart is exactly what made the reticle twitch.
+struct AimTargetChoice { const char* name; int parts[3]; int count; };
+inline constexpr AimTargetChoice kAimTargets[] = {
+    {"Head", {kPartHead, -1, -1}, 1},
+    {"Neck", {kPartNeck, -1, -1}, 1},
+    {"Chest", {kPartChest, -1, -1}, 1},
+    {"Pelvis", {kPartPelvis, -1, -1}, 1},
+    {"Shoulders", {kPartShoulderL, kPartShoulderR, -1}, 2},
+    {"Elbows", {kPartElbowL, kPartElbowR, -1}, 2},
+    {"Hands", {kPartHandL, kPartHandR, -1}, 2},
+    {"Knees", {kPartKneeL, kPartKneeR, -1}, 2},
+    {"Feet", {kPartFootL, kPartFootR, -1}, 2},
+    {"Nearest", {kPartHead, kPartChest, kPartPelvis}, 3},
+};
+inline constexpr int kAimTargetCount =
+    static_cast<int>(sizeof(kAimTargets) / sizeof(kAimTargets[0]));
+// A box point used when a body's hierarchy never resolved. Kept above the part
+// range so the two can never be confused for one another.
+inline constexpr int kBoxPoint = 100;
 struct RenderEnt {
   float hx = 0, hy = 0, fx = 0, fy = 0; // head / feet screen
   // Box edges taken from the shoulder line in WORLD space, then projected.
@@ -244,6 +280,15 @@ struct RenderEnt {
   float bone_x[3]{}, bone_y[3]{};
   nzl::Vec3f bone_world[3]{};   // same three joints in world space, for the lead
   bool bone_ok[3]{};
+  // The whole body: every part the aim menu can name, projected this frame.
+  float part_x[kAimPartCount]{}, part_y[kAimPartCount]{};
+  nzl::Vec3f part_world[kAimPartCount]{};
+  bool part_ok[kAimPartCount]{};
+  uint8_t part_count = 0;
+  // The box measured from the body itself: top is the head joint, bottom is the
+  // lower of the two foot joints. Zero when the rig never resolved.
+  float top_y = 0, bottom_y = 0;
+  bool box_measured = false;
   // Which of the seven points the aim actually uses. Kept between frames so the
   // reticle does not hop from the chest to an elbow and back on consecutive
   // frames, which is what "аим легко срывается" feels like in practice.
@@ -487,7 +532,7 @@ struct Ctx {
   // down as you walk up to somebody. 0 = project from the camera exactly.
   float eye_offset_m = 0.0f;
   float max_dist = 500.0f, aim_fov = 150.0f, aim_smooth = 5.0f, radar_range = 120.0f;
-  int aim_bone = 3;   // 0 Head 1 Chest 2 Pelvis 3 nearest body point
+  int aim_bone = 0;   // index into kAimTargets: 0 Head .. 9 Nearest
   int aim_key = 0;    // index into kAimKeys
   int menu_key = 0;   // index into kMenuKeys
 };
@@ -495,7 +540,8 @@ static const int kAimKeys[] = {VK_RBUTTON, VK_LBUTTON, VK_MENU, VK_SHIFT};
 static const char* kAimKeyNames[] = {"RMB", "LMB", "ALT", "SHIFT"};
 static const int kMenuKeys[] = {VK_INSERT, VK_DELETE, VK_HOME, VK_F9};
 static const char* kMenuKeyNames[] = {"INSERT", "DELETE", "HOME", "F9"};
-static const char* kBoneNames[] = {"Head", "Chest", "Pelvis", "Nearest"};
+static const char* kBoneNames[] = {"Head", "Neck", "Chest", "Pelvis", "Shoulders",
+                                  "Elbows", "Hands", "Knees", "Feet", "Nearest"};
 // Body points for the aim: fraction of the box height, metres to the side. Elbow
 // and knee points matter because a target behind cover often shows only a limb.
 struct AimBodyPoint { float up; float side; };
@@ -1150,6 +1196,9 @@ struct PlayerCacheEntry {
   // on the spine that sit at the right height of this body. Derived once per rig
   // so the aim can use bones instead of box fractions.
   int16_t rig_chest = -1, rig_pelvis = -1;
+  // Joint index per body part, -1 where this body's rig did not classify. Filled
+  // once per rig refresh by classify_rig_parts().
+  int16_t rig_part[kAimPartCount];
   // Vertical span of the resolved rig. Its length does not depend on whether the
   // bones are in world space or relative to the character, so it is the one
   // trustworthy measurement of how tall that model actually is.
@@ -2548,6 +2597,118 @@ static bool resolve_rig_chain(Ctx& c, uint64_t view, int32_t id,
   return std::isfinite(out.root.x) && std::isfinite(out.root.y) &&
          std::isfinite(out.root.z);
 }
+// Names for the bones of a body whose hierarchy carries no names.
+//
+// The game's rig is a plain Transform tree: there is no "Head" or "Hand_L"
+// string anywhere in it, the joints are ordered, not labelled. So a joint is
+// recognised by where it sits on the body: the spine is the column of joints
+// near the centre of mass, and the limbs are the widest pairs at the height of
+// the shoulders, elbows, hands, knees and feet. Every point is a real joint, so
+// the aim and the box follow a crouch, a run or a seated pose with no
+// correction term - which is exactly what a fraction of a fixed-height box
+// could not do.
+static void classify_rig_parts(PlayerCacheEntry& e);
+static void classify_rig_parts(PlayerCacheEntry& e) {
+  for (int part = 0; part < kAimPartCount; ++part) e.rig_part[part] = -1;
+  const size_t n = e.rig_world.size();
+  if (n < 12 || e.rig_head < 0 || static_cast<size_t>(e.rig_head) >= n) return;
+  const float y_min = e.rig_y_min, y_max = e.rig_y_max;
+  const float span = y_max - y_min;
+  if (!(span > 1.0f && span < 3.2f)) return;
+  auto joint = [&](size_t i) -> const nzl::Vec3f& { return e.rig_world[i]; };
+  float cx = 0.0f, cz = 0.0f;
+  for (const auto& p : e.rig_world) { cx += p.x; cz += p.z; }
+  cx /= static_cast<float>(n);
+  cz /= static_cast<float>(n);
+  auto lateral = [&](size_t i) {
+    const float dx = joint(i).x - cx, dz = joint(i).z - cz;
+    return std::sqrt(dx * dx + dz * dz);
+  };
+  e.rig_part[kPartHead] = e.rig_head;
+  // Spine: the joint nearest a wanted height that also sits close to the axis.
+  auto spine_part = [&](float down, float max_lateral, int slot) {
+    const float target = y_max - span * down;
+    float best = 1.0e9f;
+    for (size_t i = 0; i < n; ++i) {
+      const float lat = lateral(i);
+      if (lat > max_lateral) continue;
+      const float score = std::fabs(joint(i).y - target) + lat * 0.5f;
+      if (score >= best) continue;
+      best = score;
+      e.rig_part[slot] = static_cast<int16_t>(i);
+    }
+  };
+  spine_part(0.30f, span * 0.18f, kPartChest);
+  spine_part(0.52f, span * 0.18f, kPartPelvis);
+  {
+    const nzl::Vec3f& head = joint(static_cast<size_t>(e.rig_head));
+    float best = 1.0e9f;
+    for (size_t i = 0; i < n; ++i) {
+      if (static_cast<int>(i) == e.rig_head) continue;
+      const float dy = joint(i).y - head.y;
+      if (dy > -0.02f || dy < -span * 0.22f) continue;
+      const float dx = joint(i).x - head.x, dz = joint(i).z - head.z;
+      const float score = std::sqrt(dx * dx + dz * dz) + std::fabs(dy) * 0.5f;
+      if (score >= best) continue;
+      best = score;
+      e.rig_part[kPartNeck] = static_cast<int16_t>(i);
+    }
+  }
+  // Limbs: the widest pair of joints inside a band of heights.
+  auto limb_pair = [&](float down, float tolerance, float min_separation,
+                       int left_slot, int right_slot) {
+    const float target = y_max - span * down;
+    int a = -1, b = -1;
+    float best = -1.0e9f;
+    for (size_t i = 0; i < n; ++i) {
+      if (std::fabs(joint(i).y - target) > tolerance) continue;
+      for (size_t j = i + 1; j < n; ++j) {
+        if (std::fabs(joint(j).y - joint(i).y) > tolerance) continue;
+        const float dx = joint(i).x - joint(j).x, dz = joint(i).z - joint(j).z;
+        const float separation = std::sqrt(dx * dx + dz * dz);
+        if (separation < min_separation || separation <= best) continue;
+        best = separation;
+        a = static_cast<int>(i);
+        b = static_cast<int>(j);
+      }
+    }
+    if (a < 0 || b < 0) return;
+    // Left and right only decide which name is which; ordering the two by a
+    // diagonal of the world keeps the slots from swapping on every refresh.
+    const bool a_left = (joint(static_cast<size_t>(a)).x + joint(static_cast<size_t>(a)).z) <=
+                        (joint(static_cast<size_t>(b)).x + joint(static_cast<size_t>(b)).z);
+    e.rig_part[left_slot] = static_cast<int16_t>(a_left ? a : b);
+    e.rig_part[right_slot] = static_cast<int16_t>(a_left ? b : a);
+  };
+  limb_pair(0.20f, span * 0.06f, span * 0.16f, kPartShoulderL, kPartShoulderR);
+  limb_pair(0.40f, span * 0.10f, span * 0.14f, kPartElbowL, kPartElbowR);
+  limb_pair(0.52f, span * 0.12f, span * 0.16f, kPartHandL, kPartHandR);
+  limb_pair(0.76f, span * 0.10f, span * 0.10f, kPartKneeL, kPartKneeR);
+  {
+    int a = -1, b = -1;
+    float best = -1.0e9f;
+    for (size_t i = 0; i < n; ++i) {
+      if (joint(i).y > y_min + span * 0.12f) continue;
+      for (size_t j = i + 1; j < n; ++j) {
+        if (joint(j).y > y_min + span * 0.12f) continue;
+        const float dx = joint(i).x - joint(j).x, dz = joint(i).z - joint(j).z;
+        const float separation = std::sqrt(dx * dx + dz * dz);
+        if (separation < span * 0.06f || separation <= best) continue;
+        best = separation;
+        a = static_cast<int>(i);
+        b = static_cast<int>(j);
+      }
+    }
+    if (a >= 0 && b >= 0) {
+      e.rig_part[kPartFootL] = static_cast<int16_t>(a);
+      e.rig_part[kPartFootR] = static_cast<int16_t>(b);
+    }
+  }
+  // The two slots the overlay already knew about stay in step with the table.
+  if (e.rig_part[kPartChest] >= 0) e.rig_chest = e.rig_part[kPartChest];
+  if (e.rig_part[kPartPelvis] >= 0) e.rig_pelvis = e.rig_part[kPartPelvis];
+}
+
 static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
   if (!c.mem) return;
   static uint64_t view_dictionary = 0;
@@ -2562,6 +2723,7 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     e.rig_head = -1;
     e.rig_chest = -1;
     e.rig_pelvis = -1;
+    for (int part = 0; part < kAimPartCount; ++part) e.rig_part[part] = -1;
     e.rig_state = 2;
   };
   if (!view_dictionary) {
@@ -2721,6 +2883,7 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
     // closest to the wanted height of this body. Bones, so a crouch or a seated
     // player moves the aim point with him.
     e.rig_chest = e.rig_pelvis = -1;
+    for (int part = 0; part < kAimPartCount; ++part) e.rig_part[part] = -1;
     if (e.rig_head >= 0 && e.rig_world.size() > 4) {
       const float span = e.rig_y_max - e.rig_y_min;
       const float chest_target = e.rig_y_max - span * 0.30f;
@@ -2740,6 +2903,7 @@ static void refresh_player_rigs(Ctx& c, PlayerCache& cache, ULONGLONG now) {
         at = parent_index;
       }
     }
+    classify_rig_parts(e);
     e.rig_state = e.rig_world.size() > 4 ? 1 : 2;
   }
   {
@@ -4329,7 +4493,7 @@ static void load_settings(Ctx& c) {
     else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
     else if (k == "aim_visible_only") c.aim_visible_only = val != 0;
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
-    else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 3); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
+    else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 9); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
     else if (k == "menu_key") c.menu_key = std::clamp((int)val, 0, 3);
     else if (k == "buildings") c.show_buildings = val != 0;
     else if (k == "security") c.show_security = val != 0;
@@ -4363,7 +4527,7 @@ static void load_settings(Ctx& c) {
   c.radar_y = std::clamp(c.radar_y, 0, 1400);
   c.lobby_x = std::clamp(c.lobby_x, 0, 2200);
   c.lobby_y = std::clamp(c.lobby_y, 0, 1400);
-  c.aim_bone = std::clamp(c.aim_bone, 0, 3);
+  c.aim_bone = std::clamp(c.aim_bone, 0, 9);
   c.aim_key = std::clamp(c.aim_key, 0, 3);
   c.menu_key = std::clamp(c.menu_key, 0, 3);
   std::fclose(f);
@@ -4383,6 +4547,16 @@ static void load_settings(Ctx& c) {
     c.settings_rev = 4;
     log_line("[settings] revision 4: projection scale reset to 1.000 (the lens is "
              "read from the game), auto FOV on\n");
+  }
+  if (c.settings_rev < 7) {
+    // Revision 7: the aim targets are body parts taken from the skeleton now, and
+    // the old numbering (0 Head, 1 Chest, 2 Pelvis, 3 Nearest) would have pointed
+    // at a different place. Everyone starts on the head, which is also what the
+    // owner asked for after the aim kept sliding down to the pelvis.
+    c.aim_bone = 0;
+    c.settings_rev = 7;
+    log_line("[settings] revision 7: aim target reset to Head (neck, shoulders, "
+             "elbows, hands, knees and feet are in the list now)\n");
   }
   if (c.settings_rev < 6) {
     // Revision 6: the prediction on top of the new late camera sample shipped
@@ -4800,7 +4974,10 @@ static void set_slider_from_x(Ctx& c, const MenuOption& item, int x, const RECT&
 static void cycle_option(Ctx& c, OptionId id, int direction = 1) {
   switch (id) {
     case OptionId::AimKey: c.aim_key = (c.aim_key + direction + 4) % 4; break;
-    case OptionId::AimBone: c.aim_bone = (c.aim_bone + direction + 4) % 4; break;
+    case OptionId::AimBone:
+      c.aim_bone = (c.aim_bone + direction + static_cast<int>(std::size(kBoneNames))) %
+                   static_cast<int>(std::size(kBoneNames));
+      break;
     case OptionId::MenuKey: c.menu_key = (c.menu_key + direction + 4) % 4; break;
     default: break;
   }
@@ -5038,7 +5215,9 @@ static void draw_menu_option(HDC dc, const Ctx& c, const MenuOption& item,
     if (item.id == OptionId::AimKey)
       std::snprintf(value, sizeof(value), "%s", kAimKeyNames[std::clamp(c.aim_key, 0, 3)]);
     else if (item.id == OptionId::AimBone)
-      std::snprintf(value, sizeof(value), "%s", kBoneNames[std::clamp(c.aim_bone, 0, 3)]);
+      std::snprintf(value, sizeof(value), "%s",
+                    kBoneNames[std::clamp<int>(c.aim_bone, 0,
+                                               static_cast<int>(std::size(kBoneNames)) - 1)]);
     else
       std::snprintf(value, sizeof(value), "%s", kMenuKeyNames[std::clamp(c.menu_key, 0, 3)]);
     RECT button{r.right - 140, r.top + 11, r.right - 6, r.top + 33};
@@ -5417,22 +5596,25 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                      static_cast<int>(std::strlen(bag)));
             continue;
           }
-          const float hgt = std::fabs(e.fy - e.hy);
+          // The box is measured against the body itself: the top is the head
+          // joint and the bottom is the lower of the two feet, both read from the
+          // game's skeleton. This is what stops the frame from floating above a
+          // crouching or seated target, and why it no longer sits a head too high
+          // ("esp поднятие"). Without a rig it falls back to the projected feet
+          // and head of the constant-height column.
+          const int box_top = e.box_measured ? static_cast<int>(e.top_y)
+                                             : static_cast<int>(e.hy);
+          const int box_bottom = e.box_measured ? static_cast<int>(e.bottom_y)
+                                                : static_cast<int>(e.fy);
+          const float hgt = static_cast<float>(box_bottom - box_top);
           if (hgt < 2.0f) continue;
           // A teammate is green whatever the role is: role colour is a guess from
           // an unverified enum, the friend list is the owner's own answer.
           const int slot = (e.friend_of_mine && g_ctx->friend_colors) ? 6
                            : (e.dead ? 5 : (g_ctx->role_colors ? role_slot(e.role) : 4));
           const COLORREF col = role_slot_color(slot);
-          int top = static_cast<int>(e.hy);
-          int bottom = static_cast<int>(e.fy);
-          // The box is anchored on the body, not on the camera: when the rig
-          // resolved, the head joint is the real top of the player, and the
-          // projected head fraction is only a fallback. This is what stops the
-          // frame from floating above a crouching or seated target.
-          if (e.bone_ok[0] && e.bone_y[0] > 0.0f &&
-              e.bone_y[0] < static_cast<float>(g_ctx->height))
-            top = std::min(top, static_cast<int>(e.bone_y[0]));
+          int top = box_top;
+          int bottom = box_bottom;
           if (top >= bottom) continue;
           // The box comes from the projected shoulder line when that worked;
           // the fallback only exists so a single bad projection cannot blank a
@@ -6866,7 +7048,8 @@ static void esp_worker(Ctx* ui) {
       work.render.clear();
       size_t culled_dead = 0, culled_self = 0, culled_distance = 0,
              culled_view = 0, culled_edge = 0;
-      int bone = std::clamp(work.aim_bone, 0, 3);
+      const AimTargetChoice& aim_choice =
+          kAimTargets[std::clamp(work.aim_bone, 0, kAimTargetCount - 1)];
       for (auto& p : players) {
         (void)culled_dead;  // corpses are kept: they are drawn as loot bags
         // The third-person camera rides ~1.5 m behind and 2 m above the local
@@ -6877,26 +7060,62 @@ static void esp_worker(Ctx* ui) {
         if (p.dist < 3.0f) { ++culled_self; continue; }
         if (p.dist > work.max_dist) { ++culled_distance; continue; }
         float fx, fy, fd, hx, hy, hd;
-        float head_m = std::clamp(work.head_height_m, 1.2f, 3.4f);
-        // The model's own rig beats any constant: its vertical span is the body.
-        // Only a rig that actually resolved into a body may set the height: a
-        // half-read hierarchy produced spans like 1.3 and made single players'
-        // boxes collapse ("у некоторых багается вниз"). A real body is 2 to 3
-        // long units and has more than twenty joints.
-        for (const auto& cached : player_cache.entries) {
-          if (cached.character != p.addr) continue;
-          const float span = cached.rig_y_max - cached.rig_y_min;
-          // A crouching body is ~1.4 long units, so the floor is 1.2: the constant
-          // 2.05 this replaces is what made a croucher's box taller than he is.
-          // Twenty joints plus a chain-consistent hierarchy keep half-read rigs
-          // out, which is what "у некоторых багается вниз" was.
-          if (cached.rig_world.size() >= 20 && span > 1.2f && span < 3.4f) head_m = span;
+        const float feet_m = p.pos.y + std::clamp(work.foot_offset_m, -1.2f, 0.6f);
+        // This body's cache entry, found before anything is projected: the box
+        // and the aim point are measured from its rig, not from constants.
+        const PlayerCacheEntry* body = nullptr;
+        for (const auto& entry : player_cache.entries) {
+          if (entry.character != p.addr) continue;
+          body = &entry;
           break;
         }
-        // The reported position is not on the ground - the owner's screenshots
-        // show boxes floating a hand above the feet - so every vertical number is
-        // measured from a feet point the menu can shift (foot_offset_m).
-        const float feet_m = p.pos.y + std::clamp(work.foot_offset_m, -1.2f, 0.6f);
+        // Some views store their joints relative to the character instead of in
+        // world space: when the anchor joint sits far from the body, the whole
+        // cloud is shifted so the anchor lands on that player's head.
+        nzl::Vec3f rig_offset{0, 0, 0};
+        bool rig_is_local = false;
+        if (body && !body->rig_world.empty() &&
+            body->rig_world.size() <= static_cast<size_t>(kSkelMaxJoints)) {
+          const size_t anchor =
+              (body->rig_head >= 0 &&
+               static_cast<size_t>(body->rig_head) < body->rig_world.size())
+                  ? static_cast<size_t>(body->rig_head)
+                  : 0;
+          const nzl::Vec3f& anchor_world = body->rig_world[anchor];
+          const float adx = anchor_world.x - p.pos.x;
+          const float ady = anchor_world.y - p.pos.y;
+          const float adz = anchor_world.z - p.pos.z;
+          rig_is_local = std::sqrt(adx * adx + ady * ady + adz * adz) > 20.0f;
+          if (rig_is_local) {
+            const float head_target = feet_m + std::clamp(work.head_height_m, 1.2f, 3.4f);
+            rig_offset = {p.pos.x - anchor_world.x, head_target - anchor_world.y,
+                          p.pos.z - anchor_world.z};
+          }
+        }
+        auto rig_point = [&](int16_t index, nzl::Vec3f& out) -> bool {
+          if (!body || index < 0) return false;
+          if (static_cast<size_t>(index) >= body->rig_world.size()) return false;
+          const nzl::Vec3f& w = body->rig_world[static_cast<size_t>(index)];
+          out = {w.x + rig_offset.x, w.y + rig_offset.y, w.z + rig_offset.z};
+          return true;
+        };
+        // The height of this body: its own head joint when the rig resolved, the
+        // rig's vertical span next, the menu constant last. The span is what made
+        // the top of the box sit a head above a real player - 2.48 long units for
+        // a body that is 2.0 - which is the "esp поднятие" the owner sees.
+        float head_m = std::clamp(work.head_height_m, 1.2f, 3.4f);
+        if (body) {
+          const float span = body->rig_y_max - body->rig_y_min;
+          if (body->rig_world.size() >= 20 && span > 1.2f && span < 3.4f) head_m = span;
+        }
+        {
+          nzl::Vec3f head_world{};
+          if (body && rig_point(body->rig_part[kPartHead], head_world)) {
+            // +10 cm: the head joint is the neck pivot, the skull is above it.
+            const float measured = head_world.y + 0.10f - feet_m;
+            if (measured > 0.8f && measured < 3.0f) head_m = measured;
+          }
+        }
         // Behind the camera the projection returns false. Dropping the entity
         // there is what emptied the radar for anyone at the player's back and made
         // the ESP look "not loaded" right after a fast turn: it is kept in the
@@ -6976,12 +7195,16 @@ static void esp_worker(Ctx* ui) {
               static ULONGLONG last_rig_log = 0;
               if (!last_rig_log || now - last_rig_log >= 10000) {
                 last_rig_log = now;
-                log_line("[rig] #%d anchor=%zu/%zu dist=%.1f span=%.2f space=%s head=%d\n",
+                int recognised = 0;
+                for (int part = 0; part < kAimPartCount; ++part)
+                  if (cached.rig_part[part] >= 0) ++recognised;
+                log_line("[rig] #%d anchor=%zu/%zu dist=%.1f span=%.2f space=%s head=%d "
+                         "parts=%d/%d\n",
                          p.id, anchor, cached.rig_world.size(),
                          static_cast<double>(anchor_dist),
                          static_cast<double>(cached.rig_y_max - cached.rig_y_min),
                          rig_is_local ? "local(offset applied)" : "world",
-                         static_cast<int>(cached.rig_head));
+                         static_cast<int>(cached.rig_head), recognised, kAimPartCount);
               }
             }
             for (size_t j = 0; j < cached.rig_world.size(); ++j) {
@@ -7014,24 +7237,110 @@ static void esp_worker(Ctx* ui) {
                              : static_cast<int16_t>(std::min<int>(parent_index,
                                                                   kSkelMaxJoints - 1));
             }
-            // Head, chest and pelvis as screen points: these are the aim target,
-            // so bone mode is no longer a fraction of a box.
-            const int16_t aim_joints[3] = {cached.rig_head, cached.rig_chest,
-                                           cached.rig_pelvis};
-            for (int b = 0; b < 3; ++b) {
-              e.bone_ok[b] = false;
-              const int16_t index = aim_joints[b];
-              if (index < 0 || static_cast<size_t>(index) >= cached.rig_world.size())
-                continue;
-              const nzl::Vec3f world{cached.rig_world[index].x + rig_offset.x,
-                                     cached.rig_world[index].y + rig_offset.y,
-                                     cached.rig_world[index].z + rig_offset.z};
+            // Every named part of this body, projected with the same camera as
+            // the box. The aim menu picks from these, and the box measures
+            // itself against the head and the feet.
+            e.part_count = 0;
+            for (int part = 0; part < kAimPartCount; ++part) {
+              nzl::Vec3f world{};
+              if (!body || !rig_point(body->rig_part[part], world)) continue;
+              // The head joint is the base of the skull, not its centre: a lift of
+              // six centimetres puts the reticle inside the head instead of under
+              // the chin.
+              if (part == kPartHead) world.y += 0.06f;
+              e.part_world[part] = world;
               float sx = 0, sy = 0, depth = 0;
-              e.bone_world[b] = world;
               if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
-              e.bone_x[b] = sx;
-              e.bone_y[b] = sy;
-              e.bone_ok[b] = true;
+              e.part_x[part] = sx;
+              e.part_y[part] = sy;
+              e.part_ok[part] = true;
+              ++e.part_count;
+            }
+            // The three joints the rest of the overlay already knew about.
+            for (int b = 0; b < 3; ++b) {
+              const int part = b == 0 ? kPartHead : (b == 1 ? kPartChest : kPartPelvis);
+              e.bone_ok[b] = e.part_ok[part];
+              if (!e.bone_ok[b]) continue;
+              e.bone_x[b] = e.part_x[part];
+              e.bone_y[b] = e.part_y[part];
+              e.bone_world[b] = e.part_world[part];
+            }
+            if (e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis])
+              e.bone_count = 3;
+          }
+          // The box, measured instead of assumed: top is the head joint, bottom
+          // is the lower of the two feet. This is what keeps a frame off the air
+          // above a crouching, seated or prone body.
+          {
+            float top_y = e.hy, bottom_y = e.fy;
+            if (e.part_ok[kPartHead]) top_y = std::min(top_y, e.part_y[kPartHead]);
+            float foot_y = -1.0e9f;
+            for (int side = kPartFootL; side <= kPartFootR; ++side)
+              if (e.part_ok[side]) foot_y = std::max(foot_y, e.part_y[side]);
+            if (foot_y > -1.0e8f) bottom_y = std::max(bottom_y, foot_y);
+            e.top_y = top_y;
+            e.bottom_y = bottom_y;
+            e.box_measured = e.part_ok[kPartHead] || foot_y > -1.0e8f;
+          }
+          // Three box fractions, filled only for a body whose hierarchy never
+          // resolved. The side component of all three is zero, so this needs no
+          // camera axis - it is a plain point above the feet.
+          e.point_count = 0;
+          for (const AimBodyPoint& body_point : kAimBodyPoints) {
+            const nzl::Vec3f fallback{e.pos.x, feet_m + std::clamp(e.hh, 1.0f, 3.4f) * body_point.up,
+                                      e.pos.z};
+            float sx = 0, sy = 0, depth = 0;
+            if (!nzl::world_to_screen_loose(view, fallback, sx, sy, depth)) continue;
+            e.point_x[e.point_count] = sx;
+            e.point_y[e.point_count] = sy;
+            ++e.point_count;
+          }
+          // Which joint the aim holds: the chosen entry of the menu, or the
+          // nearer of its two sides. Locked target first, so a held trigger does
+          // not slide from the chest to an elbow.
+          {
+            const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
+            int picked = -1;
+            float best_d2 = 1.0e18f;
+            if (aim_state.target == e.id && aim_state.point >= 0 &&
+                aim_state.point < kAimPartCount && e.part_ok[aim_state.point]) {
+              picked = aim_state.point;
+            } else if (aim_state.target == e.id && aim_state.point >= kBoxPoint &&
+                       aim_state.point < kBoxPoint + static_cast<int>(e.point_count)) {
+              // A held lock on a body without a rig keeps its box point too.
+              picked = aim_state.point;
+            } else {
+              for (int k = 0; k < aim_choice.count; ++k) {
+                const int part = aim_choice.parts[k];
+                if (part < 0 || part >= kAimPartCount || !e.part_ok[part]) continue;
+                const float dx = e.part_x[part] - cross_x, dy = e.part_y[part] - cross_y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2) continue;
+                best_d2 = d2;
+                picked = part;
+              }
+            }
+            if (picked < 0 && e.point_count > 0) {
+              // No rig: fall back to the three box fractions, so a body whose
+              // hierarchy never resolved is still aimable the old way.
+              for (uint8_t i = 0; i < e.point_count; ++i) {
+                const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2) continue;
+                best_d2 = d2;
+                picked = kBoxPoint + static_cast<int>(i);
+              }
+            }
+            e.point_pick = static_cast<int8_t>(picked);
+            if (picked >= 0 && picked < kAimPartCount) {
+              e.ax = e.part_x[picked];
+              e.ay = e.part_y[picked];
+            } else if (picked >= kBoxPoint) {
+              e.ax = e.point_x[picked - kBoxPoint];
+              e.ay = e.point_y[picked - kBoxPoint];
+            } else {
+              e.ax = e.hx;
+              e.ay = e.hy + 4.0f;
             }
           }
           e.role_desc = cached.role_desc;
@@ -7394,119 +7703,21 @@ static void esp_worker(Ctx* ui) {
       }
       const bool have_axis = (axis_x * axis_x + axis_z * axis_z) > 0.5f;
       const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
+      // The aim point itself was chosen in the render pass, from the body's own
+      // joints. The only thing left here is the lead: it is applied to that
+      // joint's world position and projected again, so a running target is
+      // predicted in world space instead of on the screen.
       for (auto& e : work.render) {
-        // InVehicleModel is authoritative. The old "within 1.8 m of a car" guess
-        // is gone: it marked a player standing next to a car as seated, and the
-        // owner's own screenshot shows "[car]" on a man crossing the road.
         if (!e.on_screen) continue;
-        // A seated target is lower than a standing one: shorten the box from the
-        // top instead of lifting the whole thing.
-        // A seated target is shorter than a standing one; a crouching one shorter
-        // still. The crouch flag comes from CommonData.IsCrouching, replicated for
-        // everybody, so this is measured rather than assumed.
-        const float height = e.in_vehicle ? std::min(e.hh, 1.30f)
-                                          : (e.crouching ? e.hh * 0.72f : e.hh);
-        const float feet_m = e.pos.y + feet_offset;
-        float fx = e.fx, fy = e.fy, fd = 0, hx = e.hx, hy = e.hy, hd = 0;
-        if (nzl::world_to_screen_loose(view, {e.pos.x, feet_m, e.pos.z}, fx, fy, fd) &&
-            nzl::world_to_screen_loose(view, {e.pos.x, feet_m + height, e.pos.z}, hx, hy, hd)) {
-          e.fx = fx; e.fy = fy; e.hx = hx; e.hy = hy;
-        }
-        // Shoulder line in world space, laid out along the camera's horizontal
-        // right vector: the box is the projection of that segment, so it hugs the
-        // body at any distance instead of drifting towards the middle of the
-        // screen the way a height-scaled rectangle centred on the head did.
-        if (have_axis) {
-          const float ux = axis_x, uz = axis_z;
-          const float half_shoulders = work.shoulder_half_m;
-          const float chest_y = feet_m + height * 0.62f;
-          float sl = 0, st = 0, sd = 0, sr = 0, sb = 0, sdd = 0;
-          if (nzl::world_to_screen_loose(view, {e.pos.x - ux * half_shoulders, chest_y, e.pos.z - uz * half_shoulders}, sl, st, sd) &&
-              nzl::world_to_screen_loose(view, {e.pos.x + ux * half_shoulders, chest_y, e.pos.z + uz * half_shoulders}, sr, sb, sdd)) {
-            e.lx = std::min(sl, sr);
-            e.rx = std::max(sl, sr);
-            e.box_valid = (e.rx - e.lx) >= 3.0f;
-          }
-        }
-        const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
-        const float ux = axis_x, uz = axis_z;
-        e.point_count = 0;
-        for (const AimBodyPoint& body_point : kAimBodyPoints) {
-          // The lead is applied in world space, then projected, so the point stays
-          // correct while the camera is turning.
-          const nzl::Vec3f aim_world{
-              e.pos.x + ux * body_point.side + e.vel.x * lead_s,
-              feet_m + height * body_point.up + e.vel.y * lead_s,
-              e.pos.z + uz * body_point.side + e.vel.z * lead_s};
-          float sx = 0, sy = 0, depth = 0;
-          if (!nzl::world_to_screen_loose(view, aim_world, sx, sy, depth)) continue;
-          e.point_x[e.point_count] = sx;
-          e.point_y[e.point_count] = sy;
-          ++e.point_count;
-        }
-        // Bone points go into slots 7..9. They are the game's own joints, so a
-        // crouching, running or seated target is hit where the body is instead
-        // of at 94%/70%/50% of a box whose top is a constant.
-        e.bone_count = 0;
-        for (int b = 0; b < 3; ++b) {
-          if (!e.bone_ok[b]) continue;
-          e.point_x[7 + b] = e.bone_x[b];
-          e.point_y[7 + b] = e.bone_y[b];
-          // The lead is applied in world space here too, so a bone point on a
-          // running target is predicted the same way the box points are.
-          if (lead_s > 0.0f) {
-            const nzl::Vec3f aim_world{e.bone_world[b].x + e.vel.x * lead_s,
-                                       e.bone_world[b].y + e.vel.y * lead_s,
-                                       e.bone_world[b].z + e.vel.z * lead_s};
-            float sx = 0, sy = 0, depth = 0;
-            if (nzl::world_to_screen_loose(view, aim_world, sx, sy, depth)) {
-              e.point_x[7 + b] = sx;
-              e.point_y[7 + b] = sy;
-            }
-          }
-        }
-        if (e.bone_ok[0] && e.bone_ok[1] && e.bone_ok[2]) e.bone_count = 3;
-        // Bone points live in slots 7..9, so the range has to end at 10 - it used
-        // to end at point_count + 3, which with three points made the "nearest"
-        // loop run from 7 to 6 and never look at a bone at all. Aiming in auto
-        // mode therefore fell back to the middle of the box every time.
-        const uint8_t point_total = e.bone_count ? static_cast<uint8_t>(10) : e.point_count;
-        int chosen = -1;
-        if (e.bone_count == 3) {
-          // 0 head, 1 chest, 2 pelvis: all three are rig joints.
-          if (bone >= 0 && bone <= 2) chosen = 7 + bone;
-        } else if (bone == 0 && e.point_count > 0) chosen = 0;       // head
-        else if (bone == 1 && e.point_count > 1) chosen = 1;         // chest
-        else if (bone == 2 && e.point_count > 2) chosen = 2;         // pelvis
-        if (chosen < 0) {
-          // Nearest: whatever the crosshair is already closest to.
-          const uint8_t first = e.bone_count ? 7 : 0;
-          float best_d2 = 1.0e18f;
-          for (uint8_t i = first; i < point_total; ++i) {
-            const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
-            const float d2 = dx * dx + dy * dy;
-            if (d2 >= best_d2) continue;
-            best_d2 = d2;
-            chosen = static_cast<int>(i);
-          }
-          // "Nearest" captures ONE body point and keeps it: the old version
-          // re-chose whichever point was closest each frame with a 30% tolerance,
-          // so the reticle slid from chest to head to pelvis while the trigger
-          // was held. It now stays on the captured point until the target is lost
-          // or the key is released (aim_state is cleared then).
-          if (aim_state.target == e.id && aim_state.point >= 0 &&
-              aim_state.point < static_cast<int>(point_total)) {
-            chosen = aim_state.point;
-          }
-        }
-        e.point_pick = static_cast<int8_t>(chosen);
-        if (chosen >= 0) {
-          e.ax = e.point_x[chosen];
-          e.ay = e.point_y[chosen];
-        } else {
-          e.ax = e.hx;
-          e.ay = e.hy + 4.0f;
-        }
+        if (lead_s <= 0.0f) continue;
+        if (e.point_pick < 0 || e.point_pick >= kAimPartCount) continue;
+        const nzl::Vec3f& joint = e.part_world[e.point_pick];
+        const nzl::Vec3f aim_world{joint.x + e.vel.x * lead_s, joint.y + e.vel.y * lead_s,
+                                   joint.z + e.vel.z * lead_s};
+        float sx = 0, sy = 0, depth = 0;
+        if (!nzl::world_to_screen_loose(view, aim_world, sx, sy, depth)) continue;
+        e.ax = sx;
+        e.ay = sy;
       }
       // ---- stability latch -------------------------------------------------
       // player_cache is rebuilt on a timer, and for a frame or two an entry comes
@@ -7644,16 +7855,26 @@ static void esp_worker(Ctx* ui) {
           // The nickname and the weapon go in as well: "не показывает ник" and
           // "оружие в руках не видел" are otherwise impossible to tell apart from
           // "the model has no string at that offset".
+          const char* pick_name =
+              (e.point_pick >= 0 && e.point_pick < kAimPartCount) ? kAimPartNames[e.point_pick]
+              : (e.point_pick >= kBoxPoint ? "box point" : "none");
+          // The box as it is drawn: measured from the head and foot joints when
+          // the rig resolved, from the constant otherwise. Printing both is what
+          // makes "the frame floats above him" checkable from a log alone.
           log_line("[geom] #%d dist=%.2f world=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f) "
-                   "head=(%.1f,%.1f) width=%.1f self=%d veh=%d role=%d hp=%d/%d "
-                   "armor=%d skel=%d bones=%d nick=\"%ls\" src=%d weapon=\"%ls\"\n",
+                   "head=(%.1f,%.1f) box=(%.1f..%.1f)%s width=%.1f self=%d veh=%d role=%d "
+                   "hp=%d/%d armor=%d skel=%d parts=%d pick=%s nick=\"%ls\" src=%d "
+                   "weapon=\"%ls\"\n",
                       e.id, e.dist, e.pos.x, e.pos.y, e.pos.z, e.fx, e.fy, e.hx, e.hy,
+                      static_cast<double>(e.box_measured ? e.top_y : e.hy),
+                      static_cast<double>(e.box_measured ? e.bottom_y : e.fy),
+                      e.box_measured ? "(measured)" : "(constant)",
                       e.box_valid ? e.rx - e.lx : 0.0f, e.self_player ? 1 : 0,
                       e.in_vehicle ? 1 : 0, e.role, e.hp, e.maxhp, e.armor ? 1 : 0,
                       // Real bones actually projected for this player, not "the
                       // feature is switched on": 0 means the rig never resolved.
                       static_cast<int>(e.skel_count),
-                      static_cast<int>(e.bone_count),
+                      static_cast<int>(e.part_count), pick_name,
                       e.nickname.c_str(), static_cast<int>(e.nick_source),
                       e.weapon.c_str());
           log_line("        rdesc=0x%llX raw=%d\n",
@@ -7862,15 +8083,18 @@ static void esp_worker(Ctx* ui) {
                 aim_log_last = aim_now;
                 log_line("[aim] target=%d%s want=(%.0f,%.0f) chase=(%.0f,%.0f) "
                          "cross=(%.0f,%.0f) err=(%.1f,%.1f) step=(%ld,%ld) smooth=%.1f "
-                         "bones=%d pick=%d\n",
+                         "parts=%d pick=%s\n",
                          target_id, target ? "" : " (car)", static_cast<double>(want_x),
                          static_cast<double>(want_y), static_cast<double>(aim_state.aim_x),
                          static_cast<double>(aim_state.aim_y), static_cast<double>(cx),
                          static_cast<double>(cy), static_cast<double>(err_x),
                          static_cast<double>(err_y), static_cast<long>(in.mi.dx),
                          static_cast<long>(in.mi.dy), static_cast<double>(smooth),
-                         target ? static_cast<int>(target->bone_count) : 0,
-                         target ? static_cast<int>(target->point_pick) : -1);
+                         target ? static_cast<int>(target->part_count) : 0,
+                         (target && target->point_pick >= 0 &&
+                          target->point_pick < kAimPartCount)
+                             ? kAimPartNames[target->point_pick]
+                             : "none");
               }
             }
           }
