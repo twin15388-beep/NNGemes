@@ -1177,6 +1177,7 @@ struct PlayerCacheEntry {
   std::wstring weapon;          // what the ItemInHandsModel says, if anything
   uint8_t weapon_state = 0;
   uint8_t weapon_attempts = 0;
+  ULONGLONG weapon_seen_at = 0;  // last read that actually named a weapon
   bool in_vehicle = false;      // InVehicleModel child present
   uint8_t in_vehicle_state = 0;  // 0 = not read yet, 1 = read
   uint8_t dead_flags = 0;  // raw char_is_dead byte; a flags mask, not a boolean
@@ -2108,10 +2109,16 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
                               : ch);
       }
       e.weapon = std::move(display);
+      e.weapon_seen_at = GetTickCount64();
       e.weapon_state = 1;
       e.weapon_attempts = 3;
     } else if (item_description == 0) {
-      e.weapon.clear();       // empty hands: drop the stale label
+      // One failed read of ItemInHands used to drop the name until the next poll,
+      // which is the "gun shows up and then disappears" flicker. An empty hand is
+      // only believed after two seconds of consistent zeros; a real swap clears
+      // the label then, not on a single missed read.
+      const ULONGLONG now = GetTickCount64();
+      if (e.weapon_seen_at == 0 || now - e.weapon_seen_at > 2000) e.weapon.clear();
       e.weapon_state = 1;
       e.weapon_attempts = 3;
     }
@@ -5562,16 +5569,25 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // GDI objects per frame. Criminals are red, police blue, citizens green,
         // settlers white, unknown purple, corpses grey.
         HPEN role_pens[7] = {
-            CreatePen(PS_SOLID, 2, RGB(255, 74, 74)),   // 0 criminal
-            CreatePen(PS_SOLID, 2, RGB(86, 156, 255)),  // 1 police
-            CreatePen(PS_SOLID, 2, RGB(120, 235, 150)), // 2 citizen
-            CreatePen(PS_SOLID, 2, RGB(228, 228, 228)), // 3 settler
-            CreatePen(PS_SOLID, 2, RGB(216, 160, 255)), // 4 unknown
-            CreatePen(PS_SOLID, 2, RGB(130, 130, 130)), // 5 dead
-            CreatePen(PS_SOLID, 2, RGB(0, 232, 128)),   // 6 friend / teammate
+            CreatePen(PS_SOLID, 2, RGB(238, 92, 92)),   // 0 criminal
+            CreatePen(PS_SOLID, 2, RGB(104, 170, 240)), // 1 police
+            CreatePen(PS_SOLID, 2, RGB(126, 214, 154)), // 2 citizen
+            CreatePen(PS_SOLID, 2, RGB(226, 228, 234)), // 3 settler
+            CreatePen(PS_SOLID, 2, RGB(196, 168, 236)), // 4 unknown
+            CreatePen(PS_SOLID, 2, RGB(124, 126, 134)), // 5 dead
+            CreatePen(PS_SOLID, 2, RGB(74, 220, 156)),  // 6 friend / teammate
         };
-        HPEN outline_pen = CreatePen(PS_SOLID, 4, RGB(12, 6, 16));
-        HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(120, 70, 160));
+        HPEN outline_pen = CreatePen(PS_SOLID, 4, RGB(10, 9, 14));
+        HPEN guide_pen = CreatePen(PS_SOLID, 1, RGB(96, 74, 124));
+        HPEN skeleton_back_pen = CreatePen(PS_SOLID, 3, RGB(10, 9, 14));
+        // Two helpers instead of more pens: GDI objects are created once per
+        // frame here, so the only way to get a second accent colour for free is
+        // to blend the role colour towards the panel.
+        const auto dim = [](COLORREF colour, float factor) {
+          return RGB(static_cast<int>(GetRValue(colour) * factor),
+                     static_cast<int>(GetGValue(colour) * factor),
+                     static_cast<int>(GetBValue(colour) * factor));
+        };
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
           if (e.self_player && g_ctx->hide_self) continue;
@@ -5678,71 +5694,116 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
               }
             }
             SelectObject(dc, oldbrush);
+            // A hairline three pixels inside the brackets, only on boxes tall
+            // enough to carry it: the frame then reads as a drawn frame instead
+            // of four floating strokes, and at long range it is simply omitted.
+            if (g_ctx->box_corners && hgt >= 84.0f) {
+              SelectObject(dc, guide_pen);
+              HGDIOBJ inner_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+              Rectangle(dc, left + 3, top + 3, right - 3, bottom - 3);
+              SelectObject(dc, inner_brush);
+            }
           }
           if (g_ctx->show_armor && e.armor) {
             // A steel shield on the shoulder reads faster than the word "ARM" did
-            // at the end of a long label, and needs no room in the text.
-            const int shield_x = right + 5, shield_y = top;
+            // at the end of a long label, and needs no room in the text. Outlined
+            // in the panel colour so it keeps its shape against a bright wall,
+            // and slightly inset from the bracket so the two do not merge.
+            const int shield_x = right + 6, shield_y = top + 3;
             POINT shield[5] = {{shield_x, shield_y},
                                {shield_x + 9, shield_y},
                                {shield_x + 9, shield_y + 7},
                                {shield_x + 4, shield_y + 12},
                                {shield_x, shield_y + 7}};
-            HBRUSH plate = CreateSolidBrush(RGB(122, 178, 236));
+            HBRUSH plate = CreateSolidBrush(RGB(126, 180, 238));
+            HPEN plate_edge = CreatePen(PS_SOLID, 1, RGB(10, 9, 14));
             HGDIOBJ old_brush = SelectObject(dc, plate);
+            HGDIOBJ old_pen = SelectObject(dc, plate_edge);
             Polygon(dc, shield, 5);
             SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
             DeleteObject(plate);
+            DeleteObject(plate_edge);
           }
           if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
             // Magazine-style segmented bar: 3 px lit, 1 px gap. A solid block
             // tells the same number but reads as a progress bar from a desktop
             // app, not as something that belongs in this game.
-            const int bar_x = left - 9;
-            RECT frame{bar_x, top, bar_x + 6, bottom};
-            HBRUSH frame_brush = CreateSolidBrush(RGB(8, 6, 10));
+            const int bar_x = left - 10;
+            RECT frame{bar_x - 1, top - 1, bar_x + 5, bottom + 1};
+            HBRUSH frame_brush = CreateSolidBrush(RGB(10, 9, 13));
             FillRect(dc, &frame, frame_brush);
             DeleteObject(frame_brush);
+            // Hairline frame around the track: without it the bar is a floating
+            // coloured strip, with it the bar belongs to the box.
+            SelectObject(dc, guide_pen);
+            HGDIOBJ bar_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+            Rectangle(dc, bar_x - 1, top - 1, bar_x + 5, bottom + 1);
+            SelectObject(dc, bar_brush);
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
-            const COLORREF fill_col = frac > 0.55f ? RGB(84, 236, 120)
-                                     : frac > 0.25f ? RGB(255, 202, 64)
-                                                    : RGB(255, 78, 78);
+            const COLORREF fill_col = frac > 0.6f ? RGB(98, 224, 132)
+                                     : frac > 0.3f ? RGB(240, 196, 84)
+                                                   : RGB(238, 88, 88);
             HBRUSH fill_brush = CreateSolidBrush(fill_col);
             const int filled = static_cast<int>((bottom - top) * frac);
-            for (int y = bottom - 1; y > bottom - 1 - filled; y -= 4) {
-              RECT seg{bar_x + 1, y - 2, bar_x + 5, y + 1};
+            for (int y = bottom - 2; y > bottom - 2 - filled; y -= 4) {
+              RECT seg{bar_x, y - 2, bar_x + 4, y + 1};
               if (seg.top < top) seg.top = top;
               FillRect(dc, &seg, fill_brush);
             }
             DeleteObject(fill_brush);
           }
-          if (g_ctx->show_armor && e.armor) {
-            const int armour_x = left - 13;
-            RECT plate{armour_x, top, armour_x + 3, bottom};
-            HBRUSH plate_brush = CreateSolidBrush(RGB(96, 168, 234));
-            FillRect(dc, &plate, plate_brush);
-            DeleteObject(plate_brush);
-          }
           // Real skeleton: the game's own Transform hierarchy, forward-kinematics
           // to world space and projected with the same camera as the box. Every
           // segment is a parent -> child link, so it is the actual body, not a
           // drawing of one.
-          if (g_ctx->show_skeleton && e.skel_count > 1) {
-            SelectObject(dc, guide_pen);
-            for (int j = 0; j < e.skel_count; ++j) {
-              const int parent = e.skel_parent[j];
-              if (parent < 0 || parent >= e.skel_count) continue;
-              MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
-                       static_cast<int>(e.skel_y[parent]), nullptr);
-              LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
-            }
-            for (int j = 0; j < e.skel_count; ++j) {
-              if (e.skel_parent[j] == -2) continue;  // finger/prop: no dot
-              RECT joint{static_cast<int>(e.skel_x[j]) - 1, static_cast<int>(e.skel_y[j]) - 1,
-                         static_cast<int>(e.skel_x[j]) + 1, static_cast<int>(e.skel_y[j]) + 1};
-              HBRUSH jb = CreateSolidBrush(col);
-              FillRect(dc, &joint, jb);
-              DeleteObject(jb);
+          if (g_ctx->show_skeleton) {
+            // Fourteen points, one per body part, joined the way a body is
+            // joined. The game's own hierarchy has well over a hundred joints
+            // including fingers and props; drawing it was a cloud of dots on the
+            // torso and the owner asked for the least that still reads as a
+            // pose. The hierarchy is still the fallback for a body whose parts
+            // did not classify (loot pose, half-spawned ragdoll).
+            static const int kPartLinks[][2] = {
+                {kPartHead, kPartNeck},       {kPartNeck, kPartChest},
+                {kPartChest, kPartPelvis},    {kPartChest, kPartShoulderL},
+                {kPartShoulderL, kPartElbowL}, {kPartElbowL, kPartHandL},
+                {kPartChest, kPartShoulderR}, {kPartShoulderR, kPartElbowR},
+                {kPartElbowR, kPartHandR},    {kPartPelvis, kPartKneeL},
+                {kPartKneeL, kPartFootL},     {kPartPelvis, kPartKneeR},
+                {kPartKneeR, kPartFootR}};
+            if (e.part_count >= 6) {
+              for (int pass = 0; pass < 2; ++pass) {
+                SelectObject(dc, pass == 0 ? skeleton_back_pen : role_pens[slot]);
+                for (const auto& link : kPartLinks) {
+                  const int a = link[0], b = link[1];
+                  if (!e.part_ok[a] || !e.part_ok[b]) continue;
+                  MoveToEx(dc, static_cast<int>(e.part_x[a]), static_cast<int>(e.part_y[a]),
+                           nullptr);
+                  LineTo(dc, static_cast<int>(e.part_x[b]), static_cast<int>(e.part_y[b]));
+                }
+              }
+              HBRUSH joint_brush = CreateSolidBrush(col);
+              for (int part = 0; part < kAimPartCount; ++part) {
+                if (!e.part_ok[part]) continue;
+                RECT joint{static_cast<int>(e.part_x[part]) - 1,
+                           static_cast<int>(e.part_y[part]) - 1,
+                           static_cast<int>(e.part_x[part]) + 1,
+                           static_cast<int>(e.part_y[part]) + 1};
+                FillRect(dc, &joint, joint_brush);
+              }
+              DeleteObject(joint_brush);
+            } else if (e.skel_count > 1) {
+              for (int pass = 0; pass < 2; ++pass) {
+                SelectObject(dc, pass == 0 ? skeleton_back_pen : role_pens[slot]);
+                for (int j = 0; j < e.skel_count; ++j) {
+                  const int parent = e.skel_parent[j];
+                  if (parent < 0 || parent >= e.skel_count) continue;
+                  MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
+                           static_cast<int>(e.skel_y[parent]), nullptr);
+                  LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
+                }
+              }
             }
           }
           if (g_ctx->show_text) {
@@ -5752,46 +5813,68 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // next player's box.
             std::wstring headline = e.nickname;
             if (headline.empty()) headline = L"#" + std::to_wstring(e.id);
-            if (e.friend_of_mine && g_ctx->friend_colors) headline += L"  TEAM";
+            if (e.friend_of_mine && g_ctx->friend_colors) headline += L"  \u00B7  TEAM";
             std::wstring meta;
+            // A single middot between facts instead of the four spaces the old
+            // label used: the line now reads as a set of fields rather than one
+            // run-on string, and it stays narrow enough to fit over the box.
+            const auto push_field = [&meta](const std::wstring& field) {
+              if (field.empty()) return;
+              if (!meta.empty()) meta += L"  \u00B7  ";
+              meta += field;
+            };
             if (g_ctx->show_roles && e.role >= 0 && e.role < kRoleCount) {
+              std::wstring role_name;
               for (const char* ch = kRoleNames[e.role]; *ch; ++ch)
-                meta.push_back(static_cast<wchar_t>(*ch));
+                role_name.push_back(static_cast<wchar_t>(*ch));
+              push_field(role_name);
             }
-            if (!meta.empty()) meta += L"   ";
-            meta += std::to_wstring(static_cast<int>(std::lround(e.dist))) + L" m";
-            if (!e.weapon.empty()) { meta += L"   "; meta += e.weapon; }
-            if (e.in_vehicle) meta += L"   CAR";
-            if (g_ctx->show_hp && e.hp >= 0) {
-              meta += L"   HP " + std::to_wstring(e.hp);
-              if (e.maxhp > 0) meta += L"/" + std::to_wstring(e.maxhp);
+            push_field(std::to_wstring(static_cast<int>(std::lround(e.dist))) + L"m");
+            push_field(e.weapon);
+            if (e.in_vehicle) push_field(L"CAR");
+            if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
+              const int pct = std::clamp(
+                  static_cast<int>(std::lround(100.0f * static_cast<float>(e.hp) /
+                                               static_cast<float>(e.maxhp))),
+                  0, 100);
+              push_field(L"HP " + std::to_wstring(pct) + L"%");
+            } else if (g_ctx->show_hp && e.hp >= 0) {
+              push_field(L"HP " + std::to_wstring(e.hp));
             }
             SIZE head_size{}, meta_size{};
             SelectObject(dc, overlay_esp_font());
             GetTextExtentPoint32W(dc, headline.c_str(), static_cast<int>(headline.size()), &head_size);
             SelectObject(dc, overlay_small_font());
             GetTextExtentPoint32W(dc, meta.c_str(), static_cast<int>(meta.size()), &meta_size);
-            const int chip_w = std::max<int>(head_size.cx, meta_size.cx) + 12;
-            const int chip_h = head_size.cy + meta_size.cy + 4;
+            // Text is left aligned inside the chip and the chip is centred on
+            // the box: centred text of two different lengths looked ragged, and
+            // the accent rail on the left edge needs a fixed gutter anyway.
+            const int chip_pad = 9;
+            const int chip_w = std::max<int>(head_size.cx, meta_size.cx) + chip_pad + 7;
+            const int chip_h = head_size.cy + meta_size.cy + 7;
             const int chip_x = static_cast<int>(cx) - chip_w / 2;
-            const int chip_y = top - 6 - chip_h;
-            HBRUSH chip_brush = CreateSolidBrush(RGB(9, 7, 12));
-            HPEN chip_pen = CreatePen(PS_SOLID, 1, col);
+            const int chip_y = top - 7 - chip_h;
+            HBRUSH chip_brush = CreateSolidBrush(RGB(13, 12, 17));
+            HPEN chip_pen = CreatePen(PS_SOLID, 1, dim(col, 0.55f));
             HGDIOBJ old_chip_brush = SelectObject(dc, chip_brush);
             HGDIOBJ old_chip_pen = SelectObject(dc, chip_pen);
             SetBkMode(dc, TRANSPARENT);
-            RoundRect(dc, chip_x, chip_y, chip_x + chip_w, chip_y + chip_h, 8, 8);
+            RoundRect(dc, chip_x, chip_y, chip_x + chip_w, chip_y + chip_h, 9, 9);
             SelectObject(dc, old_chip_brush);
             SelectObject(dc, old_chip_pen);
             DeleteObject(chip_brush);
             DeleteObject(chip_pen);
-            SetTextColor(dc, col);
+            RECT rail{chip_x + 3, chip_y + 4, chip_x + 5, chip_y + chip_h - 4};
+            HBRUSH rail_brush = CreateSolidBrush(col);
+            FillRect(dc, &rail, rail_brush);
+            DeleteObject(rail_brush);
+            SetTextColor(dc, RGB(240, 242, 248));
             SelectObject(dc, overlay_esp_font());
-            TextOutW(dc, static_cast<int>(cx) - head_size.cx / 2, chip_y + 1,
+            TextOutW(dc, chip_x + chip_pad, chip_y + 3,
                      headline.c_str(), static_cast<int>(headline.size()));
-            SetTextColor(dc, RGB(206, 212, 226));
+            SetTextColor(dc, dim(col, 0.85f));
             SelectObject(dc, overlay_small_font());
-            TextOutW(dc, static_cast<int>(cx) - meta_size.cx / 2, chip_y + head_size.cy + 1,
+            TextOutW(dc, chip_x + chip_pad, chip_y + head_size.cy + 4,
                      meta.c_str(), static_cast<int>(meta.size()));
           }
         }
@@ -5903,12 +5986,26 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           SelectObject(dc, oldbrush);
         }
         if (g_ctx->aim) {
-          SelectObject(dc, thin);
-          HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          // Four short brackets instead of a full circle: a thin ring around the
+          // whole screen centre looks like a debug overlay, brackets look like a
+          // sight. A three pixel dot marks the exact aim point in the middle.
           const int cx = g_ctx->width / 2, cy = g_ctx->height / 2;
-          const int radius = static_cast<int>(g_ctx->aim_fov);
-          Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
-          SelectObject(dc, oldbrush);
+          const int radius = std::max(static_cast<int>(g_ctx->aim_fov), 10);
+          const int arm = std::clamp(radius / 5, 4, 14);
+          SelectObject(dc, thin);
+          for (int sy = -1; sy <= 1; sy += 2) {
+            for (int sx = -1; sx <= 1; sx += 2) {
+              const int x = cx + sx * radius, y = cy + sy * radius;
+              MoveToEx(dc, x, y, nullptr);
+              LineTo(dc, x - sx * arm, y);
+              MoveToEx(dc, x, y, nullptr);
+              LineTo(dc, x, y - sy * arm);
+            }
+          }
+          RECT centre{cx - 1, cy - 1, cx + 2, cy + 2};
+          HBRUSH centre_brush = CreateSolidBrush(RGB(236, 238, 244));
+          FillRect(dc, &centre, centre_brush);
+          DeleteObject(centre_brush);
         }
         if (g_ctx->show_big_map || g_ctx->big_map_open) draw_big_map(dc, *g_ctx);
         if (g_ctx->show_radar) {
@@ -5918,10 +6015,14 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           const int cx = g_ctx->radar_x > 0 ? g_ctx->radar_x
                                             : g_ctx->width - radius - 18;
           const int cy = g_ctx->radar_y > 0 ? g_ctx->radar_y : radius + 18;
-          HBRUSH back = CreateSolidBrush(RGB(14, 8, 22));
+          // The radar was the most "painted in a template" part of the screen:
+          // a saturated purple disc with brighter purple rings. Neutral slate
+          // with one soft accent reads as instrumentation, and stops competing
+          // with the role colours of the blips inside it.
+          HBRUSH back = CreateSolidBrush(RGB(12, 13, 18));
           HGDIOBJ oldbrush = SelectObject(dc, back);
-          HPEN rim = CreatePen(PS_SOLID, 2, RGB(150, 96, 210));
-          HPEN grid = CreatePen(PS_SOLID, 1, RGB(74, 44, 104));
+          HPEN rim = CreatePen(PS_SOLID, 2, RGB(92, 100, 122));
+          HPEN grid = CreatePen(PS_SOLID, 1, RGB(44, 48, 60));
           SelectObject(dc, rim);
           Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
           SelectObject(dc, grid);
@@ -5939,7 +6040,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           {
             HGDIOBJ old_font = SelectObject(dc, overlay_small_font());
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(128, 94, 176));
+            SetTextColor(dc, RGB(126, 134, 152));
             for (int ring = 1; ring <= 3; ++ring) {
               const int r = radius * ring / 4;
               char label[16];
@@ -5947,7 +6048,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             g_ctx->radar_range * static_cast<float>(ring) / 4.0f);
               TextOutA(dc, cx + 3, cy - r - 12, label, static_cast<int>(std::strlen(label)));
             }
-            SetTextColor(dc, RGB(150, 96, 210));
+            SetTextColor(dc, RGB(196, 168, 236));
             TextOutA(dc, cx - 4, cy - radius - 14, "N", 1);
             SelectObject(dc, old_font);
           }
@@ -7268,6 +7369,63 @@ static void esp_worker(Ctx* ui) {
             if (e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis])
               e.bone_count = 3;
           }
+          // The rig is re-read on a timer, and for a frame or two a body has no
+          // joints at all. The aim point used to jump to the box fallback and
+          // back on every such tick - that is the stutter the owner feels while
+          // holding a target. The last good joints are kept for 600 ms and moved
+          // with the body, so the reticle stays on the same bone.
+          {
+            struct PartLatch {
+              nzl::Vec3f world[kAimPartCount]{};
+              bool ok[kAimPartCount] = {};
+              nzl::Vec3f body{};
+              ULONGLONG at = 0;
+            };
+            static std::unordered_map<int, PartLatch> part_latches;
+            if (part_latches.size() > 128) part_latches.clear();
+            PartLatch& latch = part_latches[e.id];
+            const ULONGLONG part_now = GetTickCount64();
+            if (e.part_count >= 8) {
+              for (int part = 0; part < kAimPartCount; ++part) {
+                latch.ok[part] = e.part_ok[part];
+                if (e.part_ok[part]) latch.world[part] = e.part_world[part];
+              }
+              latch.body = e.pos;
+              latch.at = part_now;
+            } else if (latch.at && part_now - latch.at <= 600) {
+              const nzl::Vec3f shift{e.pos.x - latch.body.x, e.pos.y - latch.body.y,
+                                     e.pos.z - latch.body.z};
+              e.part_count = 0;
+              for (int part = 0; part < kAimPartCount; ++part) {
+                if (!latch.ok[part]) continue;
+                const nzl::Vec3f world{latch.world[part].x + shift.x,
+                                       latch.world[part].y + shift.y,
+                                       latch.world[part].z + shift.z};
+                float sx = 0, sy = 0, depth = 0;
+                if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
+                e.part_world[part] = world;
+                e.part_x[part] = sx;
+                e.part_y[part] = sy;
+                e.part_ok[part] = true;
+                ++e.part_count;
+              }
+            }
+          }
+          // The three joints the rest of the overlay knows about follow the
+          // latched parts as well, so a frame restored from the latch still has
+          // a head, a chest and a pelvis to aim at.
+          if (e.part_count >= 6) {
+            for (int b = 0; b < 3; ++b) {
+              const int part = b == 0 ? kPartHead : (b == 1 ? kPartChest : kPartPelvis);
+              e.bone_ok[b] = e.part_ok[part];
+              if (!e.bone_ok[b]) continue;
+              e.bone_x[b] = e.part_x[part];
+              e.bone_y[b] = e.part_y[part];
+              e.bone_world[b] = e.part_world[part];
+            }
+            if (e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis])
+              e.bone_count = 3;
+          }
           // The box, measured instead of assumed: top is the head joint, bottom
           // is the lower of the two feet. This is what keeps a frame off the air
           // above a crouching, seated or prone body.
@@ -7319,6 +7477,29 @@ static void esp_worker(Ctx* ui) {
                 best_d2 = d2;
                 picked = part;
               }
+              // Two hands a few pixels apart would otherwise trade places on
+              // alternate frames, which reads as the reticle shivering. The part
+              // taken last frame keeps its place until the other side is clearly
+              // closer.
+              static std::unordered_map<int, int> last_part_of;
+              if (last_part_of.size() > 128) last_part_of.clear();
+              const auto remembered = last_part_of.find(e.id);
+              if (remembered != last_part_of.end() && remembered->second >= 0) {
+                const int previous = remembered->second;
+                bool in_group = false;
+                for (int k = 0; k < aim_choice.count; ++k)
+                  if (aim_choice.parts[k] == previous) in_group = true;
+                if (in_group && previous < kAimPartCount && e.part_ok[previous]) {
+                  const float dx = e.part_x[previous] - cross_x;
+                  const float dy = e.part_y[previous] - cross_y;
+                  const float previous_d2 = dx * dx + dy * dy;
+                  if (previous_d2 <= best_d2 * 1.35f + 16.0f) {
+                    picked = previous;
+                    best_d2 = previous_d2;
+                  }
+                }
+              }
+              last_part_of[e.id] = picked;
             }
             if (picked < 0 && e.point_count > 0) {
               // No rig: fall back to the three box fractions, so a body whose
@@ -7599,6 +7780,32 @@ static void esp_worker(Ctx* ui) {
                      "weapon=%zu armor=%zu\n",
                      work.lobby_slots, work.lobby.size(), positioned, named, roles,
                      weapons, armors);
+            // Money lives behind BattleEntitiesModel+0xC0 (DirtyCashModel, named
+            // in two separate graphs of probe run 32). That class is not in the
+            // dump we have, so this prints the pointer and the first words of the
+            // object as low/high int pairs: the next report then says whether it
+            // holds a plain int, a dictionary, or per-entity entries, the same way
+            // the camera quaternion was pinned down.
+            if (nzl::plausible_ptr(work.chain.battle_entities)) {
+              const auto cash_model = work.mem->ptr(work.chain.battle_entities + 0xC0);
+              if (cash_model && nzl::plausible_ptr(*cash_model)) {
+                uint64_t words[8]{};
+                if (work.mem->read(*cash_model + 0x10, words, sizeof(words))) {
+                  std::string dump;
+                  for (uint64_t word : words) {
+                    int32_t low = 0, high = 0;
+                    std::memcpy(&low, &word, sizeof(low));
+                    std::memcpy(&high, reinterpret_cast<const char*>(&word) + 4, sizeof(high));
+                    char piece[28];
+                    std::snprintf(piece, sizeof(piece), " %d/%d", low, high);
+                    if (dump.size() + std::strlen(piece) > 140) break;
+                    dump += piece;
+                  }
+                  log_line("[cash] model=0x%llX dwords:%s\n",
+                           static_cast<unsigned long long>(*cash_model), dump.c_str());
+                }
+              }
+            }
             // Who is who, straight from the two dictionaries. This is the answer
             // to "names are not the right ones": either the slot id does not
             // match the body id, or the body never found its slot and is showing
@@ -7702,6 +7909,23 @@ static void esp_worker(Ctx* ui) {
         }
       }
       const bool have_axis = (axis_x * axis_x + axis_z * axis_z) > 0.5f;
+      (void)have_axis;
+      // Box width, measured. box_valid had no writer left for players once the
+      // old shoulder-line pass went away, so every [geom] line printed width=0.0
+      // and the drawn frame always took the constant fraction of its height. The
+      // two projected shoulder joints are the same measurement from parts that
+      // do resolve; the paint code still centres the frame on the head and
+      // clamps it to human proportions.
+      for (auto& e : work.render) {
+        e.box_valid = false;
+        if (!e.on_screen || e.self_player) continue;
+        if (!(e.part_ok[kPartShoulderL] && e.part_ok[kPartShoulderR])) continue;
+        const float sx_l = e.part_x[kPartShoulderL], sx_r = e.part_x[kPartShoulderR];
+        if (std::fabs(sx_r - sx_l) < 3.0f) continue;
+        e.lx = std::min(sx_l, sx_r);
+        e.rx = std::max(sx_l, sx_r);
+        e.box_valid = true;
+      }
       const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 300.0f) / 1000.0f;
       // The aim point itself was chosen in the render pass, from the body's own
       // joints. The only thing left here is the lead: it is applied to that
@@ -8040,6 +8264,11 @@ static void esp_worker(Ctx* ui) {
             // of sliding through the old target.
             const float want_x = target_ax + jitter_x;
             const float want_y = target_ay + jitter_y;
+            // Measured before the filter stores its own timestamp: the old code
+            // read it after, so every tick looked one millisecond long and the
+            // speed cap below was always at its floor.
+            const float tick_ms =
+                std::clamp(static_cast<float>(aim_now - aim_state.last_move), 1.0f, 50.0f);
             if (!aim_state.have_aim) {
               aim_state.aim_x = want_x;
               aim_state.aim_y = want_y;
@@ -8048,21 +8277,29 @@ static void esp_worker(Ctx* ui) {
             } else {
               // Time-based filter: at 60 Hz this is a 0.45 weight on the new
               // sample; a dropped frame does not make the aim jump twice as far.
-              const float dt = std::clamp(static_cast<float>(aim_now - aim_state.last_move), 1.0f, 50.0f);
               aim_state.last_move = aim_now;
-              const float k = std::clamp(dt / 22.0f, 0.15f, 0.85f);
+              const float k = std::clamp(tick_ms / 22.0f, 0.15f, 0.85f);
               aim_state.aim_x += (want_x - aim_state.aim_x) * k;
               aim_state.aim_y += (want_y - aim_state.aim_y) * k;
             }
-            const float smooth = std::max(work.aim_smooth, 1.0f);
+            // Two, not one: with a smoothing of 1 the crosshair takes the whole
+            // error in one tick and then overshoots back by a pixel or two on the
+            // next, which is a shiver rather than a track. The menu still allows
+            // 1, but the filter keeps a floor under it.
+            const float smooth = std::max(work.aim_smooth, 2.0f);
             const float err_x = aim_state.aim_x - cx;
             const float err_y = aim_state.aim_y - cy;
             // Dead zone: inside two pixels the crosshair is already on the bone.
             // Without it every tiny residual produced a one-pixel twitch.
             const float dead_zone = 2.0f;
+            // Pixels per tick are capped relative to the tick length: 28 px per
+            // 8 ms is 3500 px/s, fast enough to catch a crossing target and slow
+            // enough that a re-read of the skeleton cannot throw the reticle
+            // across the screen.
+            const float max_step = std::clamp(28.0f * tick_ms / 8.0f, 12.0f, 140.0f);
             float step_x = 0.0f, step_y = 0.0f;
-            if (std::fabs(err_x) > dead_zone) step_x = std::clamp(err_x / smooth, -240.0f, 240.0f);
-            if (std::fabs(err_y) > dead_zone) step_y = std::clamp(err_y / smooth, -240.0f, 240.0f);
+            if (std::fabs(err_x) > dead_zone) step_x = std::clamp(err_x / smooth, -max_step, max_step);
+            if (std::fabs(err_y) > dead_zone) step_y = std::clamp(err_y / smooth, -max_step, max_step);
             aim_state.carry_x += step_x;
             aim_state.carry_y += step_y;
             INPUT in{};
@@ -8083,13 +8320,14 @@ static void esp_worker(Ctx* ui) {
                 aim_log_last = aim_now;
                 log_line("[aim] target=%d%s want=(%.0f,%.0f) chase=(%.0f,%.0f) "
                          "cross=(%.0f,%.0f) err=(%.1f,%.1f) step=(%ld,%ld) smooth=%.1f "
-                         "parts=%d pick=%s\n",
+                         "cap=%.0f parts=%d pick=%s\n",
                          target_id, target ? "" : " (car)", static_cast<double>(want_x),
                          static_cast<double>(want_y), static_cast<double>(aim_state.aim_x),
                          static_cast<double>(aim_state.aim_y), static_cast<double>(cx),
                          static_cast<double>(cy), static_cast<double>(err_x),
                          static_cast<double>(err_y), static_cast<long>(in.mi.dx),
                          static_cast<long>(in.mi.dy), static_cast<double>(smooth),
+                         static_cast<double>(max_step),
                          target ? static_cast<int>(target->part_count) : 0,
                          (target && target->point_pick >= 0 &&
                           target->point_pick < kAimPartCount)

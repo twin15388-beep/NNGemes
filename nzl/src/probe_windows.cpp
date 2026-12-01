@@ -2215,6 +2215,51 @@ int main(int argc, char** argv) {
           logf("[lootid] printed %d entries\n", printed);
         }
 
+        // 1c) Money: BattleEntitiesModel+0xC0 is DirtyCashModel. Two separate
+        // graphs in probe run 32 name it at that offset, and a class-name search
+        // for money/wallet/balance finds nothing at all - the value lives behind
+        // this pointer, not in a named model. The dump we have does not describe
+        // DirtyCashModel's own fields, so this prints what the object holds and,
+        // for every dictionary inside it, the raw dword stream of the first
+        // entries. Il2Cpp packs Entry<TKey,TValue> as {hash, key, value}, so an
+        // entity id (~182000) sitting next to a cash amount can be read straight
+        // off that stream without trusting a specific stride.
+        if (nzl::plausible_ptr(live_chain.battle_entities)) {
+          const auto cash_model = mem.ptr(live_chain.battle_entities + 0xC0);
+          if (cash_model && nzl::plausible_ptr(*cash_model)) {
+            logf("[cash] DirtyCashModel 0x%llX (BattleEntitiesModel+0xC0)\n",
+                 static_cast<unsigned long long>(*cash_model));
+            raw_fields("dirty cash", *cash_model);
+            walk("DirtyCashModel", *cash_model);
+            for (uint32_t field = 0x10; field < 0x90; field += 8) {
+              const auto pointer = mem.ptr(*cash_model + field);
+              if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+              const auto table = nzl::read_dict(mem, *pointer, offsets);
+              if (!table) continue;
+              logf("[cash] dictionary +0x%02X 0x%llX count=%d capacity=%u\n", field,
+                   static_cast<unsigned long long>(*pointer), static_cast<int>(table->count),
+                   static_cast<unsigned>(table->array_length));
+              const uint64_t data = table->entries + offsets.array_data;
+              int32_t words[160]{};
+              const uint32_t want = std::min<uint32_t>(table->array_length * 4u, 160u);
+              if (!want || !mem.read(data, words, static_cast<size_t>(want) * sizeof(int32_t))) {
+                logf("[cash]   entries unreadable at 0x%llX\n",
+                     static_cast<unsigned long long>(data));
+                continue;
+              }
+              for (uint32_t i = 0; i < want; i += 8) {
+                logf("[cash]   +0x%03X:", static_cast<unsigned>(i * 4u));
+                const uint32_t stop = std::min<uint32_t>(i + 8u, want);
+                for (uint32_t j = i; j < stop; ++j) logf(" %d", static_cast<int>(words[j]));
+                logf("\n");
+              }
+            }
+          } else {
+            logf("[cash] BattleEntitiesModel+0xC0 is not a valid pointer (0x%llX)\n",
+                 static_cast<unsigned long long>(nzl::plausible_ptr(*cash_model) ? *cash_model : 0));
+          }
+        }
+
         // 2) Players: the character model carries role, health and the nickname.
         if (nzl::plausible_ptr(live_chain.dict)) {
           const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);
