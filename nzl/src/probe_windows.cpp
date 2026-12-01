@@ -2302,6 +2302,26 @@ int main(int argc, char** argv) {
           }
         }
 
+        // 1d) The other models that can hold money, an inventory or the player's
+        // own state. DirtyCashModel turned out to be a presentation model with no
+        // wallet in it, so this dumps the four siblings that could have one:
+        // PlayerBattleModel (+0x18), InventoryModels (+0x20), SettlementModel
+        // (+0x38) and PlayerEntityModel (+0xD0). Each is printed raw and walked,
+        // which shows its child classes and every small int they hold.
+        if (nzl::plausible_ptr(live_chain.battle_entities)) {
+          const uint32_t models[] = {0x18, 0x20, 0x38, 0xD0};
+          const char* const labels[] = {"PlayerBattleModel", "InventoryModels",
+                                        "SettlementModel", "PlayerEntityModel"};
+          for (int i = 0; i < 4; ++i) {
+            const auto pointer = mem.ptr(live_chain.battle_entities + models[i]);
+            if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
+            logf("[model] +0x%02X %s 0x%llX\n", models[i], labels[i],
+                 static_cast<unsigned long long>(*pointer));
+            raw_fields(labels[i], *pointer);
+            walk(labels[i], *pointer);
+          }
+        }
+
         // 2) Players: the character model carries role, health and the nickname.
         if (nzl::plausible_ptr(live_chain.dict)) {
           const auto roster = nzl::read_dict(mem, live_chain.dict, offsets);

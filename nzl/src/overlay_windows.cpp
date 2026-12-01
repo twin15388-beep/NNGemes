@@ -107,6 +107,25 @@ static bool klass_name_is(const nzl::IMemory& m, uint64_t klass,
   auto name = read_klass_name(m, klass, name_offset);
   return name && *name == want;
 }
+// The class name of an object, or an empty string, through the same per-class
+// cache object_klass_name_is uses. Needed because an exact match is the wrong
+// test for the weapon models: a decorated or trimmed name ("...ItemInHandsModel")
+// made the scan skip the model entirely and report empty hands for ever.
+static std::string class_name_of(const nzl::IMemory& m, uint64_t object,
+                                 uint32_t name_offset,
+                                 std::unordered_map<uint64_t, std::string>* cache) {
+  if (!nzl::plausible_ptr(object)) return {};
+  auto klass = m.ptr(object);
+  if (!klass || !nzl::plausible_ptr(*klass)) return {};
+  if (cache) {
+    const auto found = cache->find(*klass);
+    if (found != cache->end()) return found->second;
+  }
+  auto name = read_klass_name(m, *klass, name_offset);
+  if (!name) return {};
+  if (cache && cache->size() < 4096) cache->emplace(*klass, *name);
+  return *name;
+}
 static bool object_klass_name_is(
     const nzl::IMemory& m, uint64_t object, uint32_t name_offset,
     const char* want,
@@ -1703,7 +1722,20 @@ static bool read_block(Ctx& c, uint64_t addr, void* out, uint32_t size) {
   return NaBatchRead(c.pid, &item, 1, out, size) != 0;
 }
 static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
-  if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
+  // The gate used to be nickname_offsets_configured, which has nothing to do
+  // with the weapon models: if any one of the five nickname slot offsets was
+  // missing, the whole weapon and role-name pass returned here without a word -
+  // the ESP showed empty hands and the log explained nothing. This scan needs the
+  // profile and the Il2Cpp class-name offset, nothing else.
+  if (!c.mem || !c.off.profile_configured || !c.off.il2cpp_class_name) {
+    static bool reported = false;
+    if (!reported) {
+      reported = true;
+      log_line("[weapon] scan disabled: mem=%d profile=%d class_name=0x%X\n",
+               c.mem ? 1 : 0, c.off.profile_configured ? 1 : 0, c.off.il2cpp_class_name);
+    }
+    return;
+  }
   // This is the single most expensive scan in the overlay: two model roots, up
   // to thirty children each, thirty fields per child - a couple of thousand
   // driver reads per player. Walking the whole lobby in one pass is what made
@@ -1737,51 +1769,57 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
         continue;
       }
     }
-    // Two places to look: ItemInHandsModel (what the hands hold right now) and
-    // WeaponModel (the character's own weapon component). Item ids in this build
-    // look like "lockpick_1" / "fukurou_spark_8" and sit one level below either
-    // model, which is why a single-level scan found nothing at all.
+    // Where to look: ItemInHandsModel (what the hands hold right now) and
+    // WeaponModel (the character's own weapon component). Probe run 33 shows the
+    // id is NOT one level down: ItemInHandsModel -> +0x10 EquipItemModel -> the
+    // description object whose +0x10 is the string. The old scan stopped after
+    // one level, which is why "he holds a gun and the label is empty" could
+    // happen while the data was there. This walks three levels with a node cap.
     std::vector<uint64_t> roots;
     const uint32_t offsets[] = {kItemInHandsOffset, kWeaponModelOffset};
-    const char* const classes[] = {"ItemInHandsModel", "WeaponModel"};
+    const char* const classes[] = {"ItemInHands", "WeaponModel"};
     for (int i = 0; i < 2; ++i) {
       const uint32_t offset = offsets[i];
       if (e.character > UINT64_MAX - offset) continue;
       const auto pointer = c.mem->ptr(e.character + offset);
       if (!pointer || !nzl::plausible_ptr(*pointer)) continue;
-      if (!object_klass_name_is(*c.mem, *pointer, c.off.il2cpp_class_name, classes[i],
-                                &c.class_name_cache))
-        continue;
+      const std::string name = class_name_of(*c.mem, *pointer, c.off.il2cpp_class_name,
+                                             &c.class_name_cache);
+      if (name.find(classes[i]) == std::string::npos) continue;
       roots.push_back(*pointer);
     }
     diag_roots += roots.size();
+    struct ModelNode { uint64_t address; uint8_t depth; };
+    std::vector<ModelNode> queue;
+    for (uint64_t root : roots) queue.push_back({root, 0});
+    std::vector<uint64_t> seen;
+    seen.reserve(32);
     std::wstring best;
     std::vector<uint8_t> block(0x100);
-    auto consider = [&](uint64_t object) {
-      if (object > UINT64_MAX - 0x10 - block.size()) return;
-      if (!read_block(c, object + 0x10, block.data(),
-                      static_cast<uint32_t>(block.size())))
-        return;
-      for (uint32_t field = 0; field + 8 <= block.size(); field += 8) {
+    int scanned = 0;
+    for (size_t index = 0; index < queue.size() && scanned < 18 && best.empty(); ++index) {
+      const ModelNode node = queue[index];
+      bool known = false;
+      for (uint64_t address : seen)
+        if (address == node.address) { known = true; break; }
+      if (known) continue;
+      seen.push_back(node.address);
+      ++scanned;
+      // Deeper nodes get a smaller block: their fields are the ones that hold the
+      // description, and every pointer is a class-name read either way.
+      const uint32_t span = node.depth == 0 ? 0x100u : (node.depth == 1 ? 0x80u : 0x40u);
+      if (node.address > UINT64_MAX - 0x10 - span) continue;
+      if (!read_block(c, node.address + 0x10, block.data(), span)) continue;
+      for (uint32_t field = 0; field + 8 <= span; field += 8) {
         uint64_t pointer = 0;
         std::memcpy(&pointer, block.data() + field, sizeof(pointer));
         if (!nzl::plausible_ptr(pointer)) continue;
         const auto text = read_system_string(*c.mem, pointer, c.off);
-        if (!text || !weapon_text_ok(*text)) continue;
-        if (text->size() >= best.size()) best = *text;
-      }
-    };
-    for (uint64_t root : roots) {
-      if (!best.empty()) break;
-      consider(root);
-      if (root <= UINT64_MAX - 0x10 - block.size() &&
-          read_block(c, root + 0x10, block.data(), static_cast<uint32_t>(block.size()))) {
-        for (uint32_t field = 0; field + 8 <= block.size() && best.empty(); field += 8) {
-          uint64_t child = 0;
-          std::memcpy(&child, block.data() + field, sizeof(child));
-          if (!nzl::plausible_ptr(child)) continue;
-          consider(child);
+        if (text && weapon_text_ok(*text)) {
+          if (text->size() >= best.size()) best = *text;
+          continue;
         }
+        if (node.depth < 2 && queue.size() < 40) queue.push_back({pointer, static_cast<uint8_t>(node.depth + 1)});
       }
     }
     e.weapon = best;
@@ -2167,7 +2205,11 @@ static SelfPlayer read_self_player(Ctx& c) {
   return self_info;
 }
 static void refresh_role_text(Ctx& c, PlayerCache& cache) {
-  if (!c.mem || !c.off.profile_configured || !c.off.nickname_offsets_configured) return;
+  // Same copy-paste gate as the weapon scan: this pass reads a role description
+  // and a System.String, and needs neither of the nickname slot offsets. With the
+  // old gate a missing nickname offset silenced the role names completely, which
+  // is why every [core] line printed role=1("").
+  if (!c.mem || !c.off.profile_configured || !c.off.il2cpp_class_name) return;
   for (auto& e : cache.entries) {
     if (e.role >= 0 || e.role_text_state != 0 || !nzl::plausible_ptr(e.role_desc)) continue;
     e.role_text_state = 1;
@@ -2183,6 +2225,7 @@ static void refresh_role_text(Ctx& c, PlayerCache& cache) {
         e.role_text = role;
         e.role_text_state = 2;
         e.role = role;  // the validated enum is unknown; this one is measured
+        std::snprintf(e.role_name, sizeof(e.role_name), "%s", kRoleNames[role]);
         continue;
       }
       if (name_hint.empty() && looks_like_nickname(*text)) name_hint = *text;
@@ -7815,6 +7858,16 @@ static void esp_worker(Ctx* ui) {
               if (!row.weapon.empty()) ++weapons;
               if (row.armor) ++armors;
             }
+            // Which profile features are live. A silent "the scan never ran"
+            // is what hid the weapon and role-name passes for a whole round.
+            log_line("[gates] nickname=%d class_name=0x%X primitive_value=0x%X "
+                     "item_in_hands=0x%X weapon_model=0x%X skeleton=%d cars=%d\n",
+                     work.off.nickname_offsets_configured ? 1 : 0,
+                     work.off.il2cpp_class_name, work.off.primitive_value,
+                     static_cast<unsigned>(kItemInHandsOffset),
+                     static_cast<unsigned>(kWeaponModelOffset),
+                     work.off.skeleton_offsets_configured ? 1 : 0,
+                     work.off.cars_profile_supported ? 1 : 0);
             log_line("[lobby] slots=%d rows=%zu positioned=%zu named=%zu role=%zu "
                      "weapon=%zu armor=%zu\n",
                      work.lobby_slots, work.lobby.size(), positioned, named, roles,
