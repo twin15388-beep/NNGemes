@@ -5672,6 +5672,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
       } else {
         HPEN pen = CreatePen(PS_SOLID, 2, RGB(216, 160, 255));
         HPEN thin = CreatePen(PS_SOLID, 1, RGB(177, 106, 244));
+        // Idle colour for the aim ring: present, but quiet enough to look at for an
+        // hour. It brightens to the accent colour only while the key is held.
+        HPEN ring_idle = CreatePen(PS_SOLID, 1, RGB(112, 112, 126));
         HGDIOBJ oldpen = SelectObject(dc, pen); HGDIOBJ oldfont = SelectObject(dc, overlay_esp_font());
         // The debug block is opt-in: only the menu (or the toggle) brings it back.
         if (g_ctx->show_status || g_ctx->menu) {
@@ -5708,19 +5711,24 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // seven players at sixty frames a second is thirteen thousand objects a
         // second, and the paint lag in the run-16 log (78-105 ms) is what that
         // costs. Nothing below creates a GDI object inside the loop any more.
+        // One hairline pen per role: the frame and the skeleton are drawn one pixel
+        // wide now, over a dark underlay. Two-pixel coloured frames on a dark
+        // shadow read as clip art, which is most of what "the visuals look
+        // generated" meant.
         HBRUSH role_fill[7];
-        HPEN chip_pens[7];
+        HPEN hair_pens[7];
         for (int i = 0; i < 7; ++i) {
           role_fill[i] = CreateSolidBrush(role_slot_color(i));
-          chip_pens[i] = CreatePen(PS_SOLID, 1, dim(role_slot_color(i), 0.55f));
+          hair_pens[i] = CreatePen(PS_SOLID, 1, role_slot_color(i));
         }
         HBRUSH hp_fills[3] = {CreateSolidBrush(RGB(98, 224, 132)),
                               CreateSolidBrush(RGB(240, 196, 84)),
                               CreateSolidBrush(RGB(238, 88, 88))};
-        HBRUSH panel_brush = CreateSolidBrush(RGB(10, 9, 13));
-        HBRUSH chip_brush_shared = CreateSolidBrush(RGB(13, 12, 17));
-        HBRUSH plate_brush_shared = CreateSolidBrush(RGB(126, 180, 238));
-        HPEN plate_pen_shared = CreatePen(PS_SOLID, 1, RGB(10, 9, 14));
+        // One shared dark for every track and underlay: the old pass used three
+        // slightly different near-blacks, which is why nothing on screen lined up
+        // in tone.
+        HBRUSH panel_brush = CreateSolidBrush(RGB(12, 12, 14));
+        HBRUSH armor_brush = CreateSolidBrush(RGB(198, 216, 238));
         for (auto& e : g_ctx->render) {
           if (!e.on_screen) continue;
           if (e.self_player && g_ctx->hide_self) continue;
@@ -5804,7 +5812,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             // Dark 4 px pass first: a thin bright line disappears against a
             // white wall or a sunset, which is half of "looks fake".
             for (int pass = 0; pass < 2; ++pass) {
-              SelectObject(dc, pass == 0 ? outline_pen : role_pens[slot]);
+              SelectObject(dc, pass == 0 ? outline_pen : hair_pens[slot]);
               if (g_ctx->box_corners) {
                 const int arm_x = std::max(static_cast<int>(wid * 0.35f), 3);
                 const int arm_y = std::max(static_cast<int>(hgt * 0.22f), 3);
@@ -5827,54 +5835,34 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
               }
             }
             SelectObject(dc, oldbrush);
-            // A hairline three pixels inside the brackets, only on boxes tall
-            // enough to carry it: the frame then reads as a drawn frame instead
-            // of four floating strokes, and at long range it is simply omitted.
-            if (g_ctx->box_corners && hgt >= 84.0f) {
-              SelectObject(dc, guide_pen);
-              HGDIOBJ inner_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-              Rectangle(dc, left + 3, top + 3, right - 3, bottom - 3);
-              SelectObject(dc, inner_brush);
-            }
+            // The double frame is gone. A rectangle plus a rectangle three pixels
+            // inside it was the single busiest thing on the screen and it never
+            // told the eye anything the outer frame did not.
           }
           if (g_ctx->show_armor && e.armor) {
-            // A steel shield on the shoulder reads faster than the word "ARM" did
-            // at the end of a long label, and needs no room in the text. Outlined
-            // in the panel colour so it keeps its shape against a bright wall,
-            // and slightly inset from the bracket so the two do not merge.
-            const int shield_x = right + 6, shield_y = top + 3;
-            POINT shield[5] = {{shield_x, shield_y},
-                               {shield_x + 9, shield_y},
-                               {shield_x + 9, shield_y + 7},
-                               {shield_x + 4, shield_y + 12},
-                               {shield_x, shield_y + 7}};
-            HGDIOBJ old_brush = SelectObject(dc, plate_brush_shared);
-            HGDIOBJ old_pen = SelectObject(dc, plate_pen_shared);
-            Polygon(dc, shield, 5);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
+            // Armour is the same bar as health, mirrored to the other side and
+            // filled from the bottom: two identical instruments read as one
+            // design, and the shield badge that used to sit here read as a
+            // sticker glued to the box.
+            const int bar_x = right + 5;
+            RECT track{bar_x, top, bar_x + 3, bottom};
+            FillRect(dc, &track, panel_brush);
+            const int lit_h = std::max(static_cast<int>(hgt * 0.5f), 3);
+            RECT lit{bar_x, bottom - lit_h, bar_x + 3, bottom};
+            FillRect(dc, &lit, armor_brush);
           }
           if (g_ctx->show_hp && e.hp >= 0 && e.maxhp > 0) {
             // Magazine-style segmented bar: 3 px lit, 1 px gap. A solid block
             // tells the same number but reads as a progress bar from a desktop
             // app, not as something that belongs in this game.
-            const int bar_x = left - 10;
-            RECT frame{bar_x - 1, top - 1, bar_x + 5, bottom + 1};
-            FillRect(dc, &frame, panel_brush);
-            // Hairline frame around the track: without it the bar is a floating
-            // coloured strip, with it the bar belongs to the box.
-            SelectObject(dc, guide_pen);
-            HGDIOBJ bar_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-            Rectangle(dc, bar_x - 1, top - 1, bar_x + 5, bottom + 1);
-            SelectObject(dc, bar_brush);
+            const int bar_x = left - 8;
+            RECT track{bar_x, top, bar_x + 3, bottom};
+            FillRect(dc, &track, panel_brush);
             const float frac = std::clamp(static_cast<float>(e.hp) / static_cast<float>(e.maxhp), 0.0f, 1.0f);
             HBRUSH fill_brush = hp_fills[frac > 0.6f ? 0 : (frac > 0.3f ? 1 : 2)];
-            const int filled = static_cast<int>((bottom - top) * frac);
-            for (int y = bottom - 2; y > bottom - 2 - filled; y -= 4) {
-              RECT seg{bar_x, y - 2, bar_x + 4, y + 1};
-              if (seg.top < top) seg.top = top;
-              FillRect(dc, &seg, fill_brush);
-            }
+            const int filled = std::max(static_cast<int>(hgt * frac), 1);
+            RECT lit{bar_x, bottom - filled, bar_x + 3, bottom};
+            FillRect(dc, &lit, fill_brush);
           }
           // Real skeleton: the game's own Transform hierarchy, forward-kinematics
           // to world space and projected with the same camera as the box. Every
@@ -5896,8 +5884,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 {kPartKneeL, kPartFootL},     {kPartPelvis, kPartKneeR},
                 {kPartKneeR, kPartFootR}};
             if (e.part_count >= 6) {
+              // One hairline over the dark underlay, and no joint dots. The dots
+              // were the "cloud of points" that made a body look like a debug
+              // render; the bones alone carry the pose. A circle around the head
+              // is the one thing that tells the eye at a glance which end of the
+              // figure it is looking at.
               for (int pass = 0; pass < 2; ++pass) {
-                SelectObject(dc, pass == 0 ? skeleton_back_pen : role_pens[slot]);
+                SelectObject(dc, pass == 0 ? skeleton_back_pen : hair_pens[slot]);
                 for (const auto& link : kPartLinks) {
                   const int a = link[0], b = link[1];
                   if (!e.part_ok[a] || !e.part_ok[b]) continue;
@@ -5906,13 +5899,15 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                   LineTo(dc, static_cast<int>(e.part_x[b]), static_cast<int>(e.part_y[b]));
                 }
               }
-              for (int part = 0; part < kAimPartCount; ++part) {
-                if (!e.part_ok[part]) continue;
-                RECT joint{static_cast<int>(e.part_x[part]) - 1,
-                           static_cast<int>(e.part_y[part]) - 1,
-                           static_cast<int>(e.part_x[part]) + 1,
-                           static_cast<int>(e.part_y[part]) + 1};
-                FillRect(dc, &joint, role_fill[slot]);
+              if (e.part_ok[kPartHead]) {
+                const int radius = std::clamp(static_cast<int>(wid * 0.22f), 4, 14);
+                SelectObject(dc, hair_pens[slot]);
+                HGDIOBJ head_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                Ellipse(dc, static_cast<int>(e.part_x[kPartHead]) - radius,
+                        static_cast<int>(e.part_y[kPartHead]) - radius,
+                        static_cast<int>(e.part_x[kPartHead]) + radius,
+                        static_cast<int>(e.part_y[kPartHead]) + radius);
+                SelectObject(dc, head_brush);
               }
             } else if (e.skel_count > 1) {
               SelectObject(dc, guide_pen);
@@ -5960,46 +5955,56 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             } else if (g_ctx->show_hp && e.hp >= 0) {
               push_field(L"HP " + std::to_wstring(e.hp));
             }
+            // No panel behind the text. A rounded dark pill under every name turned
+            // the screen into a list of chat bubbles; a one pixel drop shadow keeps
+            // the text readable over a white wall or a sunset without adding a
+            // single shape. The role tab to the left of the name is the only accent
+            // left, and it is two pixels wide.
             SIZE head_size{}, meta_size{};
             SelectObject(dc, overlay_esp_font());
             GetTextExtentPoint32W(dc, headline.c_str(), static_cast<int>(headline.size()), &head_size);
             SelectObject(dc, overlay_small_font());
             GetTextExtentPoint32W(dc, meta.c_str(), static_cast<int>(meta.size()), &meta_size);
-            // Text is left aligned inside the chip and the chip is centred on
-            // the box: centred text of two different lengths looked ragged, and
-            // the accent rail on the left edge needs a fixed gutter anyway.
-            const int chip_pad = 9;
-            const int chip_w = std::max<int>(head_size.cx, meta_size.cx) + chip_pad + 7;
-            const int chip_h = head_size.cy + meta_size.cy + 7;
-            const int chip_x = static_cast<int>(cx) - chip_w / 2;
-            const int chip_y = top - 7 - chip_h;
-            HGDIOBJ old_chip_brush = SelectObject(dc, chip_brush_shared);
-            HGDIOBJ old_chip_pen = SelectObject(dc, chip_pens[slot]);
             SetBkMode(dc, TRANSPARENT);
-            RoundRect(dc, chip_x, chip_y, chip_x + chip_w, chip_y + chip_h, 9, 9);
-            SelectObject(dc, old_chip_brush);
-            SelectObject(dc, old_chip_pen);
-            RECT rail{chip_x + 3, chip_y + 4, chip_x + 5, chip_y + chip_h - 4};
-            FillRect(dc, &rail, role_fill[slot]);
-            SetTextColor(dc, RGB(240, 242, 248));
+            // The second line is dropped on a small box: at forty metres a player is
+            // twenty pixels tall and the meta line was taller than the man, which
+            // is half of why a full server looked like a wall of text.
+            const bool show_meta = !meta.empty() && hgt >= 34.0f;
+            int name_x = static_cast<int>(cx) - head_size.cx / 2;
+            if (name_x < 2) name_x = 2;
+            const int block_h = head_size.cy + (show_meta ? meta_size.cy - 1 : 0);
+            const int name_y = top - 6 - block_h;
+            RECT tab{name_x - 6, name_y + 1, name_x - 4, name_y + head_size.cy - 1};
+            FillRect(dc, &tab, role_fill[slot]);
             SelectObject(dc, overlay_esp_font());
-            TextOutW(dc, chip_x + chip_pad, chip_y + 3,
-                     headline.c_str(), static_cast<int>(headline.size()));
-            SetTextColor(dc, dim(col, 0.85f));
-            SelectObject(dc, overlay_small_font());
-            TextOutW(dc, chip_x + chip_pad, chip_y + head_size.cy + 4,
-                     meta.c_str(), static_cast<int>(meta.size()));
+            SetTextColor(dc, RGB(6, 6, 8));
+            TextOutW(dc, name_x + 1, name_y + 1, headline.c_str(),
+                     static_cast<int>(headline.size()));
+            SetTextColor(dc, e.dead ? RGB(158, 158, 164) : RGB(244, 246, 250));
+            TextOutW(dc, name_x, name_y, headline.c_str(), static_cast<int>(headline.size()));
+            if (show_meta) {
+              SelectObject(dc, overlay_small_font());
+              const int meta_x = static_cast<int>(cx) - meta_size.cx / 2;
+              const int meta_y = name_y + head_size.cy;
+              SetTextColor(dc, RGB(6, 6, 8));
+              TextOutW(dc, (meta_x < 2 ? 2 : meta_x) + 1, meta_y + 1, meta.c_str(),
+                       static_cast<int>(meta.size()));
+              // Neutral grey, not the role colour: on a sunset or a white wall a
+              // tinted small font is unreadable, and the role colour already has
+              // two places of its own (the frame and the tab).
+              SetTextColor(dc, RGB(196, 198, 206));
+              TextOutW(dc, meta_x < 2 ? 2 : meta_x, meta_y, meta.c_str(),
+                       static_cast<int>(meta.size()));
+            }
           }
         }
         for (int i = 0; i < 7; ++i) {
           DeleteObject(role_fill[i]);
-          DeleteObject(chip_pens[i]);
+          DeleteObject(hair_pens[i]);
         }
         for (HBRUSH brush : hp_fills) DeleteObject(brush);
         DeleteObject(panel_brush);
-        DeleteObject(chip_brush_shared);
-        DeleteObject(plate_brush_shared);
-        DeleteObject(plate_pen_shared);
+        DeleteObject(armor_brush);
         if (g_ctx->show_cars) {
           SelectObject(dc, thin);
           HGDIOBJ oldbrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -6107,23 +6112,17 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           }
           SelectObject(dc, oldbrush);
         }
-        if (g_ctx->aim && g_ctx->aim_active) {
-          // Four short brackets instead of a full circle: a thin ring around the
-          // whole screen centre looks like a debug overlay, brackets look like a
-          // sight. A three pixel dot marks the exact aim point in the middle.
+        if (g_ctx->aim && g_ctx->aim_fov > 0.0f) {
+          // The circle is back, as the owner asked. One hairline ring at exactly the
+          // distance the aim picks targets at, dim grey while the key is idle and
+          // the accent colour while it is held, so the ring also says whether the
+          // aim is armed. A three pixel dot marks the aim point in the middle.
           const int cx = g_ctx->width / 2, cy = g_ctx->height / 2;
           const int radius = std::max(static_cast<int>(g_ctx->aim_fov), 10);
-          const int arm = std::clamp(radius / 5, 4, 14);
-          SelectObject(dc, thin);
-          for (int sy = -1; sy <= 1; sy += 2) {
-            for (int sx = -1; sx <= 1; sx += 2) {
-              const int x = cx + sx * radius, y = cy + sy * radius;
-              MoveToEx(dc, x, y, nullptr);
-              LineTo(dc, x - sx * arm, y);
-              MoveToEx(dc, x, y, nullptr);
-              LineTo(dc, x, y - sy * arm);
-            }
-          }
+          HGDIOBJ old_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+          SelectObject(dc, g_ctx->aim_active ? thin : ring_idle);
+          Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
+          SelectObject(dc, old_brush);
           RECT centre{cx - 1, cy - 1, cx + 2, cy + 2};
           HBRUSH centre_brush = CreateSolidBrush(RGB(236, 238, 244));
           FillRect(dc, &centre, centre_brush);
@@ -6408,6 +6407,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         DeleteObject(outline_pen);
         DeleteObject(guide_pen);
         SelectObject(dc, oldfont); SelectObject(dc, oldpen); DeleteObject(pen); DeleteObject(thin);
+        DeleteObject(ring_idle);
       }
     }
     if (paint_buffer && paint_bitmap && paint_old_bitmap) {
