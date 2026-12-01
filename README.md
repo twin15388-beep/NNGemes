@@ -414,7 +414,31 @@ chain_resolved=0x7F
 ```
 
 Статус больше не печатается голым: в скобках стоит либо прочитанное имя, либо
-`slot not readable`, либо число перенесённых классов. `probe` делает ту же
+`slot not readable`, либо число перенесённых классов.
+
+Если не помог и скан образа, инструмент больше не верит профилю на слово о
+смещении имени: каждый найденный кандидат опрашивается сам
+(`na_il2cpp_class_name_any`, заголовок класса читается один раз, смещения
+пробуются по очереди), а в лог идёт гистограмма:
+
+```
+[classes] candidate klass=0x2245A0B0B40 slot rva=0x81B7710 name at +0x18 = "GameModel"
+[classes] relocation: 61842 candidate class pointers, 36150 pages (0 unreadable), 7 of 7 found by name (phase 1: 0, name offset +0x18)
+[classes] name offsets that produced a readable name: +0x18:612
+```
+
+### Какая сборка напечатала лог: `.\NZL.bat version`
+
+Каждая строка статуса теперь несёт идентификатор исходников: `[NZL r21] …`
+(`nzl/include/nzl/nzl_version.h`, `NZL_SOURCE_ROUND` / `NZL_SOURCE_ID`). Пролог
+`nzl_overlay.txt` — `NZL overlay … build=… source=r21`, проба печатает
+`[NZL Studio probe] source r21, …`.
+
+`.\NZL.bat version` сравнивает время сборки exe с самым свежим исходником и
+говорит прямо: `СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build`. Это появилось
+после случая 2026-12-01, когда присланные строки `[classes] run 0: rva=…` не
+существуют ни в одном коммите этого репозитория: чинился код, который у владельца
+не запускался. `probe` делает ту же
 проверку до `[field]` и печатает `[klass] Il2CppClass::name +0x18 confirmed on
 Game (slot 0x81B7710)` - эта строка и попадает в кэш.
 
@@ -424,7 +448,7 @@ Game (slot 0x81B7710)` - эта строка и попадает в кэш.
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
-- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 222 проверки, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 245 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
 - `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
 - `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 

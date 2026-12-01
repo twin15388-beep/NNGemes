@@ -4915,3 +4915,71 @@ chain_resolved=0x7F
 Живого прогона на новом билде не было: ни один из двух случаев (сдвиг имени /
 сдвиг слота) на реальном процессе не наблюдался, `[classes]`-строки в этом
 раунде взяты из синтетического теста. Статус: `not verified in-game`.
+
+## Round 21 — присланный лог не из этого репозитория; скан перестал верить профилю
+
+Владелец прислал:
+
+```
+[classes] run 0: rva=0x70FD688 slots=330074
+[classes] run 1: rva=0x7948030 slots=127266
+[classes] run 2: rva=0x6ACB310 slots=122473
+[classes] run 3: rva=0x6921F40 slots=59537
+[classes] relocation checked 279552 slots, 0 of 7 classes found by name
+[NZL] Profile class check failed: Game (0 relocated by name)
+[NZL] Profile class check failed: Game
+```
+
+Проверка: `git log --all -S "run %u: rva="`, `-S "relocation checked"`,
+`-S "slots=%llu"` — **ни одного коммита**. В дереве эти строки встречаются только
+в комментарии нового `nzl_version.h`, где процитирован сам лог. Также формат
+статуса `(0 relocated by name)` — это Round 19, а не Round 20 (`(0 relocated by
+name; <причина>)`). Вывод: exe в папке владельца собран не из этой ветки, и все
+раунды 20-21 проверялись бы на бинаре, который невозможно опознать.
+
+### Что сделано
+
+1. `nzl/include/nzl/nzl_version.h` — `NZL_SOURCE_ROUND 21`, `NZL_SOURCE_ID "r21"`.
+   Идентификатор вшит в исходник, поэтому не может разойтись с ним (в отличие от
+   `NZL_BUILD_TAG`, который на машине без git в PATH равен `dev`).
+   - каждая строка статуса оверлея: `log_line("[NZL %s] %s\n", NZL_SOURCE_ID, …)`
+     (строка `[NZL] Profile class check failed: …` теперь выглядит как
+     `[NZL r21] Profile class check failed: …`);
+   - пролог `nzl_overlay.txt`: `… build=%s source=%s`;
+   - probe: `[NZL Studio probe] source r21, transport check, no offsets used`;
+   - studio: `[NZL Studio] r21 purple build, …`.
+2. `tools/NZL-Version.ps1` + `NZL.bat version` (+ пункт 12 в `NZL-MENU.bat`):
+   печатает `NZL_SOURCE_ID`, самый свежий исходник, время сборки каждого exe и
+   вердикт `СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build`; exit 1 при
+   расхождении. `NZL-Fix.ps1` вызывает это после сборки и предупреждает, если exe
+   не перезаписались.
+3. `relocate_classes()` больше не берёт смещение имени из профиля:
+   - новый `na_il2cpp_class_name_any()` (в `na_il2cpp.h`) читает заголовок класса
+     один раз и пробует все кандидаты смещения, возвращая первое читаемое имя и
+     смещение, по которому оно прочитано;
+   - скан собирает гистограмму «какое смещение дало читаемое имя» и печатает её
+     (`[classes] name offsets that produced a readable name: +0x18:612`), плюс до
+     шести строк `[classes] candidate klass=0x… slot rva=0x… name at +0x… = "…"`;
+   - второй проход скана больше не требует «runs of 8» (таблица, разложенная по
+     одному указателю на страницу, ранее не находилась вообще);
+   - бюджет скана 45 с вместо 20 — он выполняется один раз после патча.
+4. `nzl/tests/test_il2cpp.cpp` — `test_class_name_any()`: имя находится по
+   `+0x18` при `+0x10` в профиле, все семь классов синтетического образа, «нет
+   совпадения, но имя и смещение возвращаются», нулевой указатель и мусорный
+   адрес имени не дают. Итого **245 проверок, 0 падений**.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin4 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release` +
+  build: exit 0; `ctest`: 6/6; `nzl_il2cpp_tests`: `245 checks, 0 failures`.
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK`; `check_structs.py` ->
+  `STRUCT_MEMBERS_OK`; `check_win_types.py` -> `WIN_TYPES_OK`;
+  `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`;
+  `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`; `check_ps1.py` ->
+  `PS1_CHECKS_OK`.
+
+### Не проверено в игре
+
+Скан с гистограммой и `[NZL r21]`-статус на живом процессе не наблюдались;
+`not verified in-game`.

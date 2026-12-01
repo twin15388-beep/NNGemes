@@ -38,6 +38,7 @@
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
+#include "nzl/nzl_version.h"
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/skeleton.h"
@@ -4430,14 +4431,14 @@ static void open_overlay_log() {
   SYSTEMTIME st{};
   GetLocalTime(&st);
   std::fprintf(g_overlay_log,
-               "NZL overlay %04u-%02u-%02uT%02u:%02u:%02u build=%s\n",
+               "NZL overlay %04u-%02u-%02uT%02u:%02u:%02u build=%s source=%s\n",
                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
 #ifdef NZL_BUILD_TAG
                NZL_BUILD_TAG
 #else
                "dev"
 #endif
-  );
+               , NZL_SOURCE_ID);
   std::fprintf(g_overlay_log, "[log] %s\n", path.c_str());
   {
     // "build=dev" is what the owner's logs always say, because CMake only finds
@@ -6949,7 +6950,7 @@ static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& statu
     overlay = ui->overlay_wnd; menu = ui->menu_wnd;
   }
   if (menu_status_changed) {
-    log_line("[NZL] %s\n", status.c_str());
+    log_line("[NZL %s] %s\n", NZL_SOURCE_ID, status.c_str());
     std::fflush(stdout);
   }
   if (overlay) InvalidateRect(overlay, nullptr, FALSE);
@@ -7341,46 +7342,74 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
   // refused chunk used to look exactly like "the table is not there".
   constexpr size_t kPage = 4096;
   std::vector<uint8_t> page(kPage);
-  const ULONGLONG deadline = GetTickCount64() + 20000;
+  const ULONGLONG deadline = GetTickCount64() + 45000;
   size_t hits = 0;
 
-  // Which byte offset inside the class object holds its name is also part of the
-  // profile and can move with a patch. Trying a few known layouts costs nothing
-  // once the candidate pointers are in hand, and it turns "0 relocated" into an
-  // answer instead of a dead end.
-  auto evaluate = [&](uint32_t name_offset, bool commit, size_t limit_candidates) -> size_t {
+  // Which byte offset inside the class object holds its name is part of the
+  // build too, and this function exists precisely because the build moved - so it
+  // is NOT taken from the profile here. Each candidate is asked which offset
+  // holds a printable name (na_il2cpp_class_name_any), the offset is discovered
+  // per object, and the histogram of answers is logged: "0 of 7 classes found by
+  // name" after a full scan meant "the offset was wrong and nothing said so".
+  NA_U32 name_offsets[NA_IL2CPP_NAME_OFF_CANDIDATES];
+  na_il2cpp_name_off_candidates(name_offsets);
+  name_offsets[0] = class_name_offset;   // profile value first, it is usually right
+  uint32_t hist[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+  size_t samples = 0;
+  NA_U32 hit_offset = 0;                 // the offset that actually found a class
+
+  struct RelocCtx { const nzl::IMemory* mem; };
+  RelocCtx reloc_ctx{&mem};
+  const na_il2cpp_read_fn reloc_read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!ctx || !out) return 0;
+    return static_cast<RelocCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+  };
+
+  auto evaluate = [&](size_t limit_candidates) -> size_t {
     size_t got = 0;
     bool matched[7] = {false, false, false, false, false, false, false};
     size_t walked = 0;
     for (const auto& entry : slot_of) {
       if (got >= count || walked++ >= limit_candidates || GetTickCount64() > deadline) break;
-      const auto name = read_klass_name(mem, entry.first, name_offset);
-      if (!name) continue;
+      char name[NA_IL2CPP_MAX_NAME] = {};
+      NA_U32 found_off = 0;
+      na_il2cpp_class_name_any(reloc_read, &reloc_ctx, entry.first, name_offsets,
+                               NA_IL2CPP_NAME_OFF_CANDIDATES, nullptr, name, sizeof(name),
+                               &found_off);
+      if (!found_off) continue;                 // this qword leads to no name at all
+      for (NA_U32 k = 0; k < NA_IL2CPP_NAME_OFF_CANDIDATES; ++k)
+        if (name_offsets[k] == found_off) { ++hist[k]; break; }
+      if (samples < 6) {
+        log_line("[classes] candidate klass=0x%llX slot rva=0x%llX name at +0x%X = \"%s\"\n",
+                 static_cast<unsigned long long>(entry.first),
+                 static_cast<unsigned long long>(entry.second),
+                 static_cast<unsigned>(found_off), name);
+        ++samples;
+      }
       for (size_t i = 0; i < count; ++i) {
-        if (matched[i] || *name != profile.type_info[i].class_name) continue;
+        if (matched[i] || name != std::string_view(profile.type_info[i].class_name)) continue;
         matched[i] = true;
+        hit_offset = found_off;
+        found[i] = true;
+        klass[i] = entry.first;
+        g_type_slot_rva[i] = entry.second;
+        g_type_slot_rva_valid[i] = true;
         ++got;
-        if (commit) {
-          found[i] = true;
-          klass[i] = entry.first;
-          g_type_slot_rva[i] = entry.second;
-          g_type_slot_rva_valid[i] = true;
-          log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX\n",
-                   profile.type_info[i].class_name.data(),
-                   static_cast<unsigned long long>(entry.second),
-                   static_cast<unsigned long long>(profile.type_info[i].rva.value),
-                   static_cast<unsigned long long>(entry.first));
-        }
+        log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX, "
+                 "name at +0x%X\n",
+                 profile.type_info[i].class_name.data(),
+                 static_cast<unsigned long long>(entry.second),
+                 static_cast<unsigned long long>(profile.type_info[i].rva.value),
+                 static_cast<unsigned long long>(entry.first),
+                 static_cast<unsigned>(found_off));
+        break;
       }
     }
+    if (got && hit_offset) class_name_offset = hit_offset;
     return got;
   };
-  auto check_candidates = [&]() {
-    const size_t before = hits;
-    hits = evaluate(class_name_offset, true, SIZE_MAX);
-    (void)before;
-  };
-  auto scan_range = [&](uint64_t begin, uint64_t end) {
+  auto check_candidates = [&](size_t limit_candidates) { hits = evaluate(limit_candidates); };
+  auto scan_range = [&](uint64_t begin, uint64_t end, bool require_runs) {
     begin &= ~7ull;
     for (uint64_t at = begin; at + 8 <= end && hits < count; at += kPage) {
       if (GetTickCount64() > deadline) return;
@@ -7391,14 +7420,16 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
       // pointer. Considering only pointers that sit in a run of at least eight
       // cuts the candidate set from "every pointer in a 148 MB image" to the few
       // thousand array slots, which is the difference between a two-second scan
-      // and a two-minute one.
+      // and a two-minute one. The second pass drops that filter, because a table
+      // stored one pointer per page would otherwise never be seen at all.
       const size_t words = want / 8;
       size_t run_start = 0;
       auto flush_run = [&](size_t run_end) {
-        if (run_end - run_start < 8) return;
+        if (require_runs && run_end - run_start < 8) return;
         for (size_t w = run_start; w < run_end; ++w) {
           uint64_t value = 0;
           std::memcpy(&value, page.data() + w * 8, sizeof(value));
+          if (!plausible_class_pointer(value)) continue;
           if (slot_of.size() < 200000 && seen.insert(value).second)
             slot_of.emplace(value, at + w * 8);
         }
@@ -7413,9 +7444,9 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
       flush_run(words);
       // Every so often, spend the name reads on what has been collected so far:
       // the table is found long before the whole image has been walked.
-      if (seen.size() > 4096 && (at & 0xFFFFF) == 0) check_candidates();
+      if (seen.size() > 4096 && (at & 0xFFFFF) == 0) check_candidates(SIZE_MAX);
     }
-    check_candidates();
+    check_candidates(SIZE_MAX);
   };
 
   // Phase 1: around the stale slots. The type-info table is one contiguous
@@ -7430,27 +7461,33 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
   }
   for (const auto& range : ranges) {
     if (hits >= count) break;
-    scan_range(range.first, range.second);
+    scan_range(range.first, range.second, true);
   }
   const size_t phase1 = hits;
-  if (hits == 0 && !slot_of.empty()) {
-    // Nothing matched with the profile's name offset: try the layouts Unity has
-    // used for Il2CppClass::name.
-    for (const uint32_t alt : {0x10u, 0x08u, 0x18u}) {
-      if (alt == class_name_offset) continue;
-      if (evaluate(alt, false, 6000) < 3) continue;
-      const uint32_t was = class_name_offset;
-      hits = evaluate(alt, true, SIZE_MAX);
-      class_name_offset = alt;
-      log_line("[classes] class name lives at +0x%X in this build (profile said +0x%X)\n",
-               alt, was);
-      break;
-    }
-  }
-  if (hits < count) scan_range(0, limit);
+  // Phase 2: the whole image, runs first, then every plausible pointer. The name
+  // offset is discovered per candidate, so this no longer depends on the profile
+  // being right about Il2CppClass::name - that assumption is what made a full
+  // scan report "0 of 7 classes found".
+  if (hits < count) scan_range(0, limit, true);
+  if (hits < count) scan_range(0, limit, false);
   log_line("[classes] relocation: %zu candidate class pointers, %zu pages "
-           "(%zu unreadable), %zu of %zu found by name (phase 1: %zu)\n",
-           seen.size(), pages_read, pages_failed, hits, count, phase1);
+           "(%zu unreadable), %zu of %zu found by name (phase 1: %zu, name offset +0x%X)\n",
+           seen.size(), pages_read, pages_failed, hits, count, phase1,
+           static_cast<unsigned>(class_name_offset));
+  log_line("[classes] name offsets that produced a readable name: %s\n", [&] {
+    static char line[256];
+    size_t used = 0;
+    line[0] = '\0';
+    for (NA_U32 k = 0; k < NA_IL2CPP_NAME_OFF_CANDIDATES && used + 24 < sizeof(line); ++k) {
+      if (!hist[k]) continue;
+      const int written = std::snprintf(line + used, sizeof(line) - used, "%s+0x%X:%u",
+                                        used ? " " : "", static_cast<unsigned>(name_offsets[k]),
+                                        static_cast<unsigned>(hist[k]));
+      if (written <= 0) break;
+      used += static_cast<size_t>(written);
+    }
+    return used ? line : "none (no candidate leads to a class name at all)";
+  }());
   // Paste-ready, so the next build is exact instead of searching every session.
   if (hits)
     log_line("[classes] paste: %s\n", [&] {

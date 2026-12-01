@@ -19,6 +19,7 @@
 #include "nzl/driver_memory.h"
 #include "nzl/esp_pipeline.h"
 #include "nzl/windows_profile.h"
+#include "nzl/nzl_version.h"
 #include "../client/sc_client.h"
 
 static DWORD find_pid(const wchar_t* name) {
@@ -69,7 +70,7 @@ static bool klass_name_is(const nzl::IMemory& m, uint64_t klass,
   return std::strcmp(name, want) == 0;
 }
 int main() {
-  std::printf("[NZL Studio] purple build, Sharedmem Driver reader.\n");
+  std::printf("[NZL Studio] %s purple build, Sharedmem Driver reader.\n", NZL_SOURCE_ID);
   DWORD pid = find_pid(L"ROB RUN.exe");
   if (!pid) { std::printf("[NZL] game not running. Start ROB RUN, enter a match, then rerun.\n"); return 2; }
   nzl::DriverMemory mem(pid);

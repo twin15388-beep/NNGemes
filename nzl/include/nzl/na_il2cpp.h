@@ -574,6 +574,62 @@ static inline int na_il2cpp_sweep_class_name_off(na_il2cpp_read_fn read, void* c
 /* The offsets worth trying, in the order they appear in IL2CPP builds: 0x10 is
  * the current profile value, 0x18 was measured on 2026-12-01 (round 17), 0x08
  * and 0x20+ are the neighbours nobody has needed yet. */
+/* Reads a class object's name WITHOUT knowing where the name pointer lives.
+ *
+ * This is the scan-side twin of na_il2cpp_sweep_class_name_off(): the sweep asks
+ * "which offset holds the name" about one class the caller trusts, this one asks
+ * the same question about a class found by scanning, where nothing is trusted.
+ * The header is read once per candidate and each candidate offset is followed as
+ * a string pointer, so the cost is one read per candidate plus one per plausible
+ * pointer - the reason the image scan can afford it.
+ *
+ * `expected` (may be NULL) selects what counts as success: when given, only an
+ * exact match returns 1. When no candidate matches, the first printable name is
+ * still returned in `out` with *out_off set and the return value 0, because
+ * "offset +0x18 reads \"GameModel\"" is the sentence that ends these rounds.
+ */
+static inline int na_il2cpp_class_name_any(na_il2cpp_read_fn read, void* ctx, NA_U64 klass,
+                                           const NA_U32* candidates, NA_U32 count,
+                                           const char* expected, char* out, NA_U32 out_len,
+                                           NA_U32* out_off)
+{
+    NA_U8 header[0x60];
+    char text[NA_IL2CPP_MAX_NAME];
+    NA_U32 i;
+    NA_U32 first_off = 0;
+    if (out && out_len) out[0] = '\0';
+    if (out_off) *out_off = 0;
+    if (!read || !klass || !candidates || !out || out_len < 3) return 0;
+    if (!read(ctx, klass, header, sizeof(header))) return 0;
+    for (i = 0; i < count; ++i) {
+        const NA_U32 off = candidates[i];
+        NA_U64 text_va;
+        NA_U32 n;
+        if (off + 8u > sizeof(header)) continue;
+        text_va = na_il2cpp_u64(header + off);
+        /* Interned metadata strings are NOT 8-byte aligned (round 17: a real
+         * name lived at 0x1F18D039A06), so alignment must not be required. */
+        if (text_va <= 0x10000ull || text_va >= NA_USER_LIMIT) continue;
+        if (!na_user_range(text_va, 2u)) continue;
+        if (!read(ctx, text_va, text, sizeof(text) - 1u)) continue;
+        text[sizeof(text) - 1u] = '\0';
+        n = na_il2cpp_text_len(text, sizeof(text) - 1u);
+        if (!n) continue;
+        text[n] = '\0';
+        if (expected && expected[0] && na_il2cpp_text_equal(text, expected)) {
+            for (NA_U32 k = 0; k <= n && k < out_len; ++k) out[k] = text[k];
+            if (out_off) *out_off = off;
+            return 1;
+        }
+        if (!first_off) {
+            first_off = off;
+            for (NA_U32 k = 0; k <= n && k < out_len; ++k) out[k] = text[k];
+            if (out_off) *out_off = off;
+        }
+    }
+    return 0;
+}
+
 #define NA_IL2CPP_NAME_OFF_CANDIDATES 8u
 static inline void na_il2cpp_name_off_candidates(NA_U32* out)
 {

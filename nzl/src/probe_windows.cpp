@@ -27,6 +27,7 @@
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
+#include "nzl/nzl_version.h"
 #include "../client/sc_client.h"
 
 static FILE* g_log = nullptr;
@@ -195,7 +196,7 @@ static void write_profile_cache(const nzl::Offsets& off) {
 int main(int argc, char** argv) {
   open_probe_log();
   std::printf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
-  logf("[NZL Studio probe] transport check, no offsets used\n");
+  logf("[NZL Studio probe] source %s, transport check, no offsets used\n", NZL_SOURCE_ID);
   logf("[probe] dump file: %s\n", g_log_path.empty() ? "<cannot create>" : g_log_path.c_str());
   // Version marker: separate a new dump from the three-line ones that proved
   // nothing. If this line is missing, the exe was not rebuilt.

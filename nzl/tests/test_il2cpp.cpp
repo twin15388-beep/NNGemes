@@ -954,6 +954,57 @@ void test_fieldinfo_measure() {
 }
 
 
+
+/* The scan side: a class object found by scanning has no trusted name offset, so
+ * the offset has to come out of the object itself. "0 of 7 classes found by name"
+ * after a full image scan is what a wrong offset looks like from outside. */
+void test_class_name_any() {
+  std::printf("-- class name scan: the offset comes out of the object, not the profile\n");
+  World w;
+  w.layout.class_name_off = 0x18;
+  build_world(w);
+  w.reader.space = &w.space;
+
+  NA_U32 candidates[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+  na_il2cpp_name_off_candidates(candidates);
+  char name[NA_IL2CPP_MAX_NAME] = {};
+  NA_U32 off = 0;
+
+  CHECK(na_il2cpp_class_name_any(read_cb, &w.reader, w.klass["Game"], candidates,
+                                 NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", name, sizeof(name), &off));
+  CHECK_EQ(off, 0x18u);
+  CHECK(std::strcmp(name, "Game") == 0);
+
+  /* Wrong expectation: no match, but the name that *was* read comes back with the
+   * offset it came from, so the log can say which offset lied. */
+  name[0] = '\0';
+  off = 0;
+  CHECK(!na_il2cpp_class_name_any(read_cb, &w.reader, w.klass["Game"], candidates,
+                                  NA_IL2CPP_NAME_OFF_CANDIDATES, "BattleModel", name,
+                                  sizeof(name), &off));
+  CHECK_EQ(off, 0x18u);
+  CHECK(std::strcmp(name, "Game") == 0);
+
+  /* Every class of the synthetic image is found by the same rule. */
+  for (const char* wanted : kWanted) {
+    name[0] = '\0';
+    off = 0;
+    CHECK(na_il2cpp_class_name_any(read_cb, &w.reader, w.klass[wanted], candidates,
+                                   NA_IL2CPP_NAME_OFF_CANDIDATES, wanted, name, sizeof(name),
+                                   &off));
+    CHECK_EQ(off, 0x18u);
+  }
+
+  /* A pointer that is not a class object must not produce a name. */
+  name[0] = '\0';
+  off = 0;
+  CHECK(!na_il2cpp_class_name_any(read_cb, &w.reader, 0, candidates,
+                                  NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", name, sizeof(name), &off));
+  CHECK(!na_il2cpp_class_name_any(read_cb, &w.reader, kHeapBase + 0x3F000, candidates,
+                                  NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", name, sizeof(name), &off));
+  CHECK_EQ(name[0], '\0');
+}
+
 /* "Profile class check failed: Game" was the owner's entire report after the
  * 2026-12-01 patch. Two faults print it and they need opposite fixes, so the
  * sweep tells them apart with reads only: the slot can be right while
@@ -1213,6 +1264,7 @@ int main() {
   test_layout_f_short_count();
   test_fieldinfo_measure();
   test_chain_resolve();
+  test_class_name_any();
   test_class_name_sweep();
   test_profile_cache();
   test_budget_and_limits();

@@ -55,6 +55,19 @@ if ($buildExit -ne 0) {
     exit $buildExit
 }
 
+# 2b. proof of provenance ------------------------------------------------
+# A log line only means something when the exe that printed it came from this
+# source. On 2026-12-01 the owner's overlay printed lines that exist nowhere in
+# this repository, and every fix written here was being tested against a binary
+# nobody could name.
+$versionScript = Join-Path $root "tools\NZL-Version.ps1"
+if (Test-Path $versionScript) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $versionScript
+    if ($LASTEXITCODE -ne 0) {
+        Write-Nzl "ВНИМАНИЕ: exe в build-nzl\Release не свежее исходников - строки из его лога не доказывают ничего"
+    }
+}
+
 # 3. probe --------------------------------------------------------------
 $reg = "HKLM:\SYSTEM\NaCoreFilter"
 $game = Get-Process "ROB RUN" -ErrorAction SilentlyContinue
