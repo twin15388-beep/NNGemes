@@ -190,6 +190,7 @@ static inline NA_U32 na_il2cpp_text_len(const char* text, NA_U32 size)
     return n >= 2u ? n : 0;
 }
 
+
 /* ---- PE header -------------------------------------------------------- */
 
 /* Parses DOS/NT(PE32+)/optional/data directories/section table.
@@ -521,6 +522,64 @@ static inline int na_il2cpp_read_name_field(na_il2cpp_read_fn read, void* ctx,
     }
     out[n] = '\0';
     return 1;
+}
+
+/* Exact match of two NUL-terminated ASCII strings, no libc. */
+static inline int na_il2cpp_text_equal(const char* a, const char* b)
+{
+    NA_U32 i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+/* Where inside an Il2CppClass object the name pointer lives, found by reading.
+ *
+ * WHY THIS EXISTS: "Profile class check failed: Game" was the owner's whole
+ * message after the 2026-12-01 patch, and it is the least informative failure in
+ * the tool - it is printed both when the TypeInfo slot moved and when only
+ * Il2CppClass::name moved, and those need opposite fixes. The slot can be
+ * checked without any scan: read the class pointer from the profile's slot, then
+ * try the small offsets a class object has ever used for its name and see which
+ * one produces the expected string. That is a handful of reads and it either
+ * recovers the session or names the real reason.
+ *
+ * Returns 1 and stores the matching offset in *out_off; 0 when no candidate
+ * yields the expected name. Offsets above 0xFFF and zero are skipped: a class
+ * object is a heap allocation, its name field is not at +0x10000. */
+static inline int na_il2cpp_sweep_class_name_off(na_il2cpp_read_fn read, void* ctx,
+                                                 NA_U64 class_va, const NA_U32* candidates,
+                                                 NA_U32 count, const char* expected,
+                                                 NA_U32* out_off)
+{
+    char text[NA_IL2CPP_MAX_NAME];
+    NA_U32 i;
+    if (out_off) *out_off = 0;
+    if (!read || !class_va || !candidates || !expected || !expected[0]) return 0;
+    for (i = 0; i < count; ++i) {
+        if (!candidates[i] || candidates[i] > 0xFFFu) continue;
+        if (!na_il2cpp_read_name_field(read, ctx, class_va, candidates[i], text, sizeof(text)))
+            continue;
+        if (na_il2cpp_text_equal(text, expected)) {
+            if (out_off) *out_off = candidates[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The offsets worth trying, in the order they appear in IL2CPP builds: 0x10 is
+ * the current profile value, 0x18 was measured on 2026-12-01 (round 17), 0x08
+ * and 0x20+ are the neighbours nobody has needed yet. */
+#define NA_IL2CPP_NAME_OFF_CANDIDATES 8u
+static inline void na_il2cpp_name_off_candidates(NA_U32* out)
+{
+    if (!out) return;
+    out[0] = 0x10u; out[1] = 0x18u; out[2] = 0x08u; out[3] = 0x20u;
+    out[4] = 0x28u; out[5] = 0x30u; out[6] = 0x38u; out[7] = 0x40u;
 }
 
 /* ---- layout measurement ---------------------------------------------- */

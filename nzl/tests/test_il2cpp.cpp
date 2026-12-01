@@ -953,6 +953,52 @@ void test_fieldinfo_measure() {
                                      why, sizeof(why)));
 }
 
+
+/* "Profile class check failed: Game" was the owner's entire report after the
+ * 2026-12-01 patch. Two faults print it and they need opposite fixes, so the
+ * sweep tells them apart with reads only: the slot can be right while
+ * Il2CppClass::name moved. This pins both halves. */
+void test_class_name_sweep() {
+  std::printf("-- class name sweep: the slot can be right while Il2CppClass::name moved\n");
+  World w;
+  w.layout.class_name_off = 0x18;          /* name moved from 0x10, slot unchanged */
+  build_world(w);
+  w.reader.space = &w.space;               /* prepare() does this; a sweep alone does not */
+
+  NA_U32 candidates[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+  na_il2cpp_name_off_candidates(candidates);
+  CHECK_EQ(candidates[0], 0x10u);          /* profile value first */
+  CHECK_EQ(candidates[1], 0x18u);
+
+  NA_U32 found = 0;
+  CHECK(na_il2cpp_sweep_class_name_off(read_cb, &w.reader, w.klass["Game"], candidates,
+                                       NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", &found));
+  CHECK_EQ(found, 0x18u);
+  /* The name is not "GameModel": exact, case-sensitive. */
+  found = 0;
+  CHECK(!na_il2cpp_sweep_class_name_off(read_cb, &w.reader, w.klass["GameModel"], candidates,
+                                        NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", &found));
+  CHECK_EQ(found, 0u);
+  CHECK(!na_il2cpp_sweep_class_name_off(read_cb, &w.reader, 0, candidates,
+                                        NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", &found));
+  CHECK(!na_il2cpp_sweep_class_name_off(read_cb, &w.reader, w.klass["Game"], candidates,
+                                        NA_IL2CPP_NAME_OFF_CANDIDATES, "", &found));
+  /* A candidate list of zeros and of absurd offsets must not read anything. */
+  const NA_U32 junk[3] = {0, 0x10000u, 0xFFFFFFFFu};
+  CHECK(!na_il2cpp_sweep_class_name_off(read_cb, &w.reader, w.klass["Game"], junk, 3, "Game",
+                                        &found));
+  /* Stock layout: the first candidate is the answer. */
+  World stock;
+  build_world(stock);
+  stock.reader.space = &stock.space;
+  CHECK(na_il2cpp_sweep_class_name_off(read_cb, &stock.reader, stock.klass["Game"], candidates,
+                                       NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", &found));
+  CHECK_EQ(found, 0x10u);
+  CHECK(na_il2cpp_text_equal("Game", "Game"));
+  CHECK(!na_il2cpp_text_equal("Game", "GameModel"));
+  CHECK(!na_il2cpp_text_equal("game", "Game"));
+}
+
 void test_chain_resolve() {
   std::printf("-- chain: every hop confirmed by the class of its target\n");
   World w;
@@ -1167,6 +1213,7 @@ int main() {
   test_layout_f_short_count();
   test_fieldinfo_measure();
   test_chain_resolve();
+  test_class_name_sweep();
   test_profile_cache();
   test_budget_and_limits();
   std::printf("%d checks, %d failures\n", checks, failures);

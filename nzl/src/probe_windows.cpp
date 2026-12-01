@@ -128,7 +128,7 @@ struct ProbeCacheState {
 };
 static ProbeCacheState g_cache_state;
 static std::string g_cache_path;
-static void write_profile_cache() {
+static void write_profile_cache(const nzl::Offsets& off) {
   if (!g_cache_state.build_size && g_cache_state.build_sha.empty()) {
     logf("[cache] not written: the GameAssembly build key was never read\n");
     return;
@@ -145,8 +145,10 @@ static void write_profile_cache() {
     any_type = any_type || cache.type_rva[i] != 0;
   }
   if (any_type) cache.flags |= NA_CACHE_HAS_TYPES;
-  if (g_cache_state.class_name_off) {
-    cache.class_name_off = g_cache_state.class_name_off;
+  const uint32_t class_name_off =
+      g_cache_state.class_name_off ? g_cache_state.class_name_off : off.il2cpp_class_name;
+  if (class_name_off) {
+    cache.class_name_off = class_name_off;
     cache.class_name_evidence = NA_IL2CPP_EV_PROBE;
     cache.flags |= NA_CACHE_HAS_CLASS_NAME;
   }
@@ -644,6 +646,51 @@ int main(int argc, char** argv) {
              examined, wanted.c_str(), static_cast<unsigned long long>(name_off));
     };
 
+    // Cheap rung first: the TypeInfo slot can still be right while only
+    // Il2CppClass::name moved with the patch. "Profile class check failed: Game"
+    // is what the overlay prints for both faults, and this sweep tells them apart
+    // with a handful of reads instead of an image scan.
+    if (profile.type_info[0].rva.present() &&
+        profile.type_info[0].rva.value <= UINT64_MAX - ga) {
+      const auto slot_class = mem.ptr(ga + profile.type_info[0].rva.value);
+      if (slot_class && *slot_class) {
+        NA_U32 candidates[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+        na_il2cpp_name_off_candidates(candidates);
+        candidates[0] = static_cast<NA_U32>(offsets.il2cpp_class_name);
+        NA_U32 found_off = 0;
+        const auto& first = profile.type_info[0];
+        if (na_il2cpp_sweep_class_name_off(klass_read, read_ctx, *slot_class, candidates,
+                                           NA_IL2CPP_NAME_OFF_CANDIDATES, first.class_name.data(),
+                                           &found_off)) {
+          if (found_off != offsets.il2cpp_class_name) {
+            logf("[klass] Il2CppClass::name is +0x%X in this build (profile says +0x%X); the "
+                 "TypeInfo slot 0x%llX still holds %.*s - name checks use the measured offset\n",
+                 static_cast<unsigned>(found_off),
+                 static_cast<unsigned>(offsets.il2cpp_class_name),
+                 static_cast<unsigned long long>(first.rva.value),
+                 static_cast<int>(first.class_name.size()), first.class_name.data());
+            offsets.il2cpp_class_name = found_off;
+            g_cache_state.class_name_off = found_off;
+          } else {
+            logf("[klass] Il2CppClass::name +0x%X confirmed on %.*s (slot 0x%llX)\n",
+                 static_cast<unsigned>(found_off), static_cast<int>(first.class_name.size()),
+                 first.class_name.data(),
+                 static_cast<unsigned long long>(first.rva.value));
+          }
+        } else {
+          char seen[NA_IL2CPP_MAX_NAME] = {};
+          na_il2cpp_read_name_field(klass_read, read_ctx, *slot_class,
+                                    static_cast<NA_U32>(offsets.il2cpp_class_name), seen,
+                                    sizeof(seen));
+          logf("[klass] name offset +0x%X at slot 0x%llX reads \"%s\" instead of %.*s; %u "
+               "candidate offsets tried. The slot itself is suspect.\n",
+               static_cast<unsigned>(offsets.il2cpp_class_name),
+               static_cast<unsigned long long>(first.rva.value), seen[0] ? seen : "<unreadable>",
+               static_cast<int>(first.class_name.size()), first.class_name.data(),
+               static_cast<unsigned>(NA_IL2CPP_NAME_OFF_CANDIDATES));
+        }
+      }
+    }
     classes_ok = true;
     for (size_t i = 0; i < profile.type_info.size(); ++i) {
       const auto& slot = profile.type_info[i];
@@ -2907,7 +2954,7 @@ int main(int argc, char** argv) {
 
   // Whatever this run measured lands next to nzl_probe.txt so the overlay does not
   // have to measure it again - this is the link between the probe and the ESP.
-  write_profile_cache();
+  write_profile_cache(offsets);
   NaClose();
   if (g_log) std::fclose(g_log);
   return result_code;

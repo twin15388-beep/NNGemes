@@ -4485,7 +4485,8 @@ static bool g_cache_loaded = false;
 // erase the slot RVAs a previous session measured.
 static na_cached_profile g_cache_data{};
 static bool g_cache_data_valid = false;
-static bool g_cache_saved = false;
+static bool g_cache_saved_classes = false;
+static bool g_cache_saved_chain = false;
 
 // ---------------------------------------------------------------------------
 // The measured profile, persisted between sessions (na_profile_cache.h).
@@ -6954,12 +6955,55 @@ static void set_runtime(Ctx* ui, DWORD pid, bool ready, const std::string& statu
   if (overlay) InvalidateRect(overlay, nullptr, FALSE);
   if (menu && menu_status_changed) InvalidateRect(menu, nullptr, FALSE);
 }
+// Which byte offset inside an Il2CppClass object holds its name - asked of the
+// slot the profile points at, without scanning anything.
+//
+// "Profile class check failed: Game" was the owner's entire message after the
+// 2026-12-01 patch, and it is printed by two different faults: the TypeInfo slot
+// moved (needs the anchor / image scan) and only Il2CppClass::name moved (needs
+// this function). The slot can be tested directly: read the class pointer from
+// ga+rva and try the small offsets a class object uses for its name pointer. If
+// the expected string comes back, the slot is right and the profile offset is
+// stale - that is a handful of reads instead of a 148 MB scan.
+//
+// Returns the offset that yields `expected`, or 0. `seen` receives whatever the
+// current profile offset reads, so the status line can name the real fault.
+static uint32_t class_name_off_from_slot(nzl::DriverMemory& mem, uint64_t ga, uint64_t rva,
+                                         const char* expected, uint32_t current_off,
+                                         char* seen, size_t seen_len) {
+  if (seen && seen_len) seen[0] = '\0';
+  if (!ga || !rva || rva > UINT64_MAX - ga || !expected || !*expected) return 0;
+  const auto class_ptr = mem.ptr(ga + rva);
+  if (!class_ptr || !*class_ptr) return 0;
+  struct ReadCtx { const nzl::DriverMemory* mem; };
+  ReadCtx ctx{&mem};
+  const na_il2cpp_read_fn read = [](void* c, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!c || !out) return 0;
+    return static_cast<ReadCtx*>(c)->mem->read(va, out, size) ? 1 : 0;
+  };
+  if (seen && seen_len > 2)
+    na_il2cpp_read_name_field(read, &ctx, *class_ptr, current_off, seen,
+                              static_cast<NA_U32>(seen_len));
+  NA_U32 candidates[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+  na_il2cpp_name_off_candidates(candidates);
+  // The profile's own offset goes first: when it is already right, one read
+  // answers "the fault is not the name offset".
+  candidates[0] = current_off;
+  NA_U32 found = 0;
+  if (na_il2cpp_sweep_class_name_off(read, &ctx, *class_ptr, candidates,
+                                     NA_IL2CPP_NAME_OFF_CANDIDATES, expected, &found))
+    return found;
+  return 0;
+}
+
 static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
                          const nzl::Offsets& off,
                          const nzl::game_profile::GameProfile& profile,
-                         uint64_t klass[7], const char*& failed) {
+                         uint64_t klass[7], const char*& failed,
+                         size_t* failed_index = nullptr) {
   for (size_t i = 0; i < profile.type_info.size(); ++i) {
     const auto& slot = profile.type_info[i];
+    if (failed_index) *failed_index = i;
     if (!slot.rva.present() || slot.rva.value > UINT64_MAX - ga) {
       failed = slot.class_name.data();
       return false;
@@ -7569,6 +7613,10 @@ static void esp_worker(Ctx* ui) {
   // Reset with the rest of the identity state, so a second game version in the
   // same session gets its own attempt.
   bool classes_relocated = false;
+  // Rung 0 of the class check (name offset measured from the slot) is asked once;
+  // when the ladder has to be retried that is the expensive rungs, not this one.
+  bool classes_name_probed = false;
+  ULONGLONG last_class_attempt = 0;
   // Chain offsets re-derived from the live object graph once per session (see
   // retune_chain); a new match can move them again, so it resets with game_obj.
   bool chain_tuned = false;
@@ -7725,11 +7773,55 @@ static void esp_worker(Ctx* ui) {
       set_runtime(ui, pid, false, status, true);
     }
     if (!profile_identity_ok) { Sleep(2000); continue; }
-    if (!read_classes(*mem, ga, off, profile, klass, failed_class)) {
-      // One relocation attempt per session: after a game update the RVAs in the
-      // profile are stale, but the classes are still findable by name.
-      if (!classes_relocated && ga_image_size) {
+    size_t failed_index = 0;
+    if (!read_classes(*mem, ga, off, profile, klass, failed_class, &failed_index)) {
+      // Rung 0, before any scan: the slot may still point at the right class
+      // while only Il2CppClass::name moved with the patch. This is the cheap half
+      // of "Profile class check failed: Game", and it recovers without touching
+      // the image. One attempt per session, because the answer cannot change
+      // while the module stays loaded.
+      bool name_recovered = false;
+      std::string seen_text;
+      if (!classes_name_probed && failed_index < profile.type_info.size()) {
+        classes_name_probed = true;
+        const auto& slot = profile.type_info[failed_index];
+        const uint64_t slot_rva =
+            g_type_slot_rva_valid[failed_index] ? g_type_slot_rva[failed_index] : slot.rva.value;
+        char seen[NA_IL2CPP_MAX_NAME] = {0};
+        const uint32_t measured_off = class_name_off_from_slot(
+            *mem, ga, slot_rva, slot.class_name.data(), off.il2cpp_class_name, seen,
+            sizeof(seen));
+        if (seen[0]) {
+          seen_text = "name at slot = \"";
+          seen_text += seen;
+          seen_text += "\"";
+        } else {
+          seen_text = "slot not readable";
+        }
+        const auto slot_ptr = mem->ptr(ga + slot_rva);
+        log_line("[classes] %s: slot rva 0x%llX (klass=0x%llX) %s via +0x%X, expected \"%s\"\n",
+                 slot.class_name.data(), static_cast<unsigned long long>(slot_rva),
+                 static_cast<unsigned long long>(slot_ptr ? *slot_ptr : 0),
+                 seen[0] ? seen_text.c_str() : "no name",
+                 static_cast<unsigned>(off.il2cpp_class_name), slot.class_name.data());
+        if (measured_off) {
+          log_line("[classes] Il2CppClass::name is +0x%X in this build (profile says +0x%X) - the "
+                   "TypeInfo slot is unchanged, classes are readable\n",
+                   static_cast<unsigned>(measured_off),
+                   static_cast<unsigned>(off.il2cpp_class_name));
+          off.il2cpp_class_name = measured_off;
+          g_il2cpp_name_off = measured_off;   // the chain and the field dump use the same field
+          name_recovered =
+              read_classes(*mem, ga, off, profile, klass, failed_class, &failed_index);
+        }
+      }
+      if (name_recovered) {
+        set_runtime(ui, pid, false, "Il2CppClass::name measured - classes OK", true);
+      } else if (!classes_relocated && ga_image_size) {
+        // The slot itself moved: anchor through IL2CPP, then fall back to the
+        // bounded image scan.
         classes_relocated = true;
+        last_class_attempt = GetTickCount64();
         set_runtime(ui, pid, false, "Profile classes moved - anchoring via IL2CPP", false);
         // Start from nothing: a pointer left over from the stale profile slot is
         // worse than no pointer, because the rest of the chain would happily read
@@ -7754,20 +7846,48 @@ static void esp_worker(Ctx* ui) {
           log_line("[classes] relocated %zu of %zu; continuing with the found slots\n",
                    hits, profile.type_info.size());
         } else {
+          // "Profile class check failed: Game" alone told the owner nothing, and
+          // this branch used to print exactly that forever: the one-shot
+          // relocation flag was already set, so no attempt was made again and no
+          // reason was given. Now the line carries what was read and the ladder
+          // gets a bounded number of retries, in case the first attempt lost a
+          // read to a hiccup.
           std::string status = "Profile class check failed: ";
           status += failed_class ? failed_class : "unknown";
           status += " (";
           status += std::to_string(hits);
-          status += " relocated by name)";
+          status += " relocated by name; ";
+          status += seen_text.empty() ? "slot not probed" : seen_text;
+          status += ")";
           set_runtime(ui, pid, false, status, true);
-          Sleep(2000); continue;
+          Sleep(2000);
+          continue;
         }
       } else {
+        // No PE image size yet, or the ladder already ran. Say what is known and
+        // retry the ladder when it has never run at all, instead of looping on a
+        // bare status line.
+        const bool never_ran = !classes_relocated;
+        if (never_ran && !ga_image_size && GetTickCount64() - last_class_attempt > 20000) {
+          last_class_attempt = GetTickCount64();
+          log_line("[classes] PE SizeOfImage unavailable - retrying the identity check\n");
+        }
         std::string status = "Profile class check failed: ";
         status += failed_class ? failed_class : "unknown";
+        status += " (";
+        status += seen_text.empty() ? "slot not probed" : seen_text;
+        status += never_ran ? "; anchor not run - no image size)" : "; anchor already tried)";
         set_runtime(ui, pid, false, status, true);
-        Sleep(1000); continue;
+        Sleep(1500);
+        continue;
       }
+    }
+    // Save as soon as the classes are readable: the chain may still fail, and the
+    // class slot RVAs / name offset measured in this session are exactly what the
+    // next start needs. A second write after the chain resolution adds chain.
+    if (!g_cache_saved_classes) {
+      g_cache_saved_classes = true;
+      cache_save(off);
     }
     if (!game_obj) {
       chain_tuned = false;
@@ -7800,9 +7920,9 @@ static void esp_worker(Ctx* ui) {
       set_runtime(ui, pid, false, "Build-profile chain/dictionary check failed; reconnecting", true);
       Sleep(1000); continue;
     }
-    if (!g_cache_saved) {
-      g_cache_saved = true;
-      cache_save(off);
+    if (!g_cache_saved_chain) {
+      g_cache_saved_chain = true;
+      if (g_chain_resolved_mask) cache_save(off);
     }
     Ctx work; work.pid = pid; work.mem = mem.get(); work.off = off;
     work.chain = chain; work.player_class = klass[6];

@@ -388,13 +388,43 @@ chain_resolved=0x7F
 берёт слоты классов, раскладку `FieldInfo` и переходы цепочки из файла и не
 платит за скан образа; если ключ не совпал - меряет заново и сохраняет.
 
+### `Profile class check failed: Game` - что это значит
+
+Строка означает ровно одно: слот `Il2CppClass* Game_TypeInfo` из профиля не
+приводит к классу, у которого имя `Game`. Причин две, и лечатся они по-разному:
+
+| что сломалось | признак | что делает инструмент |
+|---|---|---|
+| сдвинулся `Il2CppClass::name` (слот тот же) | по профильному `+0x10` читается мусор или чужое имя, по `+0x18` - `"Game"` | лестница, ступень 0: перебор `+0x10 +0x18 +0x08 +0x20 +0x28 +0x30 +0x38 +0x40` прямо по указателю из слота; найденное смещение применяется и сохраняется в `nzl_profile_cache.ini` |
+| сдвинулся сам слот (RVA) | ни одно из восьми смещений не даёт `"Game"` | `anchor_classes()` (экспорты IL2CPP → `image->types`), затем bounded-скан образа |
+
+Что попадает в лог (`nzl_overlay.txt`, тег `[classes]`):
+
+```
+[classes] Game: slot rva 0x81B7710 (klass=0x2245A0B0B40) name at slot = "GameModel" via +0x10, expected "Game"
+[classes] Il2CppClass::name is +0x18 in this build (profile says +0x10) - the TypeInfo slot is unchanged, classes are readable
+```
+
+или, если слот действительно уехал:
+
+```
+[classes] Game: slot rva 0x81B7710 (klass=0x0) slot not readable via +0x10, expected "Game"
+[il2cpp] anchor incomplete (3 of 7) - falling back to the image scan
+[NZL] Profile class check failed: Game (0 relocated by name; slot not readable)
+```
+
+Статус больше не печатается голым: в скобках стоит либо прочитанное имя, либо
+`slot not readable`, либо число перенесённых классов. `probe` делает ту же
+проверку до `[field]` и печатает `[klass] Il2CppClass::name +0x18 confirmed on
+Game (slot 0x81B7710)` - эта строка и попадает в кэш.
+
 ## Проверки и текущий статус
 
 **В sandbox проверено:**
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
-- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 208 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 222 проверки, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
 - `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
 - `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 

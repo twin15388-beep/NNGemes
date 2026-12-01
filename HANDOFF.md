@@ -4864,3 +4864,54 @@ chain_resolved=0x7F
 Живой прогон после апдейта не выполнялся: ни `[cache] HIT`, ни `[chain] RESULT`
 на живом матче, ни отрисовка ESP в этой сессии не наблюдались. Проверено
 компиляцией, host-тестами и статическими гейтами.
+
+## Round 20 — `Profile class check failed: Game` без лога владельца
+
+Владелец прислал одну строку: `[NZL] Profile class check failed: Game` и «фикси».
+Это статус оверлея (`set_runtime` печатает его как `[NZL] …`), и он был худшим
+сообщением в инструменте: одинаково печатался и когда уехал слот `TypeInfo`, и
+когда уехало только `Il2CppClass::name`, то есть два разных ремонта под одной
+строкой. Хуже: после первой неудачной попытки флаг `classes_relocated` оставался
+`true`, и дальше ветка печатала эту строку **вечно**, больше ничего не пытаясь.
+
+### Что сделано
+
+- `nzl/include/nzl/na_il2cpp.h`:
+  - `na_il2cpp_sweep_class_name_off()` — по указателю на класс перебирает
+    кандидаты смещения имени (`+0x10 +0x18 +0x08 +0x20 +0x28 +0x30 +0x38 +0x40`)
+    и возвращает то, по которому читается ожидаемая строка; ноль/абсурдные
+    смещения (больше `0xFFF`) пропускаются, пустое имя — отказ;
+  - `na_il2cpp_text_equal()`, `na_il2cpp_name_off_candidates()`.
+- `overlay_windows.cpp`:
+  - `class_name_off_from_slot()` — читает указатель из профильного слота, пишет в
+    лог, что по текущему смещению реально лежит, и ищет рабочее смещение;
+  - лестница проверки классов: ступень 0 (смещение имени) → `anchor_classes()` →
+    `relocate_classes()`; `read_classes()` теперь возвращает индекс упавшего слота;
+  - статус в скобках называет причину: прочитанное имя, `slot not readable` или
+    число перенесённых классов;
+  - кэш сохраняется в два шага: сразу после читаемых классов (без цепочки) и
+    повторно после подтверждённой цепочки.
+- `probe_windows.cpp`: та же ступень 0 перед проверкой `TypeInfo`, с логом
+  `[klass] Il2CppClass::name +0x18 confirmed on Game (slot 0x81B7710)` и записью
+  найденного смещения в `nzl_profile_cache.ini`.
+- `nzl/tests/test_il2cpp.cpp`: `test_class_name_sweep()` — имя сдвинуто на `+0x18`
+  при том же слоте, точное сравнение (`Game` ≠ `GameModel`), отказ на нулевом
+  классе, пустом ожидании и мусорных кандидатах. Итого **222 проверки, 0 падений**.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin3 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release` +
+  build: exit 0; `ctest`: 6/6.
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK (overlay, probe, studio,
+  driver memory, client)`; `check_structs.py` -> `STRUCT_MEMBERS_OK`;
+  `check_win_types.py` -> `WIN_TYPES_OK`; `check_overlay_members.py` ->
+  `OVERLAY_MEMBERS_OK (36 structs, 433 members, 44 loop scopes)`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`;
+  `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`; `check_ps1.py` ->
+  `PS1_CHECKS_OK`.
+
+### Не проверено в игре
+
+Живого прогона на новом билде не было: ни один из двух случаев (сдвиг имени /
+сдвиг слота) на реальном процессе не наблюдался, `[classes]`-строки в этом
+раунде взяты из синтетического теста. Статус: `not verified in-game`.
