@@ -6763,6 +6763,76 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
   failed = nullptr;
   return true;
 }
+// The game patches itself and every RVA in the profile moves at once: on
+// 2026-12-01 the file grew by 222 KB and the very first check said
+// "Profile class check failed: Game". The class objects themselves are still in
+// memory with their names written on them, so instead of stopping, search the
+// loaded GameAssembly image for the data slots that hold a pointer to a class
+// with the expected name. Whatever is found is used for this session and printed
+// in a form that can be pasted back into game_profile.h.
+//
+// This runs once per session and only when the exact RVAs are wrong, so its cost
+// (one pass over the image plus one name read per distinct pointer into it) is
+// paid after a game update, not in a normal match.
+static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
+                               uint32_t class_name_offset,
+                               const nzl::game_profile::GameProfile& profile,
+                               uint64_t klass[7]) {
+  const size_t count = std::min<size_t>(profile.type_info.size(), 7);
+  if (!count || !image_size) return 0;
+  bool found[7] = {false, false, false, false, false, false, false};
+  const uint64_t limit = std::min<uint64_t>(image_size, 0x18000000ull);
+  constexpr size_t kChunk = 1u << 20;
+  std::vector<uint8_t> chunk(kChunk);
+  std::unordered_map<uint64_t, uint64_t> targets;  // class pointer -> slot rva
+  const ULONGLONG deadline = GetTickCount64() + 15000;
+  for (uint64_t base = 0; base + 8 <= limit; base += kChunk) {
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, limit - base));
+    if (!mem.read(ga + base, chunk.data(), want)) continue;
+    for (size_t off = 0; off + 8 <= want; off += 8) {
+      uint64_t value = 0;
+      std::memcpy(&value, chunk.data() + off, sizeof(value));
+      if (value < ga || value >= ga + image_size || (value & 7)) continue;
+      targets.emplace(value, base + off);
+    }
+    if (GetTickCount64() > deadline) break;
+  }
+  log_line("[classes] relocation: %zu class pointers reachable from the image\n",
+           targets.size());
+  size_t hits = 0;
+  for (const auto& entry : targets) {
+    const auto name = read_klass_name(mem, entry.first, class_name_offset);
+    if (!name) continue;
+    for (size_t i = 0; i < count; ++i) {
+      if (found[i] || *name != profile.type_info[i].class_name) continue;
+      found[i] = true;
+      klass[i] = entry.first;
+      ++hits;
+      log_line("[classes] %s now in slot rva 0x%llX (profile says 0x%llX) klass=0x%llX\n",
+               profile.type_info[i].class_name.data(),
+               static_cast<unsigned long long>(entry.second),
+               static_cast<unsigned long long>(profile.type_info[i].rva.value),
+               static_cast<unsigned long long>(entry.first));
+    }
+    if (hits >= count) break;
+  }
+  // Paste-ready, so the next build is exact instead of searching every session.
+  if (hits)
+    log_line("[classes] paste: %s\n", [&] {
+      static char line[512];
+      size_t used = 0;
+      for (size_t i = 0; i < count && used < sizeof(line) - 48; ++i) {
+        const int written = std::snprintf(
+            line + used, sizeof(line) - used, "%s%s=0x%llX", used ? " " : "",
+            profile.type_info[i].class_name.data(),
+            static_cast<unsigned long long>(klass[i]));
+        if (written <= 0) break;
+        used += static_cast<size_t>(written);
+      }
+      return line;
+    }());
+  return hits;
+}
 // The six objects of the chain and their profile class pointers. The 2026-12-01
 // 10:12 log showed why all six at once is the wrong test:
 //
@@ -6889,6 +6959,10 @@ static void esp_worker(Ctx* ui) {
   bool mem_ready = false;
   bool profile_identity_checked = false;
   bool profile_identity_ok = false;
+  // Set when the class table had to be relocated by name after a game update.
+  // Reset with the rest of the identity state, so a second game version in the
+  // same session gets its own attempt.
+  bool classes_relocated = false;
   uint64_t ga = 0, klass[7] = {}, game_obj = 0;
   const char* failed_class = nullptr;
   nzl::Offsets off(profile);
@@ -6946,7 +7020,7 @@ static void esp_worker(Ctx* ui) {
     if (!pid) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = 0; mem_ready = false; profile_identity_checked = false;
-      profile_identity_ok = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       set_runtime(ui, 0, false, "Waiting for ROB RUN process", true);
@@ -6955,7 +7029,7 @@ static void esp_worker(Ctx* ui) {
     if (pid != active_pid) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = pid; mem_ready = false; profile_identity_checked = false;
-      profile_identity_ok = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
@@ -6984,6 +7058,7 @@ static void esp_worker(Ctx* ui) {
       set_runtime(ui, pid, false, "Build profile is incomplete; offsets blocked", true);
       Sleep(2000); continue;
     }
+    uint32_t ga_image_size = 0;
     if (!profile_identity_checked) {
       profile_identity_checked = true;
       set_runtime(ui, pid, false, "Checking GameAssembly fingerprint...", false);
@@ -7011,15 +7086,21 @@ static void esp_worker(Ctx* ui) {
         return mem->read(address, output, size);
       };
       uint32_t image_size = 0;
-      if (!nzl::windows_profile::read_loaded_pe_size_of_image(ga, remote_read, image_size) ||
-          !nzl::game_profile::type_info_rvas_fit_image(profile, image_size)) {
+      if (!nzl::windows_profile::read_loaded_pe_size_of_image(ga, remote_read, image_size)) {
         char status[192];
         std::snprintf(status, sizeof(status),
-                      "Build profile blocked: PE/RVA bounds failed (SizeOfImage=0x%X)",
+                      "Build profile blocked: PE header unreadable (SizeOfImage=0x%X)",
                       image_size);
         set_runtime(ui, pid, false, status, true);
         Sleep(2000); continue;
       }
+      // RVAs that no longer fit the new image are the same story as a changed
+      // file: the build moved, the class relocation below finds the slots again.
+      if (!nzl::game_profile::type_info_rvas_fit_image(profile, image_size)) {
+        log_line("[profile] profile RVAs do not fit SizeOfImage=0x%X - relocating by name\n",
+                 image_size);
+      }
+      ga_image_size = image_size;
       profile_identity_ok = true;
       std::string status = "Profile ";
       status += profile.fingerprint.steam_build_id;
@@ -7029,10 +7110,38 @@ static void esp_worker(Ctx* ui) {
     }
     if (!profile_identity_ok) { Sleep(2000); continue; }
     if (!read_classes(*mem, ga, off, profile, klass, failed_class)) {
-      std::string status = "Profile class check failed: ";
-      status += failed_class ? failed_class : "unknown";
-      set_runtime(ui, pid, false, status, true);
-      Sleep(1000); continue;
+      // One relocation attempt per session: after a game update the RVAs in the
+      // profile are stale, but the classes are still findable by name.
+      if (!classes_relocated && ga_image_size) {
+        classes_relocated = true;
+        set_runtime(ui, pid, false, "Profile classes moved - searching by name", false);
+        // Start from nothing: a pointer left over from the stale profile slot is
+        // worse than no pointer, because the rest of the chain would happily read
+        // whatever object it happens to point at.
+        std::fill(std::begin(klass), std::end(klass), 0);
+        const size_t hits = relocate_classes(*mem, ga, ga_image_size,
+                                             off.il2cpp_class_name, profile, klass);
+        // Only the three classes the overlay actually reads through are
+        // required; the rest are hints (see chain_classes_match).
+        if (hits && klass[0] && klass[3] && klass[4]) {
+          set_runtime(ui, pid, false, "Classes relocated by name - continuing", true);
+          log_line("[classes] relocated %zu of %zu; continuing with the found slots\n",
+                   hits, profile.type_info.size());
+        } else {
+          std::string status = "Profile class check failed: ";
+          status += failed_class ? failed_class : "unknown";
+          status += " (";
+          status += std::to_string(hits);
+          status += " relocated by name)";
+          set_runtime(ui, pid, false, status, true);
+          Sleep(2000); continue;
+        }
+      } else {
+        std::string status = "Profile class check failed: ";
+        status += failed_class ? failed_class : "unknown";
+        set_runtime(ui, pid, false, status, true);
+        Sleep(1000); continue;
+      }
     }
     if (!game_obj) {
       set_runtime(ui, pid, false, "Profile classes OK - waiting for an active match", true);
