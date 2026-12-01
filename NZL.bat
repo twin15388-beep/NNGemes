@@ -82,6 +82,25 @@ if /i "%TOOL%"=="report" if "%2"=="" (
     exit /b %RC%
 )
 
+rem Pre-flight: refuse to launch an exe that does not match the sources.
+rem 2026-12-01: the owner pasted overlay lines whose strings exist in no commit of
+rem this repository - an old exe in the same folder was answering instead of the
+rem build. A tool that lets that happen wastes every round.
+set "GATE=0"
+if /i "%TOOL%"=="overlay" set "GATE=1"
+if /i "%TOOL%"=="play" set "GATE=1"
+if /i "%TOOL%"=="probe" set "GATE=1"
+if "%GATE%"=="1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\NZL-Version.ps1"
+    if errorlevel 1 (
+        echo.
+        echo [NZL] exe не соответствует исходникам - запуск остановлен.
+        echo [NZL] приведи в порядок: .\NZL.bat fix   (или .\NZL.bat build^)
+        exit /b 3
+    )
+    echo.
+)
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %2 %3 %4 %5 %6
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (

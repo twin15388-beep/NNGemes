@@ -4457,10 +4457,18 @@ static void open_overlay_log() {
         SYSTEMTIME built{};
         FILETIME local{};
         if (FileTimeToLocalFileTime(&info.ftLastWriteTime, &local) &&
-            FileTimeToSystemTime(&local, &built))
+            FileTimeToSystemTime(&local, &built)) {
           std::fprintf(g_overlay_log, "[exe] %s built %04u-%02u-%02u %02u:%02u\n",
                        narrow.c_str(), built.wYear, built.wMonth, built.wDay,
                        built.wHour, built.wMinute);
+          // First line of the console, before any status: a pasted log has to say
+          // which binary produced it. On 2026-12-01 two pastes came from an exe
+          // built from no commit of this repository and nobody could tell.
+          std::printf("[NZL %s] exe %s built %04u-%02u-%02u %02u:%02u\n", NZL_SOURCE_ID,
+                      narrow.c_str(), built.wYear, built.wMonth, built.wDay, built.wHour,
+                      built.wMinute);
+          std::fflush(stdout);
+        }
       }
     }
   }

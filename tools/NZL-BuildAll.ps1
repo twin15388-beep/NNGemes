@@ -118,6 +118,21 @@ if ($overallExit -eq 0) {
     }
 }
 
+# 5/5: prove the exe now matches the sources. A build that "succeeds" while the
+# old binaries stay in place is how a stale exe kept answering for a whole day:
+# the errors were real, but the thing being run was not the thing being built.
+if ($overallExit -eq 0) {
+    $versionScript = Join-Path $root "tools\NZL-Version.ps1"
+    if (Test-Path $versionScript) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $versionScript
+        if ($LASTEXITCODE -ne 0) {
+            Write-Nzl "exe in build-nzl\Release is not newer than the sources - the build did not overwrite the binaries (still running?)"
+            Write-Nzl "close nzl_overlay.exe / nzl_studio.exe and rerun .\NZL.bat build"
+            $overallExit = 3
+        }
+    }
+}
+
 if ($overallExit -eq 0) {
     Write-Nzl "Build workflow exit=0. Build and host tests passed; this script did not load the driver."
 } else {

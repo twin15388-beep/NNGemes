@@ -5033,3 +5033,46 @@ name; <причина>)`). Вывод: exe в папке владельца со
 гейты, `not verified in-game`. Канал данных теперь не требует вставки логов:
 следующий прогон сам положит `nzl_overlay.txt` и `nzl_profile_cache.ini` в
 синхронизируемую папку.
+
+## Round 23 — старый exe больше не запускается
+
+Владелец во второй раз прислал те же строки:
+`[classes] run 1..3: rva=… slots=…`, `[classes] relocation checked 279556 slots,
+0 of 7 classes found by name`, `[NZL] Profile class check failed: Game (0
+relocated by name)`. Это не наш код (`git log --all -S` по этим строкам пуст), и
+формат статуса — Round 19, хотя в ветке уже r22. Значит на его машине запускался
+старый бинарь, а наша сборка либо не доезжала, либо падала молча.
+
+Корень: инструмент **позволял** себе запускать что угодно из `build-nzl\Release`.
+Он это больше не делает.
+
+### Что сделано
+
+- `NZL.bat`: перед `overlay`, `play` и `probe` вызывается
+  `tools\NZL-Version.ps1`; если exe старше самого свежего исходника или его нет —
+  запуск останавливается с `exit 3` и текстом
+  `[NZL] exe не соответствует исходникам - запуск остановлен.` +
+  `.\NZL.bat fix   (или .\NZL.bat build)`.
+- `tools/NZL-BuildAll.ps1`: шаг `5/5` — та же проверка после сборки; расхождение
+  превращает успешную сборку в `exit 3` с подсказкой, что exe держит запущенный
+  процесс.
+- `nzl/src/overlay_windows.cpp`: первая строка консоли до всех статусов —
+  `[NZL r23] exe <путь> built YYYY-MM-DD HH:MM`.
+- `NZL_SOURCE_ROUND 23`, `NZL_SOURCE_ID "r23"`.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/fin5 …` + build: exit 0; `ctest` 6/6;
+  `nzl_il2cpp_tests`: `257 checks, 0 failures`.
+- `tools/check_overlay_compile.sh` -> `OVERLAY_COMPILE_OK`; `check_structs.py` ->
+  `STRUCT_MEMBERS_OK`; `check_win_types.py` -> `WIN_TYPES_OK`;
+  `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK (37 structs, 434 members)`;
+  `check_overlay_options.py` -> `OVERLAY_OPTIONS_OK`;
+  `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`; `check_ps1.py` ->
+  `PS1_CHECKS_OK`.
+
+### Не проверено в игре
+
+`not verified in-game`: живого процесса нет. Канал данных — зеркало логов в
+`Dropbox\NZL` (раунд 22) плюс теперь гарантия, что запускается именно собранный
+бинарь.
