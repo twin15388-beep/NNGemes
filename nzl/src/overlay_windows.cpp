@@ -229,7 +229,10 @@ inline constexpr AimTargetChoice kAimTargets[] = {
     {"Hands", {kPartHandL, kPartHandR, -1}, 2},
     {"Knees", {kPartKneeL, kPartKneeR, -1}, 2},
     {"Feet", {kPartFootL, kPartFootR, -1}, 2},
-    {"Nearest", {kPartHead, kPartChest, kPartPelvis}, 3},
+    // Nearest is head-or-chest on purpose. The pelvis is in the list for anyone
+    // who selects it explicitly, but as a fallback it is what put every box in the
+    // 10:12 log on "pick=pelvis" and dragged the reticle down the body.
+    {"Nearest", {kPartHead, kPartChest, -1}, 2},
 };
 inline constexpr int kAimTargetCount =
     static_cast<int>(sizeof(kAimTargets) / sizeof(kAimTargets[0]));
@@ -985,6 +988,12 @@ static std::atomic<uint32_t> g_overlay_paint_millifps{0};
 // the worker replaces the old "cam_lead_frames" guess with.
 static std::atomic<uint64_t> g_esp_publish_ms{0};
 static std::atomic<uint32_t> g_paint_lag_ms{0};
+// Boxes whose measured span was not a human height at that distance and were
+// replaced by the constant column. Reported every fifteen seconds: a number that
+// stays at zero means the rig is producing sane boxes and the "flies into the
+// sky" complaint was something else; a number close to the player count means
+// the part map is still the problem.
+static std::atomic<uint32_t> g_box_rejects{0};
 struct DictionaryStats {
   uint32_t count = 0, capacity = 0;
   size_t active_values = 0, class_matches = 0, read_failures = 0;
@@ -4715,6 +4724,18 @@ static void load_settings(Ctx& c) {
     log_line("[settings] revision 3: foot offset 0, head height 2.02, shoulder "
              "half 0.26 (measured)\n");
   }
+  if (c.settings_rev < 8) {
+    // Revision 8: the skeleton is off by default. The part map this build
+    // inherited does not match the game's joint order, so the fourteen-point
+    // figure came out as a bent sausage and the aim chased it. The box, the bars
+    // and the names stay; the skeleton is a menu toggle until the joint order is
+    // solved properly. The aim target is pinned back to the head as well.
+    c.show_skeleton = 0;
+    c.aim_bone = 0;
+    c.settings_rev = 8;
+    log_line("[settings] revision 8: skeleton off (the part map does not match this "
+             "game's joint order), aim target = Head\n");
+  }
 }
 static HWND g_game_wnd = nullptr;
 static Ctx* g_ctx = nullptr;
@@ -5886,7 +5907,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 {kPartElbowR, kPartHandR},    {kPartPelvis, kPartKneeL},
                 {kPartKneeL, kPartFootL},     {kPartPelvis, kPartKneeR},
                 {kPartKneeR, kPartFootR}};
-            if (e.part_count >= 6) {
+            // Drawn only when the rig passed the same test the aim uses. The
+            // fourteen-point body is a good drawing of a body only if the fourteen
+            // points are where the game keeps them; when the part map is wrong the
+            // result is the sausage the owner described, and the game's own
+            // two-hundred-joint hierarchy looks like a cloud. Neither is drawn any
+            // more: an untrusted rig shows the box, which is measured and checked.
+            if (e.rig_solid && e.part_count >= 12) {
               // One hairline over the dark underlay, and no joint dots. The dots
               // were the "cloud of points" that made a body look like a debug
               // render; the bones alone carry the pose. A circle around the head
@@ -5911,15 +5938,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         static_cast<int>(e.part_x[kPartHead]) + radius,
                         static_cast<int>(e.part_y[kPartHead]) + radius);
                 SelectObject(dc, head_brush);
-              }
-            } else if (e.skel_count > 1) {
-              SelectObject(dc, guide_pen);
-              for (int j = 0; j < e.skel_count; ++j) {
-                const int parent = e.skel_parent[j];
-                if (parent < 0 || parent >= e.skel_count) continue;
-                MoveToEx(dc, static_cast<int>(e.skel_x[parent]),
-                         static_cast<int>(e.skel_y[parent]), nullptr);
-                LineTo(dc, static_cast<int>(e.skel_x[j]), static_cast<int>(e.skel_y[j]));
               }
             }
           }
@@ -6753,9 +6771,19 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
     const uint32_t found = NaScan(pid, klass[0], start, candidates, 256, &next);
     for (uint32_t i = 0; i < found && !g_stop.load(); ++i) {
       const auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
-      if (!chain_classes_match(mem, candidate, klass)) continue;
+      if (!candidate.ok) continue;
+      // The dictionary decides, not the class pointers. The scan already found
+      // this object by the game class, so a resolved chain whose roster dictionary
+      // lists players is the match - the six-pointer class test rejected the two
+      // live candidates on attempt 1 in the 10:12 log and the scan spent the next
+      // thirty-nine regions finding nothing, which the owner saw as the ESP
+      // flickering on and off while "Waiting for validated battle object".
       const auto roster = nzl::read_dict(mem, candidate.dict, off);
       if (!roster || roster->count <= 0) continue;
+      if (!chain_classes_match(mem, candidate, klass))
+        log_line("[scan] candidate 0x%llX has %d players but disagrees on a class - "
+                 "using it anyway\n",
+                 static_cast<unsigned long long>(candidates[i]), roster->count);
       return candidates[i];
     }
     // The status text no longer carries the scan address: it changed on every
@@ -6987,7 +7015,14 @@ static void esp_worker(Ctx* ui) {
                                           : std::optional<nzl::DictHeader>{};
         const bool classes_ok = fresh.ok && chain_classes_match(*mem, fresh, klass);
         const bool roster_ok = fresh_roster && fresh_roster->count > 0;
-        if (!fresh.ok || !classes_ok || !roster_ok) {
+        // A resolved chain with a readable roster *is* the match we are in, whether
+        // or not the class pointers agree. The class test decides whether a new
+        // object found by the scan can be trusted; once thirty players are coming
+        // out of the dictionary, throwing them away is worse than any mismatch -
+        // and doing exactly that is what reconnected the overlay every five seconds
+        // in the motel. Only an unreadable roster counts towards a match change now.
+        if (fresh.ok && roster_ok && !classes_ok) log_chain_class_report(*mem, fresh, klass);
+        if (!fresh.ok || !roster_ok) {
           // One bad read used to be reported as "Match changed": the overlay
           // dropped the whole cache, resized the ESP to nothing and rescanned the
           // process for forty steps. In the motel that happened every few seconds
@@ -6996,10 +7031,9 @@ static void esp_worker(Ctx* ui) {
           // seconds - and the old chain, which still validates, is used until then.
           if (chain_fail_streak < 3) {
             ++chain_fail_streak;
-            log_chain_class_report(*mem, fresh, klass);
-            log_line("[chain] check %u/3 failed (resolve=%d classes=%d roster=%d count=%d) - "
+            log_line("[chain] check %u/3 failed (resolve=%d roster=%d count=%d) - "
                      "keeping the current match\n",
-                     chain_fail_streak, fresh.ok ? 1 : 0, classes_ok ? 1 : 0,
+                     chain_fail_streak, fresh.ok ? 1 : 0,
                      fresh_roster ? 1 : 0, fresh_roster ? fresh_roster->count : -1);
           } else {
             log_line("[chain] three failed checks in a row - treating this as a match change\n");
@@ -7643,14 +7677,43 @@ static void esp_worker(Ctx* ui) {
           // above a crouching, seated or prone body.
           {
             float top_y = e.hy, bottom_y = e.fy;
-            if (e.part_ok[kPartHead]) top_y = std::min(top_y, e.part_y[kPartHead]);
+            bool measured = false;
+            if (e.part_ok[kPartHead]) {
+              top_y = std::min(top_y, e.part_y[kPartHead]);
+              measured = true;
+            }
             float foot_y = -1.0e9f;
-            for (int side = kPartFootL; side <= kPartFootR; ++side)
-              if (e.part_ok[side]) foot_y = std::max(foot_y, e.part_y[side]);
+            for (int side = kPartFootL; side <= kPartFootR; ++side) {
+              if (!e.part_ok[side]) continue;
+              foot_y = std::max(foot_y, e.part_y[side]);
+              measured = true;
+            }
             if (foot_y > -1.0e8f) bottom_y = std::max(bottom_y, foot_y);
+            // "ESP flies up into the sky" is a measured box built from one wrong
+            // joint: the top came from whatever the part map called the head, and a
+            // stray joint above the character took the whole frame with it. The
+            // measured span is now checked against the height a 1.8 m body must have
+            // at this distance (focal * 1.8 / dist). A span more than 2.2x or less
+            // than 0.35x that, or a top above the top of the screen, is rejected and
+            // the constant column is drawn instead - never right about a crouch, but
+            // never in the sky either.
+            const float focal_px =
+                view.proj_y > 1.0e-4f ? (static_cast<float>(view.height) * 0.5f) / view.proj_y : 0.0f;
+            const float expected_h =
+                focal_px > 1.0f ? focal_px * 1.8f / std::max(e.dist, 0.5f) : 0.0f;
+            const float span = bottom_y - top_y;
+            const bool span_ok =
+                expected_h <= 1.0f || (span <= expected_h * 2.2f && span >= expected_h * 0.35f);
+            const bool top_ok = top_y > -0.35f * static_cast<float>(view.height);
+            const bool plausible = measured && span > 2.0f && span_ok && top_ok;
+            if (measured && !plausible) ++g_box_rejects;
+            if (!plausible) {
+              top_y = std::min(e.hy, e.fy);
+              bottom_y = std::max(e.hy, e.fy);
+            }
             e.top_y = top_y;
             e.bottom_y = bottom_y;
-            e.box_measured = e.part_ok[kPartHead] || foot_y > -1.0e8f;
+            e.box_measured = plausible;
           }
           // Three box fractions, filled only for a body whose hierarchy never
           // resolved. The side component of all three is zero, so this needs no
@@ -8330,6 +8393,13 @@ static void esp_worker(Ctx* ui) {
                                      view.fwd.z * view.up.z),
                  static_cast<double>(view.right.x * view.up.x + view.right.y * view.up.y +
                                      view.right.z * view.up.z));
+        {
+          const uint32_t rejects = g_box_rejects.exchange(0, std::memory_order_relaxed);
+          if (rejects) {
+            log_line("[box] %u measured boxes were not a human height at that distance "
+                     "and fell back to the constant column\n", rejects);
+          }
+        }
         log_line("[lens] cam+0x58=%.5f -> %.2f deg, mode=%d (%s), used=%d -> "
                  "vfov=%.2f hfov=%.2f aspect=%.3f | cam+0x60=%.5f\n",
                  static_cast<double>(cam_fov_cot), static_cast<double>(camera_fov_deg),
