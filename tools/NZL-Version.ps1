@@ -37,28 +37,55 @@ if (-not $sourceId) {
 }
 Write-Nzl "исходники: $sourceId (round $sourceRound)"
 
-$sources = @()
-foreach ($dir in @("nzl\src", "nzl\include", "nzl\client", "nzl\driver")) {
-    $path = Join-Path $root $dir
-    if (Test-Path $path) {
-        $sources += Get-ChildItem -Path $path -Recurse -Include *.cpp, *.h, *.c
-    }
-}
-$newestSource = ($sources | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-if ($newestSource) {
-    Write-Nzl ("самый свежий исходник: {0}  {1}" -f $newestSource.LastWriteTime, $newestSource.Name)
+# Каждый exe собран из СВОЕГО набора исходников, и сравнивать его надо именно с
+# этим набором, а не со всем деревом.
+#
+# Раньше здесь был один общий "самый свежий исходник" по всему nzl\src,
+# nzl\include, nzl\client и nzl\driver. Владелец 2026-12-02 получил из-за этого
+# красный вердикт на ЗДОРОВОЙ сборке: game_profile.h (его переписал repin) стал
+# новее nzl_launcher.exe, хотя лаунчер этот заголовок вообще не включает и
+# cmake его не пересобирает - время сборки у него старое совершенно законно.
+# Итог был тот самый, против которого этот скрипт и написан: настоящий статус
+# утонул в ложной тревоге, а build вернул exit 3 после успешной сборки.
+$exeSources = [ordered]@{
+    "nzl_overlay.exe"  = @("nzl\src\overlay_windows.cpp", "nzl\src\driver_memory_windows.cpp",
+                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
+                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
+                           "nzl\include", "nzl\client")
+    "nzl_probe.exe"    = @("nzl\src\probe_windows.cpp", "nzl\src\driver_memory_windows.cpp",
+                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
+                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
+                           "nzl\include", "nzl\client")
+    "nzl_studio.exe"   = @("nzl\src\main_windows.cpp", "nzl\src\driver_memory_windows.cpp",
+                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
+                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
+                           "nzl\include", "nzl\client")
+    # Лаунчер - отдельная цель: один .cpp и ни одного общего заголовка.
+    "nzl_launcher.exe" = @("nzl\src\nzl_launcher.cpp")
 }
 
-$exes = @(
-    "build-nzl\Release\nzl_overlay.exe",
-    "build-nzl\Release\nzl_probe.exe",
-    "build-nzl\Release\nzl_studio.exe",
-    "build-nzl\Release\nzl_launcher.exe"
-)
+function Newest-Source([string[]]$paths) {
+    $found = @()
+    foreach ($rel in $paths) {
+        $full = Join-Path $root $rel
+        if (-not (Test-Path $full)) { continue }
+        $item = Get-Item $full
+        if ($item.PSIsContainer) {
+            $found += Get-ChildItem -Path $full -Recurse -Include *.cpp, *.h, *.c -ErrorAction SilentlyContinue
+        } else {
+            $found += $item
+        }
+    }
+    return ($found | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+}
+
 $stale = $false
 $missing = 0
-foreach ($rel in $exes) {
+$checked = 0
+foreach ($name in $exeSources.Keys) {
+    $rel = "build-nzl\Release\$name"
     $path = Join-Path $root $rel
+    $newest = Newest-Source $exeSources[$name]
     if (-not (Test-Path $path)) {
         Write-Nzl "НЕТ:      $rel"
         ++$missing
@@ -66,16 +93,23 @@ foreach ($rel in $exes) {
     }
     $item = Get-Item $path
     $verdict = "ок"
-    if ($newestSource -and $item.LastWriteTime -lt $newestSource.LastWriteTime) {
-        $verdict = "СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build"
+    if ($newest -and $item.LastWriteTime -lt $newest.LastWriteTime) {
+        $verdict = "СТАРШЕ СВОИХ ИСХОДНИКОВ ($($newest.Name)) - пересобери: .\NZL.bat build"
         $stale = $true
     }
-    Write-Nzl ("{0,-9} {1}  {2}  [{3}]" -f "", $item.LastWriteTime, $rel, $verdict)
+    ++$checked
+    Write-Nzl ("{0}  {1,-16} [{2}]" -f $item.LastWriteTime, $name, $verdict)
+}
+if ($checked -eq 0 -and $missing -eq 0) {
+    Write-Nzl "в build-nzl\Release нет ни одного exe - сначала .\NZL.bat build"
+    exit 1
 }
 
 if ($stale -or $missing) {
     Write-Nzl "этот exe не соответствует ветке, которую ты тянешь - строки из его лога ничего не доказывают"
     exit 1
 }
-Write-Nzl "все exe свежее исходников"
+Write-Nzl "все exe свежее ИХ СОБСТВЕННЫХ исходников"
+Write-Nzl "(файлы, которые в цель не входят, намеренно не учитываются: game_profile.h "
+Write-Nzl " обновляет repin, и лаунчер от него не зависит)"
 exit 0

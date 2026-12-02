@@ -112,23 +112,47 @@ if (Test-Path $repin) {
 # ---- 3. сборка -----------------------------------------------------------
 Write-Nzl "3/6 сборка (драйвер + приложения + тесты)"
 $buildAll = Join-Path $PSScriptRoot "NZL-BuildAll.ps1"
+$buildOk = $false
+$packageNote = ""
 if ($SkipBuild) {
     Write-Nzl "    пропущено (-SkipBuild)"
 } elseif (-not (Test-Path $buildAll)) {
     Write-Warn2 "    нет tools\NZL-BuildAll.ps1"
     $fail = 1
 } else {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $buildAll
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn2 "    сборка упала (exit $LASTEXITCODE) - архив с одним build-nzl не делать"
+    # BuildAll намеренно НЕ считает провал однофайлового пакета провалом сборки:
+    # пакет - удобство, а exe и тесты - контракт. 2026-12-02 на машине владельца
+    # пакет упал (нет kdmapper.exe), exe собрались и ctest был 7/7, а вся команда
+    # отчиталась "сборка упала" - два разных факта слились в одно слово. Вердикт
+    # берётся из тестов, а про пакет говорится отдельной строкой.
+    $buildOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $buildAll 2>&1
+    $buildOutput | ForEach-Object { Write-Host $_ }
+    $buildExit = $LASTEXITCODE
+    $testsPassed = (($buildOutput | Select-String -SimpleMatch "100% tests passed").Count -gt 0)
+    if ($buildExit -eq 0) {
+        $buildOk = $true
+    } elseif ($testsPassed) {
+        $buildOk = $true
+        $packageNote = "сборка и тесты прошли; упал опциональный шаг после них (exit $buildExit)"
+        Write-Warn2 "    $packageNote"
+        Write-Warn2 "    обычно это NZL-Studio.exe: нет nzl\driver\kdmapper.exe."
+        Write-Warn2 "    один раз: .\NZL.bat getkdmapper   (для оверлея он не нужен)"
+        Write-Warn2 "    ctest зелёный, поэтому переносим собранные exe."
+    } else {
+        Write-Warn2 "    сборка упала (exit $buildExit) - архив с одним build-nzl не делать"
         $fail = 1
     }
 }
 
 # ---- 4. exe свежее исходников? ------------------------------------------
+# Спрашивать имеет смысл только когда сборка реально дала эти exe: после
+# упавшей сборки вопрос превращает "компиляция остановилась" в "этот exe
+# устарел", то есть в вторую, постороннюю ошибку.
 Write-Nzl "4/6 проверка, что exe собран из этих исходников"
 $version = Join-Path $PSScriptRoot "NZL-Version.ps1"
-if (Test-Path $version) {
+if (-not $buildOk) {
+    Write-Warn2 "    пропущено: сборка не дала exe, проверять нечего"
+} elseif (Test-Path $version) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $version
     if ($LASTEXITCODE -ne 0) {
         Write-Warn2 "    exe старше исходников (или его нет) - запускать его нельзя."
@@ -167,7 +191,7 @@ if ($items.Count -eq 0) {
 
 $binZip = $null
 $binDir = Join-Path $root "build-nzl\Release"
-if ((Test-Path $binDir) -and -not $SkipBuild -and $fail -eq 0) {
+if ((Test-Path $binDir) -and $buildOk -and $fail -eq 0) {
     $binZip = Join-Path $Out "nzl-bin-$sourceId-$stamp.zip"
     try {
         Compress-Archive -Path (Join-Path $binDir "*") -DestinationPath $binZip -Force
@@ -192,7 +216,9 @@ $manifest = [ordered]@{
     user          = $env:USERNAME
     src_archive   = if (Test-Path $srcZip) { Split-Path $srcZip -Leaf } else { $null }
     bin_archive   = if ($binZip) { Split-Path $binZip -Leaf } else { $null }
-    build_ok      = ($fail -eq 0)
+    build_ok      = $buildOk
+    transfer_ok   = ($fail -eq 0)
+    package_note  = $packageNote
 }
 $manifestPath = Join-Path $Out "transfer-manifest.json"
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8

@@ -107,11 +107,15 @@ int main(){
     C(!nzl::world_position_plausible({5000.0f, 31.0f, 15.0f}, local));
     C(!nzl::world_position_plausible({-24.0f, 900.0f, 15.0f}, local));
     C(!nzl::world_position_plausible({std::nanf(""), 31.0f, 15.0f}, local));
-    std::vector<uint8_t> blob(0x60, 0);
+    // Not `blob`: that name is already a lambda at the top of this function and
+    // MSVC says so (C4456, "declaration hides previous local declaration"). It is
+    // a warning for now, but with /W4 + warnings-as-errors it is a build stop, so
+    // the shadowing goes away while it is still cheap.
+    std::vector<uint8_t> probe_block(0x60, 0);
     const float row[3] = {-31.5f, 31.42f, 17.25f};
-    std::memcpy(blob.data() + 0x28, row, sizeof(row));
+    std::memcpy(probe_block.data() + 0x28, row, sizeof(row));
     nzl::Vec3f hit{};
-    C(nzl::scan_world_position(blob.data(), blob.size(), local, hit));
+    C(nzl::scan_world_position(probe_block.data(), probe_block.size(), local, hit));
     C(std::fabs(hit.x + 31.5f) < 0.001f && std::fabs(hit.z - 17.25f) < 0.001f);
     std::vector<uint8_t> empty(0x60, 0);
     C(!nzl::scan_world_position(empty.data(), empty.size(), local, hit));

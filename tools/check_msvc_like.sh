@@ -43,7 +43,10 @@ fi
 # and are the mistakes that have actually reached the owner's build before.
 # -c -o: zig cannot write its own object for -fsyntax-only in some sandboxes,
 # and a cache failure must not read as a compiler error.
-FLAGS="-std=c++20 -c -o /tmp/nzl_msvclike.o -Werror=vla-cxx-extension -Werror=return-type"
+# -Wshadow is MSVC's C4456: a local declaration hiding another one. On the
+# owner's build 2026-12-02 that warning appeared in test_pipeline.cpp; with
+# /W4 plus warnings-as-errors it becomes a build stop, so it is caught here.
+FLAGS="-std=c++20 -c -o /tmp/nzl_msvclike.o -Werror=vla-cxx-extension -Werror=return-type -Wshadow -Werror=shadow"
 fail=0
 n=0
 
@@ -73,6 +76,6 @@ for header in nzl/include/nzl/na_*.h nzl/include/nzl/nzl_version.h; do
 done
 
 if [ "$fail" -eq 0 ]; then
-  echo "MSVC_LIKE_OK ($n translation units, -Wvla-cxx-extension as an error)"
+  echo "MSVC_LIKE_OK ($n translation units; VLA and shadowing as errors)"
 fi
 exit "$fail"
