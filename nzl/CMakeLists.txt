@@ -69,6 +69,21 @@ target_link_libraries(nzl_skeleton_tests PRIVATE nzl_core)
 nzl_no_vla(nzl_skeleton_tests)
 add_test(NAME nzl_skeleton_tests COMMAND nzl_skeleton_tests)
 
+# Class discovery without a profile: the metadata/code-gen registrations (Unity 6)
+# and, when those yield nothing, the metadata string table plus the driver's
+# value scan. Ported from Round 28 of the parallel branch, where this is the
+# mechanism that found the owner's classes on 2026-12-02 after every
+# profile-driven anchor had failed. Headers only, no new runtime dependency.
+add_executable(nzl_discover_tests tests/test_discover.cpp)
+target_link_libraries(nzl_discover_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_discover_tests)
+add_test(NAME nzl_discover_tests COMMAND nzl_discover_tests)
+
+add_executable(nzl_names_tests tests/test_names.cpp)
+target_link_libraries(nzl_names_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_names_tests)
+add_test(NAME nzl_names_tests COMMAND nzl_names_tests)
+
 # Driver wire protocol: layout ABI, address validation, batch checks, the
 # kernel scan state machine and the PEB module walk. Host-side only; the
 # same headers are compiled into driver.sys by MSVC+WDK.

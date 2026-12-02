@@ -27,6 +27,12 @@
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
+// Layout-independent discovery, ported from Round 28. On Unity 6 the IL2CPP
+// anchor cannot locate classes (Il2CppType holds a metadata handle), so a probe
+// report that omits this cannot explain a session.
+#include "nzl/il2cpp_discover.h"
+#include "nzl/il2cpp_names.h"
+#include "nzl/discover_patch.h"
 #include "nzl/nzl_version.h"
 #include "nzl/nzl_diag.h"
 #include "../client/sc_client.h"
@@ -463,6 +469,7 @@ int main(int argc, char** argv) {
   // the route that survives a patch, and its log lines are paste-ready for
   // game_profile.h.
   uint64_t anchored[7]{};
+  const size_t anchor_count = std::min<size_t>(profile.type_info.size(), 7);
   na_il2cpp_layout anchor_layout{};
   bool anchor_ok = false;
   if (transport && ga) {
@@ -518,7 +525,6 @@ int main(int argc, char** argv) {
              static_cast<unsigned>(anchor_layout.image_name_off),
              static_cast<unsigned>(anchor_layout.image_name_evidence));
         const char* anchor_names[7] = {};
-        const size_t anchor_count = std::min<size_t>(profile.type_info.size(), 7);
         for (size_t i = 0; i < anchor_count; ++i)
           anchor_names[i] = profile.type_info[i].class_name.data();
         const NA_U32 anchor_found =
@@ -564,6 +570,113 @@ int main(int argc, char** argv) {
              anchor_ok ? "ANCHOR_OK" : "ANCHOR_PARTIAL",
              static_cast<unsigned>(anchor_found), anchor_count);
       }
+    }
+    // ---- discovery by name: the route that works on Unity 6 ---------------
+    // See nzl/il2cpp_names.h. A probe report without this cannot explain a build
+    // where the anchor reports partial success and no class is usable, which is
+    // exactly the state this session has been stuck in.
+    if (!anchor_ok) {
+      struct ProbeReader : nzl::discover::Reader {
+        UINT32 target = 0;
+        bool read(uint64_t address, void* out, size_t size) override {
+          return NaRead(target, address, size, out);
+        }
+        bool read_words(const uint64_t* addresses, uint64_t* values, size_t count) override {
+          bool ok = true;
+          for (size_t base = 0; base < count; base += NA_BATCH_MAX) {
+            const size_t n = std::min<size_t>(NA_BATCH_MAX, count - base);
+            NaItem items[NA_BATCH_MAX] = {};
+            for (size_t i = 0; i < n; ++i) {
+              items[i].address = addresses[base + i];
+              items[i].offset = static_cast<NA_U32>(i * 8u);
+              items[i].size = 8u;
+            }
+            uint64_t words[NA_BATCH_MAX] = {};
+            if (!NaBatchRead(target, items, static_cast<UINT32>(n), words,
+                             static_cast<UINT32>(n * 8u)))
+              ok = false;
+            for (size_t i = 0; i < n; ++i) values[base + i] = words[i];
+          }
+          return ok;
+        }
+      } disc_reader;
+      disc_reader.target = static_cast<UINT32>(pid);
+      std::vector<std::string> wanted;
+      for (const auto& slot : profile.type_info) wanted.emplace_back(slot.class_name);
+      const std::vector<std::pair<std::string, uint64_t>> registrations = {
+          {"metareg", nzl::discover::kMetaRegRva},
+          {"codereg", nzl::discover::kCodeGenRva}};
+      logf("[discover] scanning registrations for %zu class names\n", wanted.size());
+      auto disc_report =
+          nzl::discover::discover(disc_reader, ga, anchor_pe.size_of_image, wanted,
+                                 registrations);
+      for (const auto& note : disc_report.notes) logf("[discover] %s\n", note.c_str());
+      if (disc_report.classes.size() < 3) {
+        std::vector<nzl::discover::Region> regions;
+        uint64_t region_address = 0x10000;
+        for (int i = 0; i < 60000 && region_address < 0x00007FFFFFFFFFFFull; ++i) {
+          NaRegion region{};
+          if (!NaQueryRegion(static_cast<UINT32>(pid), region_address, &region)) break;
+          const uint64_t next = region.base + (region.size ? region.size : 0x1000);
+          if (next <= region_address) break;
+          const uint32_t protection = region.protect & 0xFF;
+          const bool readable = region.state == 0x1000 && protection != 0x01 &&
+                                protection != 0x00 && !(region.protect & 0x100);
+          if (readable && region.size)
+            regions.push_back(nzl::discover::Region{region.base, region.size});
+          region_address = next;
+        }
+        struct ProbeFinder : nzl::discover::PointerFinder {
+          UINT32 target = 0;
+          size_t find(uint64_t value, std::vector<uint64_t>& out, size_t limit) override {
+            if (!target) return 0;
+            const size_t before = out.size();
+            uint64_t start = 0x10000;
+            uint64_t batch[256] = {};
+            for (int round = 0; round < 8192 && start; ++round) {
+              uint64_t next = 0;
+              const uint32_t found = NaScan(target, value, start, batch,
+                                            static_cast<uint32_t>(std::size(batch)), &next);
+              for (uint32_t i = 0; i < found && out.size() < before + limit; ++i)
+                out.push_back(batch[i]);
+              if (!next || next <= start) break;
+              start = next;
+              if (out.size() >= before + limit) break;
+            }
+            return out.size() - before;
+          }
+        } finder;
+        finder.target = static_cast<UINT32>(pid);
+        const size_t notes_before = disc_report.notes.size();
+        logf("[discover] registrations gave %zu classes; name scan over %zu regions\n",
+             disc_report.classes.size(), regions.size());
+        nzl::discover::discover_by_names(disc_reader, regions, wanted, disc_report,
+                                         nzl::discover::NameScanLimits{}, {}, &finder);
+        for (size_t i = notes_before; i < disc_report.notes.size(); ++i)
+          logf("[discover] %s\n", disc_report.notes[i].c_str());
+      }
+      for (const auto& hit : disc_report.classes)
+        logf("[discover] %-24s klass=0x%llx name+0x%x\n", hit.name.c_str(),
+             static_cast<unsigned long long>(hit.klass), hit.name_offset);
+      for (const auto& field_line : disc_report.field_lines)
+        logf("[field] %s\n", field_line.c_str());
+      logf("[discover] RESULT: source=%s classes=%zu of %zu\n",
+           disc_report.source.empty() ? "none" : disc_report.source.c_str(),
+           disc_report.classes.size(), wanted.size());
+      for (size_t i = 0; i < anchor_count && i < 7; ++i) {
+        if (anchored[i]) continue;
+        for (const auto& hit : disc_report.classes) {
+          if (hit.name != wanted[i]) continue;
+          anchored[i] = hit.klass;
+          if (hit.name_offset) offsets.il2cpp_class_name = hit.name_offset;
+          break;
+        }
+      }
+      anchor_ok = true;
+      for (size_t i = 0; i < anchor_count && i < 7; ++i)
+        if (!anchored[i]) anchor_ok = false;
+      logf("[il2cpp] after discovery: %s\n",
+           anchor_ok ? "all classes located" : "still partial");
     }
   }
 

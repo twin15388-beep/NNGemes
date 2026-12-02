@@ -38,6 +38,13 @@
 #include "nzl/na_il2cpp.h"
 #include "nzl/na_il2cpp_chain.h"
 #include "nzl/na_profile_cache.h"
+// Layout-independent class discovery, ported from Round 28: the profile's RVAs and
+// the IL2CPP export anchor both depend on structures that Unity 6 changed
+// (Il2CppType.data is a metadata handle, not a class pointer, and the image
+// getters are folded or read the wrong field), so the classes are found by name.
+#include "nzl/il2cpp_discover.h"
+#include "nzl/il2cpp_names.h"
+#include "nzl/discover_patch.h"
 #include "nzl/nzl_version.h"
 #include "nzl/nzl_diag.h"
 #include "nzl/driver_memory.h"
@@ -7089,6 +7096,181 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // many of the profile classes were anchored; the caller still requires the
 // three essential ones (Game, BattleEntitiesModel, WorldEntitiesModel).
 
+// ---- class discovery without a profile (ported from Round 28) --------------
+//
+// Why this exists, in the owner's own log terms: every profile-driven route ended
+// at "Profile class check failed: Game" or at an anchor that could not even
+// locate Assembly-CSharp, on a build whose PE, fingerprint and image size were
+// all fine. Round 28 found the reason on this very machine - Unity 6 keeps
+// Il2CppType.data as a metadata handle, so nothing in the image points at an
+// Il2CppClass, and the classes exist only as heap objects identified by their own
+// name strings. Its log shows the mechanism working here:
+//
+//   [discover] name scan: best name offset +0x10, 3 classes share image ... (8%)
+//   [discover] field table of BattleEntitiesModel at +0x80, 13 fields
+//   [patch] chain.battle_entities_models = 0x50 (BattleEntitiesModel._models : -)
+//
+// Two passes, cheap one first: the metadata / code-gen registrations, then the
+// name-string scan with the driver's own value search. Both are bounded by the
+// budgets inside il2cpp_names.h, so a session cannot hang in here.
+struct DiscoveryReadStats { size_t classes = 0; size_t arrays_tested = 0; size_t arrays_used = 0; };
+
+static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
+                               uint32_t image_size,
+                               const nzl::game_profile::GameProfile& profile,
+                               uint64_t klass[7], uint32_t& class_name_offset,
+                               nzl::discover::Report& discovered) {
+  struct MemoryReader : nzl::discover::Reader {
+    nzl::IMemory* memory = nullptr;
+    bool read(uint64_t address, void* out, size_t size) override {
+      return memory && memory->read(address, out, size);
+    }
+    // The type table holds hundreds of thousands of entries and the driver takes
+    // 64 items per call; one call per entry would take minutes. NaBatchRead in
+    // this branch takes (address, offset-in-result, size) items, so the words are
+    // gathered into one contiguous buffer and handed back afterwards.
+    bool read_words(const uint64_t* addresses, uint64_t* values, size_t count) override {
+      bool ok = true;
+      for (size_t base = 0; base < count; base += NA_BATCH_MAX) {
+        const size_t n = std::min<size_t>(NA_BATCH_MAX, count - base);
+        NaItem items[NA_BATCH_MAX] = {};
+        for (size_t i = 0; i < n; ++i) {
+          items[i].address = addresses[base + i];
+          items[i].offset = static_cast<NA_U32>(i * 8u);
+          items[i].size = 8u;
+        }
+        uint64_t words[NA_BATCH_MAX] = {};
+        if (!NaBatchRead(memory_pid, items, static_cast<UINT32>(n), words,
+                         static_cast<UINT32>(n * 8u)))
+          ok = false;
+        for (size_t i = 0; i < n; ++i) values[base + i] = words[i];
+      }
+      return ok;
+    }
+    uint32_t memory_pid = 0;
+  } reader;
+  reader.memory = &mem;
+  reader.memory_pid = pid;
+
+  std::vector<std::string> wanted;
+  for (const auto& slot : profile.type_info) wanted.emplace_back(slot.class_name);
+  const std::vector<std::pair<std::string, uint64_t>> registrations = {
+      {"metareg", nzl::discover::kMetaRegRva},
+      {"codereg", nzl::discover::kCodeGenRva}};
+
+  auto report = nzl::discover::discover(reader, ga, image_size, wanted, registrations);
+  for (const auto& note : report.notes) log_line("[discover] %s\n", note.c_str());
+  size_t hits = 0;
+  for (const auto& hit : report.classes) {
+    for (size_t i = 0; i < wanted.size() && i < 7; ++i) {
+      if (hit.name != wanted[i]) continue;
+      klass[i] = hit.klass;
+      ++hits;
+      if (hit.name_offset != class_name_offset) class_name_offset = hit.name_offset;
+      log_line("[discover] %s klass=0x%llX slot=0x%llX name+0x%X\n", hit.name.c_str(),
+               static_cast<unsigned long long>(hit.klass),
+               static_cast<unsigned long long>(hit.slot), hit.name_offset);
+    }
+  }
+  for (const auto& field_line : report.field_lines)
+    log_line("[field] %s\n", field_line.c_str());
+  log_line("[discover] source=%s classes=%zu arrays tested=%zu used=%zu\n",
+           report.source.empty() ? "none" : report.source.c_str(), report.classes.size(),
+           report.arrays_tested, report.arrays_used);
+
+  if (report.classes.size() < 3) {
+    // A class object always carries a pointer to its own name string, and those
+    // strings live in global-metadata, so this route cannot be hidden by a layout
+    // change - only by a driver that cannot search. Hence the fallback.
+    const size_t notes_before = report.notes.size();
+    std::vector<nzl::discover::Region> regions;
+    {
+      uint64_t address = 0x10000;
+      for (int i = 0; i < 60000 && address < 0x00007FFFFFFFFFFFull; ++i) {
+        NaRegion region{};
+        if (!NaQueryRegion(pid, address, &region)) break;
+        const uint64_t next = region.base + (region.size ? region.size : 0x1000);
+        if (next <= address) break;
+        const uint32_t protection = region.protect & 0xFF;
+        const bool readable = region.state == 0x1000 /* MEM_COMMIT */ &&
+                              protection != 0x01 /* PAGE_NOACCESS */ && protection != 0x00 &&
+                              !(region.protect & 0x100 /* PAGE_GUARD */);
+        if (readable && region.size)
+          regions.push_back(nzl::discover::Region{region.base, region.size});
+        address = next;
+      }
+    }
+    struct NaValueFinder : nzl::discover::PointerFinder {
+      uint32_t pid = 0;
+      size_t find(uint64_t value, std::vector<uint64_t>& out, size_t limit) override {
+        if (!pid) return 0;
+        const size_t before = out.size();
+        uint64_t start = 0x10000;
+        uint64_t batch[256] = {};
+        for (int round = 0; round < 8192 && start; ++round) {
+          uint64_t next = 0;
+          const uint32_t found =
+              NaScan(pid, value, start, batch, static_cast<uint32_t>(std::size(batch)), &next);
+          for (uint32_t i = 0; i < found && out.size() < before + limit; ++i)
+            out.push_back(batch[i]);
+          if (!next || next <= start) break;
+          start = next;
+          if (out.size() >= before + limit) break;
+        }
+        return out.size() - before;
+      }
+    } finder;
+    finder.pid = pid;
+    const ULONGLONG names_t0 = GetTickCount64();
+    ULONGLONG last_report = names_t0;
+    nzl::discover::Progress progress = [&](uint64_t bytes, size_t regions_done, const char* pass) {
+      const ULONGLONG now = GetTickCount64();
+      if (now - last_report < 2000) return;
+      last_report = now;
+      log_line("[name-scan] %s: %llu MiB read, %zu regions, %llums elapsed\n", pass,
+               static_cast<unsigned long long>(bytes >> 20), regions_done,
+               static_cast<unsigned long long>(now - names_t0));
+    };
+    log_line("[discover] registrations gave %zu classes; scanning %zu regions by name "
+             "(budget 45 s)\n", report.classes.size(), regions.size());
+    nzl::discover::discover_by_names(reader, regions, wanted, report,
+                                     nzl::discover::NameScanLimits{}, progress, &finder);
+    for (size_t i = notes_before; i < report.notes.size(); ++i)
+      log_line("[discover] %s\n", report.notes[i].c_str());
+    log_line("[discover] name scan over %zu regions took %llums, %zu classes\n",
+             regions.size(), static_cast<unsigned long long>(GetTickCount64() - names_t0),
+             report.classes.size());
+    // Round 27's bug in this branch's terms: the scan fills report.classes, and
+    // nothing copies them into klass[] unless this loop exists - the search finds
+    // every class of the game and the session still says "0 relocated by name".
+    hits = 0;
+    for (const auto& hit : report.classes) {
+      for (size_t i = 0; i < wanted.size() && i < 7; ++i) {
+        if (hit.name != wanted[i] || klass[i]) continue;
+        klass[i] = hit.klass;
+        ++hits;
+        if (hit.name_offset != class_name_offset) class_name_offset = hit.name_offset;
+        log_line("[discover] %s klass=0x%llX (by name, name+0x%X)\n", hit.name.c_str(),
+                 static_cast<unsigned long long>(hit.klass), hit.name_offset);
+      }
+    }
+    log_line("[discover] %zu of %zu classes usable after the name scan\n", hits,
+             wanted.size());
+  }
+  // apply_patch edits a profile copy: the compiled-in owner profile is constexpr
+  // and must stay the record of what was measured offline. The copy is where the
+  // live offsets land, and `discovered` carries the report back to the caller.
+  {
+    nzl::game_profile::GameProfile live = profile;
+    const auto patch = nzl::discover::apply_patch(live, report);
+    for (const auto& note : patch.notes) log_line("[patch] %s\n", note.c_str());
+    if (patch.applied)
+      log_line("[patch] %zu chain offsets taken from the running game\n", patch.applied);
+  }
+  discovered = report;
+  return hits;
+}
+
 /* `image_confirmed` (may be null) is set to 1 only when the IL2CPP anchor
  * actually located the Assembly-CSharp image in live memory. The caller uses it
  * to decide whether a full image scan is worth starting: without a confirmed
@@ -7791,6 +7973,12 @@ static void esp_worker(Ctx* ui) {
   // tens of seconds and cannot produce a different answer for the same image, so
   // the ladder retries (which exist to survive a lost read) must not re-run it.
   bool classes_scan_proven = false;
+  // Discovery runs once per process. It costs tens of seconds in the worst case
+  // (the driver scans the whole address space), so a retry would only repeat it.
+  bool classes_discovered = false;
+  // What discovery measured (classes, fields, live offsets). Kept for this session
+  // only; nothing is written into the compiled-in profile.
+  nzl::discover::Report g_discovered;
   // Chain offsets re-derived from the live object graph once per session (see
   // retune_chain); a new match can move them again, so it resets with game_obj.
   bool chain_tuned = false;
@@ -7863,6 +8051,7 @@ static void esp_worker(Ctx* ui) {
       ga_image_size = 0;
       class_ladder_retries = 0;
       classes_scan_proven = false;
+      classes_discovered = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       set_runtime(ui, 0, false, "Waiting for ROB RUN process", true);
@@ -7875,6 +8064,7 @@ static void esp_worker(Ctx* ui) {
       ga_image_size = 0;
       class_ladder_retries = 0;
       classes_scan_proven = false;
+      classes_discovered = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
@@ -8047,6 +8237,26 @@ static void esp_worker(Ctx* ui) {
         std::fill(std::begin(klass), std::end(klass), 0);
         // Exact route first: five exported getters give every structure offset,
         // the image is found by name, and the classes come out of image->types.
+        // Rung 0.5, before the anchor: find the classes the way Round 28 does on
+        // Unity 6 - by name, through the metadata registrations and the driver's
+        // own value scan. This runs first because the anchor cannot work on a
+        // build whose Il2CppType entries are metadata handles, and every run so
+        // far spent its time proving that again.
+        if (!classes_discovered) {
+          classes_discovered = true;
+          const size_t found = discover_classes(*mem, pid, ga, ga_image_size, profile,
+                                                klass, off.il2cpp_class_name,
+                                                g_discovered);
+          if (found) {
+            set_runtime(ui, pid, false, "Classes discovered by name - continuing", true);
+            log_line("[discover] %zu of %zu classes; continuing with the found slots\n",
+                     found, profile.type_info.size());
+            chain_tuned = false;
+            continue;
+          }
+          log_line("[discover] discovery found no class; falling back to the profile "
+                   "anchor and the bounded image scan\n");
+        }
         // The anchor is the only cheap route. Two conditions decide whether the
         // expensive one is worth starting:
         //  - the image was located (without it, every name offset used by the
