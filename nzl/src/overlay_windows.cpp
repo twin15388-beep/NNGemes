@@ -7758,6 +7758,14 @@ static void esp_worker(Ctx* ui) {
   // retune_chain); a new match can move them again, so it resets with game_obj.
   bool chain_tuned = false;
   uint64_t ga = 0, klass[7] = {}, game_obj = 0;
+  // SizeOfImage of the loaded GameAssembly, read once per process. It lived
+  // inside the per-iteration block, so on the ladder retries it was 0 again: the
+  // owner's 2026-12-02 19:36 log shows the first anchor printing
+  // "profile image 0x9085000" and the two retries printing "profile image 0x0",
+  // with "PE size unreadable" in the status line even though the PE had just
+  // been parsed successfully. It is a property of the mapped image, not of the
+  // attempt, so it belongs to the session state.
+  uint32_t ga_image_size = 0;
   const char* failed_class = nullptr;
   nzl::Offsets off(profile);
   nzl::ChainResult chain;
@@ -7815,6 +7823,7 @@ static void esp_worker(Ctx* ui) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = 0; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      ga_image_size = 0;
       class_ladder_retries = 0;
       classes_scan_proven = false;
       projection.reset(); last_projection_check = 0;
@@ -7826,6 +7835,7 @@ static void esp_worker(Ctx* ui) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = pid; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      ga_image_size = 0;
       class_ladder_retries = 0;
       classes_scan_proven = false;
       projection.reset(); last_projection_check = 0;
@@ -7856,7 +7866,6 @@ static void esp_worker(Ctx* ui) {
       set_runtime(ui, pid, false, "Build profile is incomplete; offsets blocked", true);
       Sleep(2000); continue;
     }
-    uint32_t ga_image_size = 0;
     if (!profile_identity_checked) {
       profile_identity_checked = true;
       set_runtime(ui, pid, false, "Checking GameAssembly fingerprint...", false);

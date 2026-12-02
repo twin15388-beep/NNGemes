@@ -165,6 +165,9 @@ struct Layout {
   bool strip_exports = false;
   bool break_class_name_export = false;
   bool break_types_export = false;
+  /* A stub that decodes to +0 (indistinguishable from "field at offset 0"), the
+   * shape the live build showed for il2cpp_image_get_name on 2026-12-02. */
+  bool image_name_decode_zero = false;
 };
 
 const char* kAllNames[] = {"Object",          "Game",           "GameModel",
@@ -379,9 +382,14 @@ void build_world(World& w) {
   } else {
     emit(w.stub_rva[0], code, mov_field(L.class_name_off, code));
   }
-  /* il2cpp_image_get_name */
+  /* il2cpp_image_get_name. `decode_off == 0` means "this prologue is not
+   * decodable": emit `mov rax,[rcx]` (still a field, but at +0) so the decoder
+   * reports a 0 displacement exactly as it does on the live build. A `mov` with
+   * disp8 0 would be the same bytes, so the zero displacement is what the
+   * production code has to reject, not something the fixture can hide. */
   emit(w.stub_rva[1], code,
-       mov_field(L.image_name_decode_off ? L.image_name_decode_off : L.image_name_off,
+       mov_field(L.image_name_decode_zero ? 0u
+                 : (L.image_name_decode_off ? L.image_name_decode_off : L.image_name_off),
                  code));
   /* il2cpp_image_get_class: mov rax,[rcx+N]; mov rax,[rax+rdx*8]; ret */
   {
@@ -782,6 +790,81 @@ void test_layout_d_no_exports() {
   CHECK_EQ(L.image_va, 0ull);
 }
 
+
+/* Round 25g, from the owner's 2026-12-02 19:36 log:
+ *
+ *   [il2cpp] exports 3/5 (2 decoded to a field): class_name=+0x10 image_name=+0x0
+ *            types=+0x0 type_count=+0x0 domain=0x1DFC9BE2FC0
+ *   [il2cpp] image: domain walked, nothing named Assembly-CSharp.dll
+ *
+ * A getter whose prologue the decoder cannot read lands on "field at +0" and was
+ * counted as a measurement. For Il2CppImage that is doubly wrong: +0 is
+ * imageDefinition. Two things are pinned here - the decode of +0 is not evidence,
+ * and image->types is still findable (six reads) when that getter is dead. */
+void test_layout_g_zero_decode() {
+  std::printf("-- layout G: image getters decode to +0; image and types are probed\n");
+  World w;
+  w.layout.image_name_decode_zero = true;   /* the decoder's "I cannot read this" */
+  w.layout.image_name_off = 0x10;
+  w.layout.break_types_export = true;
+  build_world(w);
+  w.reader.space = &w.space;
+
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout L{};
+  char why[256] = {0};
+  CHECK(na_il2cpp_pe_parse(read_cb, &w.reader, kImageBase, &pe, why, sizeof(why)));
+  const NA_U32 got = na_il2cpp_measure(read_cb, &w.reader, kImageBase, &pe, &L, why,
+                                       sizeof(why));
+  CHECK(got >= 1u);                       /* the domain still counts */
+  CHECK_EQ(L.image_name_off, 0u);         /* not accepted as +0 */
+  CHECK(L.image_name_evidence == NA_IL2CPP_EV_NONE);
+  CHECK_EQ(L.image_name_decode_zero, 1u);
+  CHECK_EQ(L.image_types_off, 0u);
+  CHECK(L.types_decode_zero == 1u || L.image_types_off == 0u);
+
+  /* The image is still found: the probe pass does not need the decode. */
+  CHECK(na_il2cpp_find_image(read_cb, &w.reader, &L, "Assembly-CSharp.dll", why,
+                             sizeof(why)));
+  CHECK_EQ(L.image_va, w.image_va);
+  CHECK_EQ(L.image_name_off, 0x10u);
+  CHECK(L.image_name_evidence == NA_IL2CPP_EV_PROBE);
+
+  /* image->types found at a known offset, because the getter gave nothing. */
+  NA_U64 klasses[kWantedCount] = {0};
+  const NA_U32 found = na_il2cpp_find_classes(read_cb, &w.reader, &L, kWanted, kWantedCount,
+                                              klasses, 0, why, sizeof(why));
+  CHECK_EQ(found, kWantedCount);
+  for (NA_U32 i = 0; i < kWantedCount; ++i) CHECK_EQ(klasses[i], w.klass[kWanted[i]]);
+  CHECK(L.types_evidence == NA_IL2CPP_EV_PROBE);
+}
+
+/* The name offset is the third casualty of the same decoder: when
+ * il2cpp_class_get_name decodes to +0 the classes are still findable by trying
+ * the known layouts, because the walk requires an exact name match. */
+void test_find_classes_without_name_offset() {
+  std::printf("-- classes: a dead class-name getter does not end the walk\n");
+  World w;
+  w.layout.break_class_name_export = true;
+  build_world(w);
+  w.reader.space = &w.space;
+
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout L{};
+  char why[256] = {0};
+  CHECK(na_il2cpp_pe_parse(read_cb, &w.reader, kImageBase, &pe, why, sizeof(why)));
+  CHECK(na_il2cpp_measure(read_cb, &w.reader, kImageBase, &pe, &L, why, sizeof(why)));
+  CHECK_EQ(L.class_name_off, 0u);
+
+  CHECK(na_il2cpp_find_image(read_cb, &w.reader, &L, "Assembly-CSharp.dll", why,
+                             sizeof(why)));
+  /* The world's class_name_off is 0x10 by default; the probe must reach it. */
+  NA_U64 klasses[kWantedCount] = {0};
+  const NA_U32 found = na_il2cpp_find_classes(read_cb, &w.reader, &L, kWanted, kWantedCount,
+                                              klasses, 0, why, sizeof(why));
+  CHECK_EQ(found, kWantedCount);
+  for (NA_U32 i = 0; i < kWantedCount; ++i) CHECK_EQ(klasses[i], w.klass[kWanted[i]]);
+}
 
 /* The chain needs the FieldInfo layout, and until now that layout came only from
  * two exported getters. An update that changes the stub encoding leaves the class
@@ -1380,6 +1463,8 @@ int main() {
   test_fieldinfo_measure();
   test_chain_resolve();
   test_class_name_any();
+  test_layout_g_zero_decode();
+  test_find_classes_without_name_offset();
   test_identifier_filter();
   test_class_name_any_prefers_longest();
   test_class_name_sweep();

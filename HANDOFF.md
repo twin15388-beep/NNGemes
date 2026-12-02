@@ -5534,3 +5534,66 @@ Visual Studio) либо `-Kdmapper "ПУТЬ\\kd2.exe"` для старого м
 - `nzl_il2cpp_tests`: **272 проверки, 0 падений** (было 257; добавлены
   `test_identifier_filter` и `test_class_name_any_prefers_longest`).
 - `ctest`: 7/7. `MSVC_LIKE_OK (17 TUs)`. `OVERLAY_COMPILE_OK`. `PS1_CHECKS_OK`.
+
+## Round 25g — `+0x0` принимали за измерение; из-за этого «anchor» искал имя не там
+
+Лог 19:36: строка `exports 3/5 (2 decoded to a field): class_name=+0x10
+image_name=+0x0 types=+0x0 type_count=+0x0 domain=0x1DFC9BE2FC0`. Затем
+`image: domain walked, nothing named Assembly-CSharp.dll` и отказ от скана.
+
+### Причина
+
+`na_il2cpp_decode_field` возвращает смещение 0 и в двух разных случаях:
+поле правда лежит в `+0` (`48 8B 01`) и *раскодировать не удалось вообще*
+(`31 C0 C3` — `xor eax,eax; ret`, ничего не загружено). `na_il2cpp_export_field`
+для второго случая вызывал `decode_field`, получал 0 и **возвращал успех**.
+Поэтому `image_name_off = 0` попадало в `image_name_evidence = EXPORT_DECODE`,
+а `exports_decode_ok` показывал 2 из 4.
+
+Дальше всё логично: `na_il2cpp_find_image` на проходе 0 читает
+`Il2CppImage+0x0` как указатель на имя. В `Il2CppImage` `+0x0` — это
+`imageDefinition`, не имя. Указатель валидный (heap), строка по нему читается,
+но это не `Assembly-CSharp.dll`. Отсюда честная строка «domain walked, nothing
+named» — правда про заведомо неверный запрос.
+
+То же с `image_types_off = 0`: `na_il2cpp_find_classes` упирался в
+`types array offset not measured` и возвращал 0, хотя объект образа уже был в
+руках. Это и был весь «anchor incomplete (0 of 7)».
+
+### Что исправлено
+
+- Смещение `+0`, полученное из геттера, больше не считается измерением:
+  выставляются флаги `image_name_decode_zero` / `types_decode_zero`, вклад в
+  `exports_decode_ok` не идёт. `+0` остаётся законным только если так написано в
+  самом профиле.
+- `na_il2cpp_find_classes`: если `image_types_off` неизвестен, массив типов
+  ищется по шести известным смещениям `Il2CppImage` (6 чтений вместо отказа).
+  Если неизвестен `class_name_off` — пробуем `+0x10/+0x18/+0x08/+0x20`, а точное
+  совпадение имени в обходе не даст ложному смещению пройти.
+- `ga_image_size` вынесен из тела итерации в состояние сессии. В логе первый
+  anchor печатал `profile image 0x9085000`, а оба повтора — `profile image 0x0`
+  и в статусе `PE size unreadable`, хотя PE только что разобрался успешно.
+- `find_image` получил `image_fail` (1 = нет домена, 2 = домен не читается,
+  3 = обошли и не нашли) — чтобы отличить «не там искали» от «не нашли».
+
+### Тесты
+
+Добавлены `test_layout_g_zero_decode` и `test_find_classes_without_name_offset`.
+Фикстура получила `image_name_decode_zero`: геттер эмитится как `mov rax,[rcx]`,
+то есть **ровно** та форма, которую продакшн обязан отвергнуть, а не `xor/ret`,
+которую старый код и так не принимал. `nzl_il2cpp_tests`: **304 проверки, 0
+падений** (было 272).
+
+### Проверено здесь
+
+`cmake`+build exit 0, `ctest` 7/7, `MSVC_LIKE_OK (17 TUs)`,
+`OVERLAY_COMPILE_OK`, `PS1_CHECKS_OK`.
+
+### Не проверено
+
+`not verified on Windows` — на живой игре прогона ещё не было. Что должно
+измениться в следующем логе: `image_name=+0x??` (не `+0x0`) либо
+`image ... at 0x...` вместо `domain walked, nothing named`, и строка
+`exports N/5 (M decoded)`, где M честно не считает мёртвые геттеры.
+Если и это не сработает — следующий шаг не скан 145 МБ, а офлайн-дамп
+(`Cpp2IL`, Round 28 на `arena/bdc72b1f`) ради точного `Il2CppClass::name`.

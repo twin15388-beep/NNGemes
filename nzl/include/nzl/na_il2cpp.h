@@ -107,6 +107,12 @@ typedef struct na_il2cpp_layout {
      * number so a retry can be skipped instead of repeating a 45 s scan that
      * already walked every page. */
     NA_U8  image_fail;
+    /* Set when the getter resolved but decoded to +0: the stub's prologue is
+     * not `mov reg,[rcx+disp]` in this build, so the offset is unknown - not
+     * zero - and has to be probed. Il2CppImage starts with an imageDefinition
+     * pointer, so +0x0 is never the name. */
+    NA_U8  image_name_decode_zero;
+    NA_U8  types_decode_zero;
     NA_U8  class_name_evidence;
     NA_U8  image_name_evidence;
     NA_U8  types_evidence;
@@ -726,6 +732,8 @@ static inline NA_U32 na_il2cpp_measure(na_il2cpp_read_fn read, void* ctx, NA_U64
     L->types_evidence = NA_IL2CPP_EV_NONE;
     L->image_found = 0;
     L->image_fail = 0;
+    L->image_name_decode_zero = 0;
+    L->types_decode_zero = 0;
     L->exports_found = 0;
     L->exports_decode_ok = 0;
     L->reads_used = 0;
@@ -736,17 +744,43 @@ static inline NA_U32 na_il2cpp_measure(na_il2cpp_read_fn read, void* ctx, NA_U64
         got++;
         L->exports_decode_ok++;
     }
-    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_name",
-                               &L->image_name_off, &stub)) {
-        L->image_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
-        got++;
-        L->exports_decode_ok++;
+    /* il2cpp_image_get_name decoding to +0x0 is not a measurement: it is a stub
+     * whose prologue this decoder cannot read (a `ret` with no load, or a load
+     * this decoder does not know, both end up as "field at +0"). Round 25f took
+     * it as decoded, and the owner's 2026-12-02 19:36 run paid for it: the anchor
+     * read Il2CppImage+0 as the name pointer and reported "domain walked, nothing
+     * named Assembly-CSharp.dll" - a true sentence about a lookup that could
+     * never succeed. In an Il2CppImage, +0x0 is imageDefinition, so leaving the
+     * offset honest (unknown, to be probed) is also the correct layout. */
+    {
+        NA_U32 nm_off = 0;
+        if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_name", &nm_off,
+                                   &stub)) {
+            got++;
+            if (nm_off) {
+                L->image_name_off = nm_off;
+                L->image_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+                L->exports_decode_ok++;
+            } else {
+                L->image_name_decode_zero = 1;
+            }
+        }
     }
-    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class",
-                               &L->image_types_off, &stub)) {
-        L->types_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
-        got++;
-        L->exports_decode_ok++;
+    /* Same rule for the types array: +0 is the decoder giving up, not a field at
+     * the start of the image object. */
+    {
+        NA_U32 ty_off = 0;
+        if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class", &ty_off,
+                                   &stub)) {
+            got++;
+            if (ty_off) {
+                L->image_types_off = ty_off;
+                L->types_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+                L->exports_decode_ok++;
+            } else {
+                L->types_decode_zero = 1;
+            }
+        }
     }
     if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class_count",
                                &L->image_type_count_off, &stub)) {
@@ -1104,21 +1138,63 @@ static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
     if (!max_reads) max_reads = 400000u;
     for (i = 0; i < count; ++i) out_klass[i] = 0;
     if (!L->class_name_off && L->class_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE) {
-        na_il2cpp_str_set(why, why_len, "classes: class name offset not measured");
-        return 0;
+        /* Fall back to the layouts Il2CppClass has used, ordered by how recently
+         * they were seen: the walk requires an exact name match, so a wrong
+         * candidate costs reads, not correctness. */
+        static const NA_U32 k_name_offs[] = {0x10u, 0x18u, 0x08u, 0x20u};
+        for (i = 0; i < sizeof(k_name_offs) / sizeof(k_name_offs[0]); ++i) {
+            L->class_name_off = k_name_offs[i];
+            L->class_name_evidence = NA_IL2CPP_EV_PROBE;
+            break;
+        }
+        na_il2cpp_str_cat(why, why_len, "classes: class name offset not decoded, "
+                                        "probing with +0x");
+        if (why && why_len) {
+            char hex[8];
+            NA_U32 n = 0, v = L->class_name_off;
+            static const char* digits = "0123456789ABCDEF";
+            hex[n++] = digits[(v >> 4) & 0xF];
+            hex[n++] = digits[v & 0xF];
+            hex[n] = '\0';
+            na_il2cpp_str_cat(why, why_len, hex);
+        }
     }
+    /* image->types can be found without the export that normally yields its
+     * offset. The owner's 2026-12-02 19:36 run decoded il2cpp_image_get_class to
+     * +0x0, and the old code answered "types array offset not measured" and gave
+     * up - with the image object already in hand, which is the one thing that
+     * made the lookup cheap. A class array pointer plus a plausible count is a
+     * sufficiently rare pair in a 0x160-byte object; six candidate offsets are
+     * six reads. */
     if (!L->image_types_off) {
-        na_il2cpp_str_set(why, why_len, "classes: types array offset not measured");
-        return 0;
-    }
-    if (!read(ctx, L->image_va + L->image_types_off, raw, sizeof(raw))) {
-        na_il2cpp_str_set(why, why_len, "classes: image->types unreadable");
-        return 0;
-    }
-    types_va = na_il2cpp_u64(raw);
-    if (!na_il2cpp_heap_ptr(types_va)) {
-        na_il2cpp_str_set(why, why_len, "classes: image->types is not a heap pointer");
-        return 0;
+        static const NA_U32 k_types_offs[] = {0x18u, 0x20u, 0x10u, 0x28u, 0x30u, 0x38u};
+        for (i = 0; i < sizeof(k_types_offs) / sizeof(k_types_offs[0]); ++i) {
+            NA_U64 cand = 0;
+            if (!read(ctx, L->image_va + k_types_offs[i], raw, sizeof(raw))) continue;
+            ++reads;
+            cand = na_il2cpp_u64(raw);
+            if (!na_il2cpp_heap_ptr(cand)) continue;
+            L->image_types_off = k_types_offs[i];
+            L->types_evidence = NA_IL2CPP_EV_PROBE;
+            types_va = cand;
+            break;
+        }
+        if (!L->image_types_off) {
+            na_il2cpp_str_set(why, why_len,
+                              "classes: image->types not found at any known offset "
+                              "(getter decoded to +0)");
+            return 0;
+        }
+    } else {
+        if (!read(ctx, L->image_va + L->image_types_off, raw, sizeof(raw))) {
+            na_il2cpp_str_set(why, why_len, "classes: image->types unreadable");
+            return 0;
+        }
+        types_va = na_il2cpp_u64(raw);
+        if (!na_il2cpp_heap_ptr(types_va)) {
+            na_il2cpp_str_set(why, why_len, "classes: image->types is not a heap pointer");
+            return 0;
+        }
     }
     if (L->image_type_count_off) {
         if (read(ctx, L->image_va + L->image_type_count_off, raw, sizeof(raw))) {
