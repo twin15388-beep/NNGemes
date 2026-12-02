@@ -5221,3 +5221,54 @@ ga_image_size)`. `ga_image_size` заполняется только при уд
 RVA классов, `Il2CppClass::name` или офсеты цепочки — по-прежнему решает прогон
 `.\NZL.bat fix`: он печатает `[il2cpp]`, `[field]`, `[classes]`, `[chain]` и
 кладёт `nzl_profile_cache.ini`, который оверлей применит сам.
+
+## Round 25b — перенос сборки на ПК владельца (`.\NZL.bat transfer`)
+
+Владелец: «на компе у меня старая сборка, перенеси свою сбоку ко мне на ПК».
+Проверка показала, что это не догадка, а факт с адресом:
+
+- `docs/RECOVER-OLD-COPY.md` до этого раунда отправлял скачивать ветку
+  `arena/2d89aa16-nngemes`. Скачано и проверено здесь: внутри
+  `NZL_SOURCE_ROUND 24`, `NZL_SOURCE_ID "r24"` — то есть **ровно тот код без
+  исправлений round 25**. Ссылка исправлена на `arena/037f6d53-nngemes` (r25),
+  скачано и проверено: `r25`, `na_build_key.h` на месте, HTTP 200,
+  2 089 787 байт, коммит `84ba694`.
+
+### Что добавлено
+
+- `tools/NZL-Transfer.ps1` + верб `NZL.bat transfer`. Один проход:
+  1. паспорт папки — путь, ветка git, коммит, remote, `rNN`; при `rNN < 25`
+     прямо говорит, что в этих исходниках ещё живёт дефект round 25;
+  2. отпечаток игры — вызывает `NZL-Repin.ps1` (размер + sha256
+     `GameAssembly.dll` в `game_profile.h`);
+  3. сборка — `NZL-BuildAll.ps1`;
+  4. проверка происхождения exe — `NZL-Version.ps1`;
+  5. `transfer\nzl-src-<rNN>-<дата>.zip` (исходники, без `build-nzl`/`.git`) и,
+     если сборка прошла, `transfer\nzl-bin-<rNN>-<дата>.zip`;
+  6. `transfer\RESTORE.ps1` — офлайн-восстановление на другом ПК, и
+     `transfer\transfer-manifest.json` (ветка, коммит, remote, машина, версия).
+- `docs/TRANSFER.md`: почему переносятся исходники, а exe пересобираются;
+  три вещи, привязанные к машине/билду (отпечаток в `game_profile.h`, ключ
+  `nzl_profile_cache.ini`, сами exe); что делать, если `git` есть и ветка другая.
+- `docs/RECOVER-OLD-COPY.md`: исправлена ветка в обоих вариантах (git clone с
+  `--branch` и ZIP), примеры вывода обновлены на `r25`, добавлен вариант C —
+  перенос с машины на машину без GitHub.
+
+### Проверено здесь
+
+- `tools/check_ps1.py` -> `PS1_CHECKS_OK` (включая сам `NZL-Transfer.ps1`;
+  пришлось добавить UTF-8 BOM: без него PS 5.1 читает кириллицу как cp1251).
+- `RESTORE.ps1`, который генерирует transfer, проверен отдельно: раскрыт по
+  правилам double-quoted строки PowerShell (` `` ``/`` ` ``/`` `$ ``), записан с
+  BOM и прогнан через `check_file()` -> проблем нет.
+- `ctest` после правок: **7/7**; `check_overlay_compile.sh`:
+  `OVERLAY_COMPILE_OK`; `NZL.bat` парсится чекером (`ok: NZL.bat`).
+- ZIP ветки `arena/037f6d53-nngemes` скачан ещё раз после коммита r25:
+  127 файлов, `r25`.
+
+### Не проверено здесь
+
+`not verified on Windows`: PowerShell в песочнице нет, поэтому `NZL-Transfer.ps1`
+и `RESTORE.ps1` проверены статическим чекером и разбором строк, но не запускались.
+Архивы `Compress-Archive`, `Expand-Archive` и `NZL-Repin` на живой машине не
+прогонялись.

@@ -30,34 +30,54 @@
 
 ## Как переехать (5 минут, старую папку не трогать)
 
-Вариант A — если установлен `git`:
+**Сначала про ветку.** Проект живёт не в `main`, а в рабочей ветке, и каждая
+сессия — своя ветка. Пока эти строки писались, актуальна
+`arena/037f6d53-nngemes` (`r25`). Старая ссылка на
+`arena/2d89aa16-nngemes` — это `r24`, то есть **без** исправлений round 25:
+если скачать её, получишь ровно ту «старую сборку», из-за которой всё началось.
+Точное имя ветки всегда в `HANDOFF.md` (последний `## Round NN`) и в
+`[NZL] Project: … source=rNN`, которое печатает `NZL.bat`.
+
+Вариант A — если установлен `git` (правильный: ветка сама подтягивает обновления):
 
 ```powershell
 cd D:\
-git clone https://github.com/twin15388-beep/NNGemes "NZL Rob run v3"
+git clone --branch arena/037f6d53-nngemes https://github.com/twin15388-beep/NNGemes "NZL Rob run v3"
 cd "D:\NZL Rob run v3"
-.\NZL.bat fix
+.\NZL.bat transfer
 ```
 
 Вариант B — без `git`, обычным браузером:
 
-1. Скачать архив ветки:
-   `https://codeload.github.com/twin15388-beep/NNGemes/zip/refs/heads/arena/2d89aa16-nngemes`
+1. Скачать архив **нужной** ветки:
+   `https://codeload.github.com/twin15388-beep/NNGemes/zip/refs/heads/arena/037f6d53-nngemes`
 2. Распаковать так, чтобы получилось `D:\NZL Rob run v3\NZL.bat`
-   (внутри zip один каталог `NNGemes-arena-2d89aa16-nngemes`, его содержимое и
+   (внутри zip один каталог `NNGemes-arena-037f6d53-nngemes`, его содержимое и
    переносится в `NZL Rob run v3`).
 3. В PowerShell:
    ```powershell
    cd "D:\NZL Rob run v3"
-   .\NZL.bat fix
+   .\NZL.bat transfer
    ```
-   `fix` работает и без `.git`: шаг `git pull` пропускается, сборка идёт.
+   `transfer` (и `fix`) работают и без `.git`: шаг `git pull` пропускается.
+
+Вариант C — перенос **с этого ПК на другой** без GitHub вообще. На машине, где
+уже лежит правильная копия:
+
+```powershell
+.\NZL.bat transfer
+```
+
+Он печатает паспорт папки (путь, ветка, коммит, rNN), обновляет отпечаток
+`GameAssembly.dll`, собирает всё, проверяет, что exe не старше исходников, и
+кладёт в `transfer\` два архива плюс `RESTORE.ps1`. На другом ПК — распаковать
+и запустить `RESTORE.ps1`, затем `.\NZL.bat transfer` уже там.
 
 ## Как убедиться, что теперь это правильная копия
 
 ```
 PS> .\NZL.bat version
-[NZL] исходники: r24 (round 24)
+[NZL] исходники: r25 (round 25)
 [NZL] самый свежий исходник: … nzl_version.h
 [NZL] build-nzl\Release\nzl_overlay.exe  …  [ок]
 ```
@@ -65,7 +85,7 @@ PS> .\NZL.bat version
 И первая строка любой команды:
 
 ```
-[NZL] Project: D:\NZL Rob run v3\ source=r24
+[NZL] Project: D:\NZL Rob run v3\ source=r25
 ```
 
 `source=unknown` означает чужую папку — тогда ничего дальше запускать не нужно.
