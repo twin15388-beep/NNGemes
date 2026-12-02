@@ -18,6 +18,7 @@ rem    .\NZL.bat fix          game updated: pull + build + probe + store the pro
 rem    .\NZL.bat cache        what the measured build profile says (-Reset: drop it)
 rem    .\NZL.bat version      which source the exe was built from (stale-exe check)
 rem    .\NZL.bat drop         copy the logs into the synced folder (no pasting)
+rem    .\NZL.bat transfer     carry this build to another PC (source + exe + RESTORE.ps1)
 rem  From any folder: PowerShell needs '& "D:\NZL Rob run\NZL.bat" overlay',
 rem  cmd.exe is happy with the bare quoted path.
 rem
@@ -63,6 +64,9 @@ rem version: a log line proves nothing until the exe says which source it is.
 if /i "%TOOL%"=="version" set "PS1=%ROOT%tools\NZL-Version.ps1"
 rem drop: the diagnostics go into the folder the machine already syncs.
 if /i "%TOOL%"=="drop" set "PS1=%ROOT%tools\NZL-Drop.ps1"
+rem transfer: carry THIS checkout to another PC (passport, build, archives,
+rem restore script) - so "the old build on my machine" stops being a guess.
+if /i "%TOOL%"=="transfer" set "PS1=%ROOT%tools\NZL-Transfer.ps1"
 if not exist "%PS1%" goto unknown
 
 rem The scripts locate the project through $PSScriptRoot, so the caller's
@@ -128,7 +132,7 @@ echo [NZL] No such tool: %TOOL%
 echo [NZL] Looked for: %PS1%
 echo.
 echo   Verbs:
-echo     doctor build load overlay probe report crash dump collect package analyze repin update fix clean
+echo     doctor build load overlay probe report crash dump collect package analyze repin update fix clean transfer
 echo.
 echo   Files in tools\:
 for %%F in ("%ROOT%tools\NZL-*.ps1") do echo     %%~nF

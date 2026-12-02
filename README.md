@@ -209,7 +209,7 @@ Driver вручную отображается kdmapper и остаётся за
 - Dictionary reader берёт entries/count/stride/hash/value и x64 array capacity из профиля; `Count <= capacity`, верхний предел, hash/value pointers и ожидаемый класс персонажа проверяются до snapshot. Capacity читается целиком как x64 `size_t`.
 - Координаты активного owner-профиля — transform `+0x10/+0x14/+0x18`; отдельный dump `lm3684759` от 2026-11-22 использует `+0x10/+0x18/+0x20` и не является fallback. Неизвестные loot XYZ и все live-unverified HP/armor/role/loot/cars chains остаются закрыты.
 
-Перед использованием Windows-код сверяет размер и SHA-256 установленного `GameAssembly.dll` с записанным owner fingerprint, проверяет PE `SizeOfImage`/TypeInfo RVA и имена классов. При несовпадении профильные offsets блокируются без попытки подставить offsets другого билда. Это точное fingerprint-гейтирование, а не автоматическое обновление профиля; источник каждого значения и build-label должны оставаться видимыми в `game_profile.h`.
+Перед использованием Windows-код меряет размер **и** SHA-256 установленного `GameAssembly.dll` и сравнивает с owner fingerprint, затем проверяет PE `SizeOfImage`/TypeInfo RVA и имена классов. Несовпадение отпечатка — это статус, а не отказ: с round 25 файл хэшируется в любом случае, чтобы измеренный профиль кэшировался под правильным ключом, а решают имена TypeInfo-классов (см. `HANDOFF.md`, Round 25). Offsets другого билда не подставляются: каждый объект проверяется по runtime klass, а источник каждого значения и build-label остаются видимыми в `game_profile.h`.
 
 ## Что реализовано в исходнике и что подтверждено
 
@@ -426,6 +426,15 @@ chain_resolved=0x7F
 [classes] relocation: 61842 candidate class pointers, 36150 pages (0 unreadable), 7 of 7 found by name (phase 1: 0, name offset +0x18)
 [classes] name offsets that produced a readable name: +0x18:612
 ```
+
+### Перенос сборки на другой ПК: `.\NZL.bat transfer`
+
+`.\NZL.bat transfer` печатает паспорт папки (путь, ветка git, коммит, `rNN`),
+обновляет отпечаток `GameAssembly.dll`, собирает всё, проверяет, что exe не старше
+исходников, и складывает в `transfer\` архив исходников, архив собранных exe и
+`RESTORE.ps1` для другого ПК. Так «на компе старая сборка» перестаёт быть
+догадкой: версия, ветка и происхождение exe видны в одном месте.
+Подробно — `docs/TRANSFER.md`.
 
 ### Какая сборка напечатала лог: `.\NZL.bat version`
 

@@ -5134,3 +5134,211 @@ PS D:\NZL Rob run v2> .\NZL.bat version
 `not verified in-game`: живого процесса нет. Но до игры дело и не доходило — на
 машине владельца запускался бинарь из чужой папки; теперь это видно первой
 строкой любой команды.
+
+## Round 25 — почему «ошибка из-за обновы» и что именно было сломано
+
+Владелец: «Гейм асеблеры ошибка из за обновы в чем проблема??» — то есть после
+патча 2026-12-01 игра встаёт на `GameAssembly`, и из его слов нельзя понять,
+какой из пяти разных отказов это. Разбор кода дал не «магию обновы», а три
+конкретных дефекта в собственной проверке — они и делали вид, что виноват патч.
+
+### 1. Файл не хэшировался, если размер не совпал
+
+`nzl::windows_profile::verify_gameassembly_file` делала:
+
+```
+GetFileSizeEx -> size != profile.gameassembly_file_size -> return FILE_SIZE_MISMATCH
+```
+
+и до `sha256_file` дело не доходило. Значит после любого патча
+`actual_sha256` был **пустой строкой**. А `nzl_profile_cache.ini` ключуется
+именно `build_sha256`: кэш, записанный после такой сессии, содержал пустой SHA,
+и на следующем запуске `na_cache_matches_build` снова не мог его применить.
+Один патч стоил двух запусков, и лог винил кэш, а не ранний `return`.
+
+Теперь размер и хэш меряются оба, а вердикт выносит новая переносимая функция
+`na_build_key_verdict()` (`nzl/include/nzl/na_build_key.h`):
+
+| profile size | actual size | sha | verdict |
+|---|---|---|---|
+| равно | равно | равно | `MATCH` |
+| равно | равно | различается | `SHA256_MISMATCH` |
+| различается | различается | любой | `FILE_SIZE_MISMATCH` |
+| любой | любой | hash не удался, а в профиле SHA есть | `SHA256_FAILED` |
+| нет ни размера, ни SHA | — | — | `INVALID_PROFILE` |
+
+`FILE_SIZE_MISMATCH` остаётся статусом, но больше не обрывает измерение.
+
+### 2. `nzl_studio.exe` (main_windows) жёстко падал на несовпадении
+
+`main_windows.cpp` возвращал exit 6 с текстом `STOP: GameAssembly file does not
+match`, то есть вёл себя ровно как «после обновы ничего не работает»: новый билд
+отвергался до того, как его классы проверялись. Теперь, как в оверлее и probe,
+несовпадение печатается и работа продолжается — решают имена TypeInfo-классов.
+
+### 3. Ладдер восстановления классов был заблокирован без PE-размера
+
+В `esp_worker` ветка восстановления была `else if (!classes_relocated &&
+ga_image_size)`. `ga_image_size` заполняется только при удачном прямом чтении PE
+на основном пути; `anchor_classes()` парсит PE сам, а `relocate_classes()` берёт
+размер только как границу. Один неудачный read (гонка с маппингом модуля,
+отказанная страница) выключал **весь** ладдер на сессию и печатал
+`anchor not run - no image size`. Теперь ладдер запускается всегда, а повтор
+ограничен: `kMaxClassLadderRetries = 2`, не чаще раза в 15 с, с явной строкой
+`[classes] ladder did not find the classes; retry N of 2`.
+
+Плюс `PE TimeDateStamp` теперь читается и в оверлее (раньше заполнялся только в
+`ensure_field_layout`), потому что это вторая половина ключа кэша
+(`na_cache_matches_build` принимает кэш по `size + TimeDateStamp`, когда SHA нет).
+
+### Инструменты
+
+- `.\NZL.bat cache` печатает три компонента ключа (размер, TimeDateStamp, sha256)
+  и **готовые строки для `game_profile.h`** — тот же отпечаток, что пишет `repin`,
+  но без повторного запуска. Если sha256 в кэше нет, он прямо говорит, что файл
+  собран старой сборкой с ранним `return`.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/nzl_r25 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release`
+  + build: exit 0; `ctest`: **7/7**; новый `nzl_build_key_tests`:
+  **28 checks, 0 failures**; `nzl_il2cpp_tests`: **257 checks, 0 failures**.
+- `tools/check_overlay_compile.sh` (zig, реальная компиляция
+  overlay/probe/studio/driver memory/client под x86_64-windows-gnu):
+  `OVERLAY_COMPILE_OK`.
+- `check_structs.py` -> `STRUCT_MEMBERS_OK`; `check_win_types.py` ->
+  `WIN_TYPES_OK`; `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK (38 structs,
+  435 members, 0 suspicious accesses)`; `check_overlay_options.py` ->
+  `OVERLAY_OPTIONS_OK`; `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`;
+  `check_ps1.py` -> `PS1_CHECKS_OK`.
+- `NZL_SOURCE_ROUND 25`, `NZL_SOURCE_ID "r25"`.
+
+### Не проверено в игре
+
+`not verified in-game`: живого процесса ROB RUN и его обновлённого
+`GameAssembly.dll` здесь нет. Проверена логика ключа (28 проверок), компиляция
+всех Windows-TU и статические гейты. Что именно в новом билде съехало —
+RVA классов, `Il2CppClass::name` или офсеты цепочки — по-прежнему решает прогон
+`.\NZL.bat fix`: он печатает `[il2cpp]`, `[field]`, `[classes]`, `[chain]` и
+кладёт `nzl_profile_cache.ini`, который оверлей применит сам.
+
+## Round 25b — перенос сборки на ПК владельца (`.\NZL.bat transfer`)
+
+Владелец: «на компе у меня старая сборка, перенеси свою сбоку ко мне на ПК».
+Проверка показала, что это не догадка, а факт с адресом:
+
+- `docs/RECOVER-OLD-COPY.md` до этого раунда отправлял скачивать ветку
+  `arena/2d89aa16-nngemes`. Скачано и проверено здесь: внутри
+  `NZL_SOURCE_ROUND 24`, `NZL_SOURCE_ID "r24"` — то есть **ровно тот код без
+  исправлений round 25**. Ссылка исправлена на `arena/037f6d53-nngemes` (r25),
+  скачано и проверено: `r25`, `na_build_key.h` на месте, HTTP 200,
+  2 089 787 байт, коммит `84ba694`.
+
+### Что добавлено
+
+- `tools/NZL-Transfer.ps1` + верб `NZL.bat transfer`. Один проход:
+  1. паспорт папки — путь, ветка git, коммит, remote, `rNN`; при `rNN < 25`
+     прямо говорит, что в этих исходниках ещё живёт дефект round 25;
+  2. отпечаток игры — вызывает `NZL-Repin.ps1` (размер + sha256
+     `GameAssembly.dll` в `game_profile.h`);
+  3. сборка — `NZL-BuildAll.ps1`;
+  4. проверка происхождения exe — `NZL-Version.ps1`;
+  5. `transfer\nzl-src-<rNN>-<дата>.zip` (исходники, без `build-nzl`/`.git`) и,
+     если сборка прошла, `transfer\nzl-bin-<rNN>-<дата>.zip`;
+  6. `transfer\RESTORE.ps1` — офлайн-восстановление на другом ПК, и
+     `transfer\transfer-manifest.json` (ветка, коммит, remote, машина, версия).
+- `docs/TRANSFER.md`: почему переносятся исходники, а exe пересобираются;
+  три вещи, привязанные к машине/билду (отпечаток в `game_profile.h`, ключ
+  `nzl_profile_cache.ini`, сами exe); что делать, если `git` есть и ветка другая.
+- `docs/RECOVER-OLD-COPY.md`: исправлена ветка в обоих вариантах (git clone с
+  `--branch` и ZIP), примеры вывода обновлены на `r25`, добавлен вариант C —
+  перенос с машины на машину без GitHub.
+
+### Проверено здесь
+
+- `tools/check_ps1.py` -> `PS1_CHECKS_OK` (включая сам `NZL-Transfer.ps1`;
+  пришлось добавить UTF-8 BOM: без него PS 5.1 читает кириллицу как cp1251).
+- `RESTORE.ps1`, который генерирует transfer, проверен отдельно: раскрыт по
+  правилам double-quoted строки PowerShell (` `` ``/`` ` ``/`` `$ ``), записан с
+  BOM и прогнан через `check_file()` -> проблем нет.
+- `ctest` после правок: **7/7**; `check_overlay_compile.sh`:
+  `OVERLAY_COMPILE_OK`; `NZL.bat` парсится чекером (`ok: NZL.bat`).
+- ZIP ветки `arena/037f6d53-nngemes` скачан ещё раз после коммита r25:
+  127 файлов, `r25`.
+
+### Не проверено здесь
+
+`not verified on Windows`: PowerShell в песочнице нет, поэтому `NZL-Transfer.ps1`
+и `RESTORE.ps1` проверены статическим чекером и разбором строк, но не запускались.
+Архивы `Compress-Archive`, `Expand-Archive` и `NZL-Repin` на живой машине не
+прогонялись.
+
+## Round 25c — мой тест не собрался под MSVC (C2131), и почему это не повторится
+
+Владелец прогнал `git clone --branch arena/037f6d53-nngemes` + `NZL.bat transfer`
+на своей машине. Всё сработало как задумано (паспорт `source=r25`, ветка и коммит
+названы, отпечаток обновлён на `148546048 / 94c2170…29871`, драйвер собрался,
+9 из 10 целей собрались), **кроме одного**:
+
+```
+test_build_key.cpp(69,30): error C2131: выражение не определяется константой
+```
+
+### Что было
+
+```cpp
+char upper[strlen(kOldSha) + 1];   // VLA: strlen() не constexpr
+```
+
+`gcc` это принимает (и даже сворачивает `strlen` литерала в константу, поэтому
+`-Wvla` молчит), host-`ctest` был зелёный 7/7 — а MSVC честно говорит, что
+размер массива не константа. Классическая ловушка «зелено здесь, красно у него».
+
+### Что исправлено
+
+- `nzl/tests/test_build_key.cpp`: `char upper[64 + 1] = {0}` и явный цикл по 64
+  символам, без `strlen` в размере.
+- `nzl/CMakeLists.txt`: функция `nzl_no_vla(target)` применена ко **всем** целям
+  дерева (`nzl_core` + все 7 тестовых + 5 Windows-приложений). MSVC получает
+  `/W4 /permissive-`, clang — `-Werror=vla-cxx-extension`, gcc — `-Wvla -Werror=vla`.
+- `tools/check_msvc_like.sh`: новый гейт. Компилирует каждый `nzl/tests/*.cpp` и
+  каждый `nzl/include/nzl/na_*.h` отдельно через clang (из zig) с
+  `-Werror=vla-cxx-extension`. Именно clang произносит правильный диагноз:
+
+  ```
+  nzl/tests/test_build_key.cpp:69:14: error: variable length arrays in C++ are a Clang extension [-Werror,-Wvla-cxx-extension]
+        |   char upper[strlen(kOldSha) + 1];
+        |              ^~~~~~~~~~~~~~~~~~~ note: non-constexpr function 'strlen' cannot be used in a constant expression
+  ```
+
+### Проверено здесь
+
+- Гейт на **исправленном** дереве: `MSVC_LIKE_OK (17 translation units)`.
+- Гейт на **старом** файле (скопирован из коммита `5951471`): падает с кодом 1 и
+  печатает ровно ту ошибку выше. То есть гейт не декоративный.
+- `cmake` + build: exit 0, `ctest`: **7/7**.
+- `check_overlay_compile.sh`: `OVERLAY_COMPILE_OK`; `PS1_CHECKS_OK`;
+  `STRUCT_MEMBERS_OK`, `WIN_TYPES_OK`, `OVERLAY_MEMBERS_OK (38 structs, 435
+  members)`, `OVERLAY_OPTIONS_OK`, `OVERLAY_SCOPES_OK`.
+
+### Из вывода владельца попутно
+
+- `-- NZL build tag: dev` — CMake не нашёл git в PATH на его машине, поэтому тег
+  `dev`. На диагностику не влияет (первая строка печатает `source=r25` и время
+  сборки exe), но в отчётах тег остаётся `dev`.
+- `NZL-Repin` нашёл две папки с `GameAssembly.dll` и взял первую
+  (`D:\tools\steamapps\common\Rob Run`) — это правильная; вторая
+  (`D:\xbox\Gang Beasts\Content`) к ROB RUN отношения не имеет, но её стоит
+  знать: при переносе на другой ПК порядок поиска может отличаться.
+- Сборка `nzl_build_key_tests` упала ⇒ `NZL-BuildAll` вернул exit 1, но exe
+  остальных целей успели обновиться. `NZL-Version` поэтому сказал «все exe свежее
+  исходников», а `transfer` честно написал «Перенос собран не полностью». Это
+  правильное поведение: зелёный вердикт по времени и красный по сборке не
+  маскируют друг друга.
+
+### Не проверено
+
+`not verified on Windows` для `nzl_no_vla` под настоящим MSVC: флаги `/W4
+/permissive-` уже стояли у этих целей, добавлено их применение через функцию;
+проверить это можно только сборкой на машине владельца. Утверждение «MSVC
+отвергает VLA» — из его же лога (C2131), не предположение.

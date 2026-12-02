@@ -11,6 +11,7 @@
 #include <bcrypt.h>
 
 #include "nzl/game_profile.h"
+#include "nzl/na_build_key.h"
 
 #include <array>
 #include <cstdint>
@@ -230,27 +231,43 @@ inline FileCheckResult verify_gameassembly_file(
     return result;
   }
   result.actual_size = static_cast<std::uint64_t>(file_size.QuadPart);
-  if (result.actual_size != profile.fingerprint.gameassembly_file_size) {
-    result.status = FileCheckStatus::FileSizeMismatch;
-    return result;
-  }
-
+  // Hash the file even when the size already differs.
+  //
+  // This used to return FILE_SIZE_MISMATCH here and never compute a digest,
+  // which made `actual_sha256` empty after every update. nzl_profile_cache.ini
+  // is keyed by that digest, so a cache written from a session that stopped at
+  // the size check carried an empty SHA, and the next session could not match
+  // it either - the measured profile needed two runs before it could apply, and
+  // the log blamed the cache instead of this early return. The size is recorded
+  // in `status`; the build identity is the digest.
+  //
   // Close the size-check handle before the streaming hash opens the same file.
   CloseHandle(file.handle);
   file.handle = INVALID_HANDLE_VALUE;
-  if (!sha256_file(result.path, result.actual_sha256,
-                   result.win32_error, result.bcrypt_status)) {
-    result.status = FileCheckStatus::HashFailed;
-    return result;
-  }
-  if (!equal_ascii_case_insensitive(result.actual_sha256,
-                                    profile.fingerprint.gameassembly_sha256)) {
-    result.status = FileCheckStatus::HashMismatch;
-    return result;
-  }
+  const bool hashed = sha256_file(result.path, result.actual_sha256,
+                                  result.win32_error, result.bcrypt_status);
 
-  result.status = FileCheckStatus::Match;
-  return result;
+  const int verdict = na_build_key_verdict(
+      profile.fingerprint.gameassembly_file_size, result.actual_size,
+      profile.fingerprint.gameassembly_sha256.data(), result.actual_sha256.c_str(),
+      hashed ? 1 : 0);
+  switch (verdict) {
+    case NA_BUILD_KEY_MATCH:
+      result.status = FileCheckStatus::Match;
+      return result;
+    case NA_BUILD_KEY_SIZE:
+      result.status = FileCheckStatus::FileSizeMismatch;
+      return result;
+    case NA_BUILD_KEY_HASH:
+      result.status = FileCheckStatus::HashMismatch;
+      return result;
+    case NA_BUILD_KEY_HASH_FAILED:
+      result.status = FileCheckStatus::HashFailed;
+      return result;
+    default:
+      result.status = FileCheckStatus::InvalidProfile;
+      return result;
+  }
 }
 
 template <typename ReadFn>

@@ -7718,6 +7718,11 @@ static void esp_worker(Ctx* ui) {
   // when the ladder has to be retried that is the expensive rungs, not this one.
   bool classes_name_probed = false;
   ULONGLONG last_class_attempt = 0;
+  // How many times the anchor/scan ladder has already been re-run on this
+  // process. A full image scan costs up to 45 s, so the retry budget is small
+  // and explicit instead of an open-ended loop.
+  constexpr unsigned kMaxClassLadderRetries = 2;
+  unsigned class_ladder_retries = 0;
   // Chain offsets re-derived from the live object graph once per session (see
   // retune_chain); a new match can move them again, so it resets with game_obj.
   bool chain_tuned = false;
@@ -7779,6 +7784,7 @@ static void esp_worker(Ctx* ui) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = 0; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      class_ladder_retries = 0;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       set_runtime(ui, 0, false, "Waiting for ROB RUN process", true);
@@ -7788,6 +7794,7 @@ static void esp_worker(Ctx* ui) {
       if (mem) { mem->close(); mem.reset(); }
       active_pid = pid; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
+      class_ladder_retries = 0;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
@@ -7861,8 +7868,31 @@ static void esp_worker(Ctx* ui) {
       ga_image_size = image_size;
       profile_identity_ok = true;
       // The build key of the file on disk: what a saved measurement is tied to.
+      // The PE TimeDateStamp is parsed here as well, because it is the second
+      // half of that key: na_cache_matches_build accepts a cache on (size,
+      // TimeDateStamp) when no SHA is available, and until now the overlay never
+      // filled this in, so a session without a SHA could only ever reject.
+      if (!g_measured_build_stamp) {
+        struct StampCtx { const nzl::DriverMemory* mem; } stamp_ctx{mem.get()};
+        const na_il2cpp_read_fn stamp_read = [](void* ctx, NA_U64 va, void* out,
+                                                NA_U32 size) -> int {
+          if (!ctx || !out) return 0;
+          return static_cast<StampCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+        };
+        na_il2cpp_pe loaded_pe{};
+        char pe_why[128] = {0};
+        if (na_il2cpp_pe_parse(stamp_read, &stamp_ctx, ga, &loaded_pe, pe_why,
+                               sizeof(pe_why)))
+          g_measured_build_stamp = loaded_pe.time_date_stamp;
+        else
+          log_line("[profile] PE TimeDateStamp unreadable: %s (cache key falls back to "
+                   "size+sha)\n", pe_why);
+      }
       g_measured_build_size = file_check.actual_size;
       g_measured_build_sha = file_check.actual_sha256;
+      if (g_measured_build_sha.empty())
+        log_line("[profile] no sha256 for this file (hash failed) - the cache key is "
+                 "size+TimeDateStamp only\n");
       if (!g_cache_loaded) {
         g_cache_loaded = true;
         cache_load(off);
@@ -7918,9 +7948,17 @@ static void esp_worker(Ctx* ui) {
       }
       if (name_recovered) {
         set_runtime(ui, pid, false, "Il2CppClass::name measured - classes OK", true);
-      } else if (!classes_relocated && ga_image_size) {
+      } else if (!classes_relocated) {
         // The slot itself moved: anchor through IL2CPP, then fall back to the
         // bounded image scan.
+        //
+        // This used to require `ga_image_size`, which is only set when the direct
+        // PE read on the main path succeeded. anchor_classes() parses the PE
+        // itself and relocate_classes() only needs a size for its bound, so a
+        // failed read there (a race with the module still mapping, one refused
+        // page) disabled the entire recovery ladder and printed "anchor not run -
+        // no image size" for the whole session - on a build whose classes had
+        // moved. The ladder now runs and lets the anchor report its own PE error.
         classes_relocated = true;
         last_class_attempt = GetTickCount64();
         set_runtime(ui, pid, false, "Profile classes moved - anchoring via IL2CPP", false);
@@ -7965,19 +8003,28 @@ static void esp_worker(Ctx* ui) {
           continue;
         }
       } else {
-        // No PE image size yet, or the ladder already ran. Say what is known and
-        // retry the ladder when it has never run at all, instead of looping on a
-        // bare status line.
-        const bool never_ran = !classes_relocated;
-        if (never_ran && !ga_image_size && GetTickCount64() - last_class_attempt > 20000) {
+        // The ladder already ran and did not produce the three essential
+        // classes. Say what was read, and retry a bounded number of times: the
+        // anchor can lose a read to a page the driver refuses while the module
+        // is still settling, and one lost read used to mean "not this session".
+        const ULONGLONG waited = GetTickCount64() - last_class_attempt;
+        if (class_ladder_retries < kMaxClassLadderRetries && waited > 15000) {
+          ++class_ladder_retries;
+          classes_relocated = false;   // run the ladder again
           last_class_attempt = GetTickCount64();
-          log_line("[classes] PE SizeOfImage unavailable - retrying the identity check\n");
+          log_line("[classes] ladder did not find the classes; retry %u of %u\n",
+                   static_cast<unsigned>(class_ladder_retries),
+                   static_cast<unsigned>(kMaxClassLadderRetries));
+          continue;
         }
         std::string status = "Profile class check failed: ";
         status += failed_class ? failed_class : "unknown";
         status += " (";
         status += seen_text.empty() ? "slot not probed" : seen_text;
-        status += never_ran ? "; anchor not run - no image size)" : "; anchor already tried)";
+        status += ga_image_size ? "; anchor tried" : "; PE size unreadable";
+        if (class_ladder_retries >= kMaxClassLadderRetries)
+          status += ", retries exhausted";
+        status += ")";
         set_runtime(ui, pid, false, status, true);
         Sleep(1500);
         continue;

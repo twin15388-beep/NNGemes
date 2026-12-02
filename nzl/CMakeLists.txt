@@ -30,25 +30,43 @@ if(MINGW)
   # need libstdc++-6.dll, libgcc_s_seh-1.dll and libwinpthread-1.dll.
   add_link_options(-static)
 endif()
+# A variable-length array is not standard C++: MSVC refuses it with C2131,
+# gcc accepts it as an extension. Round 25 shipped one (`char upper[strlen(k) + 1]`)
+# and the owner's build was the first to complain. Every target in this tree
+# compiles with the extension disabled, so the same mistake stops the build here.
+# clang spells it -Wvla-cxx-extension, gcc needs -Wvla, and on gcc the extension
+# can still be folded away (strlen of a literal), which is exactly how it slipped
+# through - hence tools/check_msvc_like.sh as well.
+function(nzl_no_vla target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive-)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(${target} PRIVATE -Werror=vla-cxx-extension)
+  else()
+    target_compile_options(${target} PRIVATE -Wvla -Werror=vla)
+  endif()
+endfunction()
+
 add_library(nzl_core STATIC src/chain.cpp src/esp_pipeline.cpp src/skeleton.cpp)
 target_include_directories(nzl_core PUBLIC include)
-if(MSVC)
-  target_compile_options(nzl_core PRIVATE /W4 /permissive-)
-else()
-  target_compile_options(nzl_core PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+nzl_no_vla(nzl_core)
+
 enable_testing()
 add_executable(nzl_tests tests/test_chain.cpp)
 target_link_libraries(nzl_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_tests)
 add_test(NAME nzl_tests COMMAND nzl_tests)
 add_executable(nzl_pipeline_tests tests/test_pipeline.cpp)
 target_link_libraries(nzl_pipeline_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_pipeline_tests)
 add_test(NAME nzl_pipeline_tests COMMAND nzl_pipeline_tests)
 add_executable(nzl_profile_tests tests/test_profile.cpp)
 target_link_libraries(nzl_profile_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_profile_tests)
 add_test(NAME nzl_profile_tests COMMAND nzl_profile_tests)
 add_executable(nzl_skeleton_tests tests/test_skeleton.cpp)
 target_link_libraries(nzl_skeleton_tests PRIVATE nzl_core)
+nzl_no_vla(nzl_skeleton_tests)
 add_test(NAME nzl_skeleton_tests COMMAND nzl_skeleton_tests)
 
 # Driver wire protocol: layout ABI, address validation, batch checks, the
@@ -59,20 +77,20 @@ add_test(NAME nzl_skeleton_tests COMMAND nzl_skeleton_tests)
 # a synthetic GameAssembly image with a real export directory.
 add_executable(nzl_il2cpp_tests tests/test_il2cpp.cpp)
 target_include_directories(nzl_il2cpp_tests PRIVATE include)
-if(MSVC)
-  target_compile_options(nzl_il2cpp_tests PRIVATE /W4 /permissive-)
-else()
-  target_compile_options(nzl_il2cpp_tests PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+nzl_no_vla(nzl_il2cpp_tests)
 add_test(NAME nzl_il2cpp_tests COMMAND nzl_il2cpp_tests)
+
+# The GameAssembly build key: the fingerprint verdict (size/SHA-256) and the
+# rule that a changed file is still hashed. This is the decision that made the
+# measured profile cache unusable after the 2026-12-01 update.
+add_executable(nzl_build_key_tests tests/test_build_key.cpp)
+target_include_directories(nzl_build_key_tests PRIVATE include)
+nzl_no_vla(nzl_build_key_tests)
+add_test(NAME nzl_build_key_tests COMMAND nzl_build_key_tests)
 
 add_executable(nzl_protocol_tests tests/test_protocol.cpp)
 target_include_directories(nzl_protocol_tests PRIVATE include)
-if(MSVC)
-  target_compile_options(nzl_protocol_tests PRIVATE /W4 /permissive-)
-else()
-  target_compile_options(nzl_protocol_tests PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+nzl_no_vla(nzl_protocol_tests)
 add_test(NAME nzl_protocol_tests COMMAND nzl_protocol_tests)
 if(WIN32)
   add_executable(nzl_probe src/probe_windows.cpp client/sc_client.cpp)
