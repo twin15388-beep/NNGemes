@@ -5342,3 +5342,13 @@ char upper[strlen(kOldSha) + 1];   // VLA: strlen() не constexpr
 /permissive-` уже стояли у этих целей, добавлено их применение через функцию;
 проверить это можно только сборкой на машине владельца. Утверждение «MSVC
 отвергает VLA» — из его же лога (C2131), не предположение.
+
+### Про git в этой сессии
+
+После `Round 25b` ветка на GitHub содержала `84ba694` и `5951471`. В песочнице
+затем оказался рабочий каталог на `60716c7` (с файлами r25 на диске, но без их
+коммитов), поэтому `push` Round 25c был отклонён как non-fast-forward. Сделано:
+`git pull --no-rebase origin arena/037f6d53-nngemes`, три конфликта
+(`nzl/CMakeLists.txt`, `nzl/tests/test_build_key.cpp`, `HANDOFF.md`) разрешены
+вручную в пользу исправленной версии, затем полная перепроверка: build exit 0,
+`ctest` 7/7, `MSVC_LIKE_OK (17 TUs)`, `OVERLAY_COMPILE_OK`, `PS1_CHECKS_OK`.
