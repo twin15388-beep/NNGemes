@@ -5352,3 +5352,68 @@ char upper[strlen(kOldSha) + 1];   // VLA: strlen() не constexpr
 (`nzl/CMakeLists.txt`, `nzl/tests/test_build_key.cpp`, `HANDOFF.md`) разрешены
 вручную в пользу исправленной версии, затем полная перепроверка: build exit 0,
 `ctest` 7/7, `MSVC_LIKE_OK (17 TUs)`, `OVERLAY_COMPILE_OK`, `PS1_CHECKS_OK`.
+
+## Round 25d — сборка зелёная, но два гейта врали
+
+Владелец прогнал `git pull` (до `0072880`) + `NZL.bat transfer`. MSVC собрал всё,
+`CTest 7/7`, все exe на месте. И при этом команда отчиталась «exit 1 / сборка
+упала». Две независимые ошибки в проверках, не в коде игры.
+
+### 1. `NZL-Version.ps1` сравнивал каждый exe со ВСЕМ деревом
+
+Было: один «самый свежий исходник» по `nzl\src`, `nzl\include`, `nzl\client`,
+`nzl\driver` — и каждый exe сверялся с ним.
+
+`NZL-Repin` переписал `nzl\include\nzl\game_profile.h` (18:53:30), а
+`nzl_launcher.exe` собран в 18:44:05. Но лаунчер этот заголовок **не включает**
+(в цели один файл `nzl_launcher.cpp`), cmake его не пересобирает — старое время
+сборки совершенно законно. Гейт объявил его «СТАРШЕ ИСХОДНИКОВ», а `BuildAll`
+из-за этого вернул exit 3 при полностью зелёной сборке. Ровно та ложная тревога,
+против которой гейт и писался.
+
+Теперь у каждой цели свой набор исходников:
+
+| exe | свои исходники |
+|---|---|
+| `nzl_overlay.exe` | `overlay_windows.cpp`, `driver_memory_windows.cpp`, `sc_client.cpp`, `chain/esp_pipeline/skeleton.cpp`, `nzl\include`, `nzl\client` |
+| `nzl_probe.exe` | `probe_windows.cpp` + то же общее |
+| `nzl_studio.exe` | `main_windows.cpp` + то же общее |
+| `nzl_launcher.exe` | только `nzl_launcher.cpp` |
+
+Вердикт печатает, какой именно файл новее (`СТАРШЕ СВОИХ ИСХОДНИКОВ (X)`), а в
+конце сказано, что файлы вне цели намеренно не учитываются.
+
+### 2. `transfer` смешивал «сборка упала» и «не собрался один файл»
+
+`BuildAll` сознательно не считает провал `NZL-Studio.exe` провалом сборки
+(пакет — удобство, exe и тесты — контракт). Но `transfer` смотрел только на код
+возврата и писал «сборка упала», хотя драйвер собрался, exe собрались, ctest был
+7/7. На машине владельца это и выстрелило: пакет упал на
+`missing nzl\driver\kdmapper.exe`, а вся команда назвала это провалом сборки.
+
+Теперь `transfer` читает вывод `BuildAll`: exit 0 ИЛИ `100% tests passed` ⇒
+сборка состоялась, а про опциональный шаг печатается отдельная строка с готовой
+командой `.\NZL.bat getkdmapper`. Проверка свежести exe спрашивается только
+после успешной сборки. В манифесте три разных поля: `build_ok`, `transfer_ok`,
+`package_note` — вместо одного `build_ok`.
+
+### 3. `C4456` в тесте (предупреждение, но снимаем сейчас)
+
+`test_pipeline.cpp:110` объявлял `std::vector<uint8_t> blob(...)` внутри блока,
+а `blob` уже был лямбдой наверху функции (C4456). Переименовано в `probe_block`.
+Гейт `check_msvc_like.sh` теперь несёт `-Wshadow -Werror=shadow`, то есть C4456
+падает здесь, а не на машине владельца. Проверено на старой версии файла:
+`error: declaration shadows a local variable [-Werror,-Wshadow]`, exit 1.
+
+### Проверено здесь
+
+- `cmake` + build: exit 0; `ctest`: **7/7**.
+- `check_msvc_like.sh`: `MSVC_LIKE_OK (17 translation units; VLA and shadowing as errors)`.
+- Контрольные прогоны гейта на заведомо плохих файлах (VLA и shadow) — оба падают.
+- `check_overlay_compile.sh`: `OVERLAY_COMPILE_OK`; `PS1_CHECKS_OK`.
+
+### Не проверено
+
+`not verified on Windows`: `NZL-Version.ps1` и `NZL-Transfer.ps1` здесь не
+запускались (PowerShell в песочнице нет) — проверены `check_ps1.py` и сверка
+всех четырёх наборов исходников с файловой системой.
