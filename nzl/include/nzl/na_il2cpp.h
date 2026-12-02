@@ -527,15 +527,24 @@ static inline int na_il2cpp_decode_rip_global(const NA_U8* code, NA_U32 size,
 
 /* Resolves one exported getter and decodes a field offset out of it. Returns 1
  * with *out_off (0 = field at +0, which is legal, so the return value — not
- * the offset — is the "measured" flag). */
-static inline int na_il2cpp_export_field(na_il2cpp_read_fn read, void* ctx, NA_U64 ga,
-                                        const na_il2cpp_pe* pe, const char* export_name,
-                                        NA_U32* out_off, NA_U64* out_stub_va)
+ * the offset — is the "measured" flag).
+ *
+ * `loaded` (may be NULL) tells the caller whether the decoded instruction really
+ * loaded from memory. It matters because a stub that loads nothing (`xor
+ * eax,eax; ret` on a compiler that constant-folds the result) produces the same
+ * "+0" as a field that genuinely sits at offset 0, and only one of those two is
+ * a measurement. Il2CppImage starts with imageDefinition and FieldInfo::name
+ * lives at +0, so a blanket "reject +0" rule would be wrong for the second. */
+static inline int na_il2cpp_export_field_ex(na_il2cpp_read_fn read, void* ctx, NA_U64 ga,
+                                           const na_il2cpp_pe* pe, const char* export_name,
+                                           NA_U32* out_off, NA_U64* out_stub_va,
+                                           int* loaded)
 {
     NA_U64 api_va = 0, code_va = 0;
     NA_U8 code[NA_IL2CPP_CODE_BYTES];
     if (out_off) *out_off = 0;
     if (out_stub_va) *out_stub_va = 0;
+    if (loaded) *loaded = 0;
     if (!na_il2cpp_export_va(read, ctx, ga, pe, export_name, &api_va)) return 0;
     if (!na_il2cpp_resolve_stub(read, ctx, api_va, &code_va, code)) return 0;
     if (out_stub_va) *out_stub_va = code_va;
@@ -544,7 +553,30 @@ static inline int na_il2cpp_export_field(na_il2cpp_read_fn read, void* ctx, NA_U
         *out_off = 0;
         return 0;
     }
+    if (loaded) {
+        /* `mov`/`movzx` opcodes are 0x8A/0x8B; anything else that reached here
+         * came from na_il2cpp_decode_field, which only accepts 0x8B. Keep the
+         * test explicit rather than assuming it. */
+        NA_U32 i;
+        for (i = 0; i + 1 < NA_IL2CPP_CODE_BYTES; ++i) {
+            if (code[i] == 0xC3u) break;
+            if (code[i] >= 0x40u && code[i] <= 0x4Fu && i + 1 < NA_IL2CPP_CODE_BYTES) {
+                if (code[i + 1] == 0x8Bu || code[i + 1] == 0x8Au) { *loaded = 1; break; }
+                continue;
+            }
+            if (code[i] == 0x8Bu || code[i] == 0x8Au) { *loaded = 1; break; }
+        }
+    }
     return 1;
+}
+
+/* Backwards-compatible wrapper: same behaviour, no load flag. */
+static inline int na_il2cpp_export_field(na_il2cpp_read_fn read, void* ctx, NA_U64 ga,
+                                        const na_il2cpp_pe* pe, const char* export_name,
+                                        NA_U32* out_off, NA_U64* out_stub_va)
+{
+    return na_il2cpp_export_field_ex(read, ctx, ga, pe, export_name, out_off, out_stub_va,
+                                     (int*)0);
 }
 
 /* Reads the string a class/image name field points at. */
@@ -754,10 +786,28 @@ static inline NA_U32 na_il2cpp_measure(na_il2cpp_read_fn read, void* ctx, NA_U64
      * offset honest (unknown, to be probed) is also the correct layout. */
     {
         NA_U32 nm_off = 0;
-        if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_name", &nm_off,
-                                   &stub)) {
+        int nm_loaded = 0;
+        if (na_il2cpp_export_field_ex(read, ctx, ga, pe, "il2cpp_image_get_name", &nm_off,
+                                      &stub, &nm_loaded)) {
             got++;
-            if (nm_off) {
+            /* Two different failures look like this and only one of them was
+             * true on 2026-12-02 19:36:
+             *
+             *  - `loaded == 0`: the stub loads nothing (`xor eax,eax; ret`), the
+             *    decoder gives up, +0 means "no answer";
+             *  - `loaded == 1` with displacement 0: the stub really does
+             *    `mov rax,[rcx]`, i.e. it returns whatever is at Il2CppImage+0,
+             *    which in Il2CppImage is imageDefinition - never a name.
+             *
+             * A verified local build shows the first form (`xor/ret` is rejected
+             * by na_il2cpp_decode_field), so the live build most likely produced
+             * the second: a `mov` from the start of the object. Either way +0 is
+             * not an offset the name can live at, so it is recorded as a failed
+             * decode and the layout is probed - but the log now says which of the
+             * two it saw instead of leaving the next round guessing. */
+            if (nm_off && !nm_loaded) {
+                L->image_name_decode_zero = 2;   /* decoded, but loads nothing */
+            } else if (nm_off) {
                 L->image_name_off = nm_off;
                 L->image_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
                 L->exports_decode_ok++;
@@ -1311,18 +1361,42 @@ static inline NA_U32 na_il2cpp_measure_fieldinfo(na_il2cpp_read_fn read, void* c
     fi->name_evidence = NA_IL2CPP_EV_NONE;
     fi->offset_evidence = NA_IL2CPP_EV_NONE;
     fi->stride_evidence = NA_IL2CPP_EV_NONE;
-    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_field_get_name", &fi->name_off,
-                               &stub)) {
-        fi->name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
-        ++got;
+    /* FieldInfo::name at +0 is legal (`mov rax,[rcx]`), but a stub that loaded
+     * nothing also decodes to +0, and the two are indistinguishable here. Rather
+     * than guess, the offset is left at EV_NONE: na_il2cpp_probe_field_array()
+     * then tries +0x00 alongside +0x08..+0x28 and the field names themselves
+     * decide. Treating +0 as authoritative is what would pin a dead decoder to
+     * the value it failed to read. */
+    /* FieldInfo::name is at +0x00 in real builds, so a decoded 0 is a real
+     * measurement here - but only when the stub actually loaded from memory. A
+     * stub that loads nothing (`xor eax,eax; ret`) decodes to the same 0 and must
+     * not be taken as authority, or a dead decoder pins the layout to the value
+     * it failed to read. */
+    {
+        NA_U32 nm = 0;
+        int loaded = 0;
+        if (na_il2cpp_export_field_ex(read, ctx, ga, pe, "il2cpp_field_get_name", &nm,
+                                      &stub, &loaded) &&
+            loaded) {
+            fi->name_off = nm;
+            fi->name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+            ++got;
+        } else {
+            fi->name_off = 0;
+        }
     }
-    if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_field_get_offset", &fi->offset_off,
-                               &stub) &&
-        fi->offset_off < 0x40u) {
-        fi->offset_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
-        ++got;
-    } else {
-        fi->offset_off = 0;
+    {
+        NA_U32 of = 0;
+        int loaded = 0;
+        if (na_il2cpp_export_field_ex(read, ctx, ga, pe, "il2cpp_field_get_offset", &of,
+                                      &stub, &loaded) &&
+            loaded && of < 0x40u) {
+            fi->offset_off = of;
+            fi->offset_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
+            ++got;
+        } else {
+            fi->offset_off = 0;
+        }
     }
     return got;
 }

@@ -7136,9 +7136,19 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
            static_cast<unsigned>(il2cpp.image_type_count_off),
            static_cast<unsigned long long>(il2cpp.domain_va));
   if (!il2cpp.exports_decode_ok)
-    log_line("[il2cpp] not one getter decoded: their prologues are not `mov reg,[rcx+disp]` "
-             "in this build, so every offset below is 0 and the anchor cannot work - "
-             "the image scan is the only route left\n");
+    log_line("[il2cpp] not one getter decoded: their prologues are not "
+             "`mov reg,[rcx+disp]` in this build, so every offset below is 0 and the "
+             "anchor cannot work - the image scan is the only route left\n");
+  if (il2cpp.image_name_decode_zero == 2)
+    log_line("[il2cpp] il2cpp_image_get_name decodes to +0 WITHOUT loading anything "
+             "(`xor eax,eax; ret`): the stub was constant-folded in this build, so the "
+             "field cannot be read from it at all and the layout is probed instead\n");
+  else if (il2cpp.image_name_decode_zero == 1)
+    log_line("[il2cpp] il2cpp_image_get_name really loads Il2CppImage+0 (imageDefinition, "
+             "not the name) - offset rejected, layout probed\n");
+  if (il2cpp.types_decode_zero)
+    log_line("[il2cpp] il2cpp_image_get_class decodes to +0 (not a types array) - "
+             "probing the known Il2CppImage layouts\n");
   if (!measured) {
     log_line("[il2cpp] measurement failed: %s\n", why);
     return 0;
