@@ -7089,9 +7089,16 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // many of the profile classes were anchored; the caller still requires the
 // three essential ones (Game, BattleEntitiesModel, WorldEntitiesModel).
 
+/* `image_confirmed` (may be null) is set to 1 only when the IL2CPP anchor
+ * actually located the Assembly-CSharp image in live memory. The caller uses it
+ * to decide whether a full image scan is worth starting: without a confirmed
+ * image the export-derived offsets are guesses, and scanning 145 MB with a
+ * guessed name offset is the 113 581-candidate run the owner's 2026-12-02 log
+ * ended with ("0 of 7 found by name", every candidate printable garbage). */
 static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
                              const nzl::game_profile::GameProfile& profile,
-                             uint32_t& class_name_offset, uint64_t klass[7]) {
+                             uint32_t& class_name_offset, uint64_t klass[7],
+                             int* image_confirmed) {
   struct ReadCtx { const nzl::IMemory* mem; };
   ReadCtx read_ctx{&mem};
   const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
@@ -7109,6 +7116,7 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
            static_cast<unsigned>(pe.size_of_image), static_cast<unsigned>(image_size),
            static_cast<unsigned>(pe.num_sections),
            static_cast<unsigned>(pe.export_rva), static_cast<unsigned>(pe.export_size));
+  if (image_confirmed) *image_confirmed = 0;
   if (image_size && pe.size_of_image != image_size) {
     log_line("[il2cpp] WARNING: loaded SizeOfImage 0x%X != stored 0x%X; using the "
              "loaded value\n",
@@ -7118,13 +7126,19 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
   na_il2cpp_layout il2cpp{};
   const NA_U32 measured = na_il2cpp_measure(read, &read_ctx, ga, &pe, &il2cpp, why,
                                             sizeof(why));
-  log_line("[il2cpp] exports %u/5: class_name=+0x%X image_name=+0x%X types=+0x%X "
-           "type_count=+0x%X domain=0x%llX\n",
-           static_cast<unsigned>(measured), static_cast<unsigned>(il2cpp.class_name_off),
+  log_line("[il2cpp] exports %u/5 (%u decoded to a field): class_name=+0x%X "
+           "image_name=+0x%X types=+0x%X type_count=+0x%X domain=0x%llX\n",
+           static_cast<unsigned>(measured),
+           static_cast<unsigned>(il2cpp.exports_decode_ok),
+           static_cast<unsigned>(il2cpp.class_name_off),
            static_cast<unsigned>(il2cpp.image_name_off),
            static_cast<unsigned>(il2cpp.image_types_off),
            static_cast<unsigned>(il2cpp.image_type_count_off),
            static_cast<unsigned long long>(il2cpp.domain_va));
+  if (!il2cpp.exports_decode_ok)
+    log_line("[il2cpp] not one getter decoded: their prologues are not `mov reg,[rcx+disp]` "
+             "in this build, so every offset below is 0 and the anchor cannot work - "
+             "the image scan is the only route left\n");
   if (!measured) {
     log_line("[il2cpp] measurement failed: %s\n", why);
     return 0;
@@ -7134,6 +7148,7 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
     log_line("[il2cpp] %s\n", why);
     return 0;
   }
+  if (image_confirmed) *image_confirmed = 1;
   log_line("[il2cpp] image Assembly-CSharp.dll at 0x%llX (domain+0x%X -> assemblies, "
            "assembly+0x%X -> image, name at +0x%X)\n",
            static_cast<unsigned long long>(il2cpp.image_va),
@@ -7387,8 +7402,9 @@ static size_t retune_chain(nzl::IMemory& mem, uint64_t ga, uint64_t game_obj,
 static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size,
                                uint32_t& class_name_offset,
                                const nzl::game_profile::GameProfile& profile,
-                               uint64_t klass[7]) {
+                               uint64_t klass[7], int* scan_complete) {
   const size_t count = std::min<size_t>(profile.type_info.size(), 7);
+  if (scan_complete) *scan_complete = 0;
   if (!count || !image_size) return 0;
   bool found[7] = {false, false, false, false, false, false, false};
   const uint64_t limit = std::min<uint64_t>(image_size, 0x18000000ull);
@@ -7532,12 +7548,23 @@ static size_t relocate_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_si
   // offset is discovered per candidate, so this no longer depends on the profile
   // being right about Il2CppClass::name - that assumption is what made a full
   // scan report "0 of 7 classes found".
+  //
+  // The deadline is the reason this is not simply "Phase 2 ran, so we looked
+  // everywhere": on the owner's 2026-12-02 run the scan stopped after 7 937 of
+  // 35 660 pages (113 581 candidates of possibly a million) and the log read
+  // like a completed search that found nothing. Saying which of the two happened
+  // is the difference between "the classes moved" and "we ran out of time".
   if (hits < count) scan_range(0, limit, true);
   if (hits < count) scan_range(0, limit, false);
+  if (scan_complete) *scan_complete = (hits >= count || GetTickCount64() <= deadline);
   log_line("[classes] relocation: %zu candidate class pointers, %zu pages "
-           "(%zu unreadable), %zu of %zu found by name (phase 1: %zu, name offset +0x%X)\n",
+           "(%zu unreadable), %zu of %zu found by name (phase 1: %zu, name offset +0x%X, "
+           "%s)\n",
            seen.size(), pages_read, pages_failed, hits, count, phase1,
-           static_cast<unsigned>(class_name_offset));
+           static_cast<unsigned>(class_name_offset),
+           (hits >= count || GetTickCount64() <= deadline)
+               ? "whole image walked"
+               : "STOPPED ON THE 45 s DEADLINE - not the whole image, try again");
   log_line("[classes] name offsets that produced a readable name: %s\n", [&] {
     static char line[256];
     size_t used = 0;
@@ -7723,6 +7750,10 @@ static void esp_worker(Ctx* ui) {
   // and explicit instead of an open-ended loop.
   constexpr unsigned kMaxClassLadderRetries = 2;
   unsigned class_ladder_retries = 0;
+  // Set once the full image scan has run against this game image. The scan costs
+  // tens of seconds and cannot produce a different answer for the same image, so
+  // the ladder retries (which exist to survive a lost read) must not re-run it.
+  bool classes_scan_proven = false;
   // Chain offsets re-derived from the live object graph once per session (see
   // retune_chain); a new match can move them again, so it resets with game_obj.
   bool chain_tuned = false;
@@ -7785,6 +7816,7 @@ static void esp_worker(Ctx* ui) {
       active_pid = 0; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
       class_ladder_retries = 0;
+      classes_scan_proven = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       set_runtime(ui, 0, false, "Waiting for ROB RUN process", true);
@@ -7795,6 +7827,7 @@ static void esp_worker(Ctx* ui) {
       active_pid = pid; mem_ready = false; profile_identity_checked = false;
       profile_identity_ok = false; classes_relocated = false; ga = 0; game_obj = 0; chain = {}; player_cache = {};
       class_ladder_retries = 0;
+      classes_scan_proven = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
@@ -7968,15 +8001,38 @@ static void esp_worker(Ctx* ui) {
         std::fill(std::begin(klass), std::end(klass), 0);
         // Exact route first: five exported getters give every structure offset,
         // the image is found by name, and the classes come out of image->types.
+        // The anchor is the only cheap route. Two conditions decide whether the
+        // expensive one is worth starting:
+        //  - the image was located (without it, every name offset used by the
+        //    scan is a guess and a 145 MB walk buys nothing), and
+        //  - the scan is not already known to have failed on this very image.
+        // The owner's 2026-12-02 session burnt three full ladders - 40 s each -
+        // against the same image and printed the identical failure three times.
+        int image_confirmed = 0;
+        int scan_complete = 0;
         size_t hits = anchor_classes(*mem, ga, ga_image_size, profile,
-                                     off.il2cpp_class_name, klass);
+                                     off.il2cpp_class_name, klass, &image_confirmed);
         if (!(klass[0] && klass[3] && klass[4])) {
-          // Anchor did not produce the three classes the overlay reads through:
-          // fall back to the bounded image scan of round 16.
-          log_line("[il2cpp] anchor incomplete (%zu of %zu) - falling back to the "
-                   "image scan\n", hits, profile.type_info.size());
-          hits = relocate_classes(*mem, ga, ga_image_size,
-                                  off.il2cpp_class_name, profile, klass);
+          if (!image_confirmed) {
+            log_line("[il2cpp] anchor incomplete (%zu of %zu) and the Assembly-CSharp "
+                     "image was not located - skipping the image scan: it needs a "
+                     "confirmed image name offset, and without one it only reads "
+                     "garbage\n", hits, profile.type_info.size());
+          } else if (classes_scan_proven) {
+            log_line("[il2cpp] anchor incomplete (%zu of %zu); the image scan already "
+                     "walked this image and found no class - not repeating it\n",
+                     hits, profile.type_info.size());
+            // Keep whatever single classes the anchor did find; the ladder retry
+            // below still gets a chance, but a second identical scan does not.
+            hits = 0;
+          } else {
+            log_line("[il2cpp] anchor incomplete (%zu of %zu) - walking the image for "
+                     "the class slots (once per session)\n",
+                     hits, profile.type_info.size());
+            hits = relocate_classes(*mem, ga, ga_image_size,
+                                    off.il2cpp_class_name, profile, klass, &scan_complete);
+            classes_scan_proven = true;
+          }
         }
         // Only the three classes the overlay actually reads through are
         // required; the rest are hints (see chain_classes_match).

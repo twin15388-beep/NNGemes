@@ -1053,6 +1053,73 @@ void test_class_name_any() {
   CHECK_EQ(name[0], '\0');
 }
 
+/* Round 25f, from the owner's 2026-12-02 log:
+ *
+ *   [classes] candidate klass=0x7FFF48636898 slot rva=0x81994A0 name at +0x10 = "MO3"
+ *
+ * and the histogram that followed it (+0x10:11146, +0x20:11466, +0x40:8927). A
+ * three-character printable string is not a class name; treating one as a name
+ * both invents evidence and makes every candidate look like a hit on some
+ * offset. These two checks pin the rule that replaced it. */
+void test_identifier_filter() {
+  std::printf("-- identifiers: three printable bytes are not a class name\n");
+  char buf[NA_IL2CPP_MAX_NAME];
+  std::memset(buf, 0, sizeof(buf));
+
+  /* What the live scan reported as names. The character filter rejects the two
+   * with punctuation; "MO3" is three characters and only the length rule used by
+   * the scan (four, when there is no expected name) throws it out. */
+  CHECK_EQ(na_il2cpp_ident_len("MO3", 32, 4), 0u);
+  CHECK_EQ(na_il2cpp_ident_len("MO3", 32, 3), 3u);
+  CHECK_EQ(na_il2cpp_ident_len("J}U", 32, 3), 0u);
+  CHECK_EQ(na_il2cpp_ident_len("b]3", 32, 3), 0u);
+
+  /* Real names, including the ones Il2Cpp actually generates. */
+  CHECK_EQ(na_il2cpp_ident_len("Game", 32, 3), 4u);
+  CHECK_EQ(na_il2cpp_ident_len("BattleEntitiesModel", 64, 3), 19u);
+  CHECK_EQ(na_il2cpp_ident_len("<>c__DisplayClass0_0", 64, 3), 20u);
+  CHECK_EQ(na_il2cpp_ident_len("List`1", 32, 3), 6u);
+  CHECK_EQ(na_il2cpp_ident_len("PlayerController", 64, 3), 16u);
+
+  /* A run of ASCII that is not an identifier at all. */
+  CHECK_EQ(na_il2cpp_ident_len("   ", 32, 3), 0u);
+}
+
+/* The scan asks "which offset holds this object's name" with no expected string,
+ * so it must not answer with the first printable qword it trips over. */
+void test_class_name_any_prefers_longest() {
+  std::printf("-- class name scan: longest candidate wins, not the first one\n");
+  World w;
+  w.layout.class_name_off = 0x18;
+  build_world(w);
+  w.reader.space = &w.space;
+
+  /* Put a short printable string at +0x10, ahead of the real name at +0x18, and
+   * point `Game`'s slot at it: the old code returned "+0x10 = mo3" and stopped. */
+  const NA_U32 mo3 = 0x3F800;
+  NA_U8* heap = w.space.at(kHeapBase, kHeapSize);
+  wstr(heap, mo3, "mo3");
+  w64(heap, (NA_U32)(w.klass["Game"] - kHeapBase) + 0x10, kHeapBase + mo3);
+
+  NA_U32 candidates[NA_IL2CPP_NAME_OFF_CANDIDATES] = {};
+  na_il2cpp_name_off_candidates(candidates);
+  char name[NA_IL2CPP_MAX_NAME] = {};
+  NA_U32 off = 0;
+  CHECK(!na_il2cpp_class_name_any(read_cb, &w.reader, w.klass["Game"], candidates,
+                                  NA_IL2CPP_NAME_OFF_CANDIDATES, nullptr, name, sizeof(name),
+                                  &off));
+  CHECK_EQ(off, 0x18u);
+  CHECK(std::strcmp(name, "Game") == 0);
+
+  /* With an expectation, the short decoy must not answer for it either. */
+  name[0] = '\0';
+  off = 0;
+  CHECK(na_il2cpp_class_name_any(read_cb, &w.reader, w.klass["Game"], candidates,
+                                 NA_IL2CPP_NAME_OFF_CANDIDATES, "Game", name, sizeof(name),
+                                 &off));
+  CHECK_EQ(off, 0x18u);
+}
+
 /* "Profile class check failed: Game" was the owner's entire report after the
  * 2026-12-01 patch. Two faults print it and they need opposite fixes, so the
  * sweep tells them apart with reads only: the slot can be right while
@@ -1313,6 +1380,8 @@ int main() {
   test_fieldinfo_measure();
   test_chain_resolve();
   test_class_name_any();
+  test_identifier_filter();
+  test_class_name_any_prefers_longest();
   test_class_name_sweep();
   test_profile_cache();
   test_field_layout_without_exports();

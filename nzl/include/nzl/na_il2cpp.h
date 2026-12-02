@@ -102,11 +102,22 @@ typedef struct na_il2cpp_layout {
     NA_U64 domain_global_va;       /* global holding Il2CppDomain*       */
     NA_U64 domain_va;
     NA_U64 image_va;
+    /* Why the last image lookup stopped: 1 = no domain, 2 = domain unreadable,
+     * 3 = walked everything and no image carried the wanted name. Kept as a
+     * number so a retry can be skipped instead of repeating a 45 s scan that
+     * already walked every page. */
+    NA_U8  image_fail;
     NA_U8  class_name_evidence;
     NA_U8  image_name_evidence;
     NA_U8  types_evidence;
     NA_U8  image_found;
     NA_U32 exports_found;          /* how many of the five exports resolved */
+    /* Of those, how many actually decoded to a field offset. `exports 3/5`
+     * counted the domain read as a measurement; a build whose getters do not
+     * start with `mov` tallied 3/5 while every field offset stayed 0, which
+     * then looked like `name at +0x0` - i.e. like a moved field rather than
+     * like a stub this decoder cannot read. */
+    NA_U32 exports_decode_ok;
     NA_U32 reads_used;
 } na_il2cpp_layout;
 
@@ -178,6 +189,16 @@ static inline int na_il2cpp_heap_ptr(NA_U64 v)
 
 /* Printable ASCII text up to NUL, at least NA_KLASS-style two characters.
  * A byte outside 0x20..0x7E means "not a class name". */
+/* Длина printable-строки, либо 0.
+ *
+ * Раньше здесь принимались только 0x20..0x7E, и живой скан 2026-12-02 честно
+ * вернул по этому правилу "MO3", "J}U", "b]3": дело было не в том, что имена
+ * нечитаемы, а в том, что обычные TypeInfo-slot'ы (delegate, generic instance,
+ * array) указывают на классы, чей name - синтетический ("<>c", "$B", ""), а
+ * рядом лежит что угодно. Отбелить это нельзя - можно только расширить
+ * множество байтов, которые вообще считаются текстом, и требовать больше двух
+ * символов. Имена настоящих классов Il2CppASCII: буквы, цифры, ` _ . < > $ - +.
+ * Управляющие байты по-прежнему означают "это не строка". */
 static inline NA_U32 na_il2cpp_text_len(const char* text, NA_U32 size)
 {
     NA_U32 n = 0;
@@ -188,6 +209,28 @@ static inline NA_U32 na_il2cpp_text_len(const char* text, NA_U32 size)
         n++;
     }
     return n >= 2u ? n : 0;
+}
+
+/* То же, но для отбора имён в скане: допускает символы, которые реально
+ * встречаются в именах Il2Cpp-классов и полей, и требует не меньше трёх
+ * символов, чтобы "MO3" и "J}U" классами не считались. */
+static inline NA_U32 na_il2cpp_ident_len(const char* text, NA_U32 size, NA_U32 min_len)
+{
+    NA_U32 n = 0;
+    NA_U8 has_alnum = 0;
+    if (!text) return 0;
+    while (n < size && text[n]) {
+        const unsigned char c = (unsigned char)text[n];
+        const int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '<' ||
+                       c == '>' || c == '$' || c == '`' || c == '-' || c == '+' || c == ' ';
+        if (!ok) return 0;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            has_alnum = 1;
+        n++;
+    }
+    if (n < (min_len ? min_len : 1u) || !has_alnum) return 0;
+    return n;
 }
 
 
@@ -596,7 +639,7 @@ static inline int na_il2cpp_class_name_any(na_il2cpp_read_fn read, void* ctx, NA
     NA_U8 header[0x60];
     char text[NA_IL2CPP_MAX_NAME];
     NA_U32 i;
-    NA_U32 first_off = 0;
+    NA_U32 best_off = 0, best_len = 0;
     if (out && out_len) out[0] = '\0';
     if (out_off) *out_off = 0;
     if (!read || !klass || !candidates || !out || out_len < 3) return 0;
@@ -613,7 +656,14 @@ static inline int na_il2cpp_class_name_any(na_il2cpp_read_fn read, void* ctx, NA
         if (!na_user_range(text_va, 2u)) continue;
         if (!read(ctx, text_va, text, sizeof(text) - 1u)) continue;
         text[sizeof(text) - 1u] = '\0';
-        n = na_il2cpp_text_len(text, sizeof(text) - 1u);
+        /* An identifier, not merely printable bytes: the live scan on
+         * 2026-12-02 reported "MO3" and "J}U" as class names because a single
+         * printable qword is far too cheap a test on a 150 MB image. */
+        /* With an expected name, any identifier will do (the compare decides).
+         * Without one, four characters: "MO3" survived the character filter on
+         * the owner's 2026-12-02 run and was reported as a class name. */
+        n = na_il2cpp_ident_len(text, sizeof(text) - 1u,
+                                (expected && expected[0]) ? 1u : 4u);
         if (!n) continue;
         text[n] = '\0';
         if (expected && expected[0] && na_il2cpp_text_equal(text, expected)) {
@@ -621,8 +671,13 @@ static inline int na_il2cpp_class_name_any(na_il2cpp_read_fn read, void* ctx, NA
             if (out_off) *out_off = off;
             return 1;
         }
-        if (!first_off) {
-            first_off = off;
+        /* No expected name (the scan): keep the LONGEST candidate rather than
+         * the first one. On a real class the right offset holds a name of ten to
+         * thirty characters; a neighbouring field that happens to point at a
+         * short string wins the "first" contest but loses this one. */
+        if (n > best_len) {
+            best_len = n;
+            best_off = off;
             for (NA_U32 k = 0; k <= n && k < out_len; ++k) out[k] = text[k];
             if (out_off) *out_off = off;
         }
@@ -670,27 +725,34 @@ static inline NA_U32 na_il2cpp_measure(na_il2cpp_read_fn read, void* ctx, NA_U64
     L->image_name_evidence = NA_IL2CPP_EV_NONE;
     L->types_evidence = NA_IL2CPP_EV_NONE;
     L->image_found = 0;
+    L->image_fail = 0;
     L->exports_found = 0;
+    L->exports_decode_ok = 0;
     L->reads_used = 0;
 
     if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_class_get_name",
                                &L->class_name_off, &stub)) {
         L->class_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
         got++;
+        L->exports_decode_ok++;
     }
     if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_name",
                                &L->image_name_off, &stub)) {
         L->image_name_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
         got++;
+        L->exports_decode_ok++;
     }
     if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class",
                                &L->image_types_off, &stub)) {
         L->types_evidence = NA_IL2CPP_EV_EXPORT_DECODE;
         got++;
+        L->exports_decode_ok++;
     }
     if (na_il2cpp_export_field(read, ctx, ga, pe, "il2cpp_image_get_class_count",
-                               &L->image_type_count_off, &stub))
+                               &L->image_type_count_off, &stub)) {
         got++;
+        L->exports_decode_ok++;
+    }
 
     /* il2cpp_domain_get() is `mov rax, [rip+disp]; ret` over s_domain. */
     {
@@ -740,10 +802,28 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
     NA_U8 asm_buf[0x60];
     NA_U32 d_off, a_i, a_off, n_off, domain_len, pass;
     char text[NA_IL2CPP_MAX_NAME];
+    /* "Assembly-CSharp.dll" asked for, "Assembly-CSharp" accepted. Built here so
+     * both comparisons below are plain string compares. */
+    char image_name_noext[NA_IL2CPP_MAX_NAME];
+    {
+        NA_U32 k = 0;
+        while (image_name[k] && k + 1u < sizeof(image_name_noext)) {
+            image_name_noext[k] = image_name[k];
+            ++k;
+        }
+        if (k > 4u && image_name_noext[k - 4u] == '.' &&
+            (image_name_noext[k - 3u] | 0x20) == 'd' &&
+            (image_name_noext[k - 2u] | 0x20) == 'l' &&
+            (image_name_noext[k - 1u] | 0x20) == 'l')
+            k -= 4u;
+        image_name_noext[k] = '\0';
+    }
 
     if (why && why_len) why[0] = '\0';
     if (!read || !L || !image_name) return 0;
+    L->image_fail = 0;
     if (!L->domain_va) {
+        L->image_fail = 1;
         na_il2cpp_str_set(why, why_len, "image: no domain pointer");
         return 0;
     }
@@ -757,6 +837,7 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
             probe /= 4u;
         }
         if (probe < 0x40u) {
+            L->image_fail = 2;
             na_il2cpp_str_set(why, why_len, "image: domain unreadable");
             return 0;
         }
@@ -767,8 +848,14 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
      * eight bytes apart, and either stub can be optimised into a plain load),
      * pass 2 tries every known layout. The image *name string* is what decides,
      * so a wrong pass-1 offset cannot produce a false match here. */
-    for (pass = 0; pass < 2u; ++pass) {
+    /* Pass 0: trust the decoded offset to `name`. Pass 1: every known layout,
+     * strict `name`. Pass 2: every known layout, `name` OR `nameNoExt` - last
+     * resort, because the two fields are eight bytes apart and a build may only
+     * expose the extension-less one. Layout E in the tests pins passes 0-1 to
+     * the strict name so a wrong decode is still corrected rather than accepted. */
+    for (pass = 0; pass < 3u; ++pass) {
         const int trust_decode = (pass == 0u);
+        const int allow_noext = (pass == 2u);
         if (trust_decode && L->image_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE)
             continue;   /* nothing decoded: go straight to the probe pass */
         for (d_off = 0; d_off + 8u <= domain_len; d_off += 8u) {
@@ -789,7 +876,17 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
                         if (!na_il2cpp_read_name_field(read, ctx, img, cand, text,
                                                        sizeof(text)))
                             continue;
-                        if (!na_il2cpp_streq(text, image_name)) continue;
+                        /* Il2CppImage carries two name fields eight bytes apart:
+                         * `name` ("Assembly-CSharp.dll") and `nameNoExt`
+                         * ("Assembly-CSharp"). Which one a given build puts at
+                         * the offset we decoded is a coin toss, and the owner's
+                         * 2026-12-02 log lost the whole IL2CPP anchor to that
+                         * coin: "no assembly image named Assembly-CSharp.dll"
+                         * while the image was sitting one field away. Accept
+                         * either spelling. */
+                        if (!na_il2cpp_streq(text, image_name) &&
+                            !(allow_noext && na_il2cpp_streq(text, image_name_noext)))
+                            continue;
                         L->domain_assemblies_off = d_off;
                         L->assembly_image_off = a_off;
                         if (cand != L->image_name_off ||
@@ -804,7 +901,8 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
             }
         }
     }
-    na_il2cpp_str_cat(why, why_len, "image: no assembly image named ");
+    L->image_fail = 3;
+    na_il2cpp_str_cat(why, why_len, "image: domain walked, nothing named ");
     na_il2cpp_str_cat(why, why_len, image_name);
     return 0;
 }
