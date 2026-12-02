@@ -28,6 +28,49 @@ function Get-GameProcess {
     Get-Process -Name "ROB RUN" -ErrorAction SilentlyContinue
 }
 
+# Порядок нельзя нарушать: kdmapper отображает драйвер в уже работающую систему,
+# а оверлей открывает канал через HKLM\SYSTEM\NaCoreFilter. Если драйвера нет,
+# узнать об этом надо ДО того, как Steam поднял игру за 20 секунд, иначе человек
+# видит "игра запущена" и через 12 секунд "FAIL: драйвер не загружен" - и
+# вынужден закрывать игру, чтобы загрузить драйвер. Ровно это и случилось
+# 2026-12-02. Поэтому сначала проверка, и только потом игра.
+$reg = "HKLM:\SYSTEM\NaCoreFilter"
+$driverReady = $false
+if (Test-Path $reg) {
+    $loaded = Get-ItemProperty $reg -ErrorAction SilentlyContinue
+    if ($loaded.Key -and -not [string]::IsNullOrWhiteSpace([string]$loaded.Shm)) {
+        $driverReady = $true
+        Write-Nzl "драйвер загружен в этой сессии (Key=$($loaded.Key), Shm=$($loaded.Shm))"
+    } else {
+        Write-Nzl "FAIL: HKLM\SYSTEM\NaCoreFilter есть, но Key/Shm неполные."
+        Write-Nzl "Второй экземпляр поверх остатка не гружу: перезагрузи Windows и повтори .\NZL.bat load."
+        exit 5
+    }
+}
+if (-not $driverReady) {
+    $mapper = ""
+    foreach ($c in @((Join-Path $root "nzl\driver\kdmapper.exe"), (Join-Path $root "kdmapper.exe"),
+                     "C:\kdmapper\kdmapper.exe", "$env:USERPROFILE\Downloads\kdmapper.exe")) {
+        if (Test-Path $c) { $mapper = $c; break }
+    }
+    Write-Nzl "Драйвер не загружен - игру НЕ запускаю, это сэкономит тебе перезапуск."
+    if (-not $mapper) {
+        Write-Nzl "Причина: kdmapper.exe не найден ни в nzl\driver, ни в C:\kdmapper, ни в Downloads."
+        Write-Nzl "Один раз получи маппер (собирается твоим Visual Studio из исходников):"
+        Write-Nzl "    .\NZL.bat getkdmapper"
+        Write-Nzl "Потом, В PowerShell ОТ АДМИНИСТРАТОРА, при выключенной игре:"
+        Write-Nzl "    .\NZL.bat load"
+        Write-Nzl "И только затем:  .\NZL.bat play"
+    } else {
+        Write-Nzl "Причина: kdmapper.exe на месте ($mapper), но драйвер не отображён"
+        Write-Nzl "(manual-map не переживает перезагрузку Windows - это ожидаемо)."
+        Write-Nzl "В PowerShell ОТ АДМИНИСТРАТОРА, при выключенной игре:"
+        Write-Nzl "    .\NZL.bat load"
+        Write-Nzl "И только затем:  .\NZL.bat play"
+    }
+    exit 5
+}
+
 if (Get-GameProcess) {
     Write-Nzl "Игра уже запущена - ждать нечего."
 } else {

@@ -46,6 +46,11 @@ rem look for tools\NZL-build.ps1 which does not exist - so the build verb had
 rem never worked at all.
 if /i "%TOOL%"=="build" set "PS1=%ROOT%tools\NZL-BuildAll.ps1"
 if /i "%TOOL%"=="load" set "PS1=%ROOT%tools\NZL-LoadDriver.ps1"
+rem getkdmapper: the ONLY way to get a mapper on a machine that never had
+rem one. Without this line the file tools\NZL-GetKdmapper.ps1 existed but
+rem NZL.bat answered "no such script", so .\NZL.bat getkdmapper - the command
+rem the loader itself tells you to run - could never work.
+if /i "%TOOL%"=="getkdmapper" set "PS1=%ROOT%tools\NZL-GetKdmapper.ps1"
 rem "one" builds the single shareable file (NZL-Studio.bat).
 if /i "%TOOL%"=="one" set "PS1=%ROOT%tools\NZL-Package.ps1"
 if /i "%TOOL%"=="dist" set "PS1=%ROOT%tools\NZL-Package.ps1"
@@ -132,7 +137,7 @@ echo [NZL] No such tool: %TOOL%
 echo [NZL] Looked for: %PS1%
 echo.
 echo   Verbs:
-echo     doctor build load overlay probe report crash dump collect package analyze repin update fix clean transfer
+echo     doctor build load overlay probe report crash dump collect package analyze repin update fix clean transfer getkdmapper
 echo.
 echo   Files in tools\:
 for %%F in ("%ROOT%tools\NZL-*.ps1") do echo     %%~nF
@@ -147,6 +152,7 @@ echo   NZL.bat probe     transport + chain  (game must be in a match)
 echo   NZL.bat report    full report, zipped and copied to Dropbox
 echo   NZL.bat build     driver + apps + host tests
 echo   NZL.bat load      map the driver     (before starting the game)
+echo   NZL.bat getkdmapper  get kdmapper.exe once (builds it from source)
 echo   NZL.bat crash     collect BSOD dumps and bugcheck codes
 echo   NZL.bat dump      switch to kernel memory dumps
 echo   NZL.bat clean     clean the working folder (dry run; -Apply to delete)

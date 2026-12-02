@@ -66,8 +66,17 @@ if ($Kdmapper -eq "") {
     )) { if (Test-Path $c) { $Kdmapper = $c; break } }
 }
 if ($Kdmapper -eq "" -or -not (Test-Path $Kdmapper)) {
-    Write-Nzl "FAIL: kdmapper.exe не найден. Скачай kdmapper (TheCruZ/kdmapper, GitHub, последний release),"
-    Write-Nzl "положи в nzl\driver\kdmapper.exe и повтори. Или укажи: -Kdmapper `"C:\путь\kdmapper.exe`""
+    # "Скачай последний release" было просто неверно: у TheCruZ/kdmapper нет
+    # релизов вообще (проверено 2026-12-02: /releases и /tags пустые), есть только
+    # исходники. Человек с чистой машиной упирался в exit 4 и в совет, который
+    # физически нельзя выполнить. Правильный путь - .\NZL.bat getkdmapper, он
+    # собирает kdmapper.sln тем же Visual Studio.
+    Write-Nzl "FAIL: kdmapper.exe не найден - без маппера драйвер не отобразить."
+    Write-Nzl "Готовых релизов у kdmapper нет, он собирается из исходников твоим Visual Studio:"
+    Write-Nzl "    .\NZL.bat getkdmapper"
+    Write-Nzl "Потом повтори:  .\NZL.bat load"
+    Write-Nzl "Если маппер уже есть под другим именем (kd2.exe и т.п.), укажи его напрямую:"
+    Write-Nzl "    powershell -ExecutionPolicy Bypass -File tools\NZL-LoadDriver.ps1 -Kdmapper `"ПУТЬ\kd2.exe`""
     exit 4
 }
 Write-Nzl "kdmapper: $Kdmapper"
