@@ -991,6 +991,205 @@ static inline int na_il2cpp_find_image(na_il2cpp_read_fn read, void* ctx,
     return 0;
 }
 
+/* ---- what the domain actually looks like --------------------------------
+ *
+ * Three rounds of "domain walked, nothing named Assembly-CSharp.dll" produced no
+ * new information, because that sentence is equally true of an unreadable
+ * domain, of a domain whose assemblies live behind a layer this walk never
+ * visits, and of a driver that answers a refused page with zeros. Guessing the
+ * structure again is what produced three wrong fixes in a row.
+ *
+ * So this does not guess. It prints the bytes: the first qwords of the domain
+ * object, then the first qwords of each target those qwords point at, and
+ * whether any of them leads to a string containing "Assembly". Whoever reads the
+ * log (human or the next round) can see the shape instead of inferring it.
+ */
+typedef struct na_il2cpp_digest {
+    NA_U64 domain_va;
+    NA_U32 readable;                 /* bytes of the domain actually read      */
+    NA_U32 qwords[12];               /* first 12 qwords, printed as hex        */
+    NA_U64 targets[2];               /* first two heap pointers in the domain  */
+    NA_U32 target_qwords[2][6];      /* their first six qwords                 */
+    NA_U32 target_read[2];           /* 1 when that target was readable        */
+    NA_U32 name_hits;                /* qwords anywhere above -> "Assembly"    */
+    char   name_seen[40];            /* the first such string                 */
+} na_il2cpp_digest;
+
+/* Reads a NUL-terminated printable string of at least 6 characters. Used only
+ * by the digest, so a false positive costs one confusing log line, not a wrong
+ * offset. */
+static inline int na_il2cpp_digest_string(na_il2cpp_read_fn read, void* ctx, NA_U64 va,
+                                          char* out, NA_U32 out_len)
+{
+    NA_U32 i;
+    if (!read || !out || out_len < 8u) return 0;
+    out[0] = '\0';
+    if (va <= 0x10000ull || va >= NA_USER_LIMIT) return 0;
+    if (!na_user_range(va, out_len - 1u)) return 0;
+    if (!read(ctx, va, out, out_len - 1u)) return 0;
+    out[out_len - 1u] = '\0';
+    for (i = 0; i + 1u < out_len && out[i]; ++i) {
+        const unsigned char c = (unsigned char)out[i];
+        if (c < 0x20 || c > 0x7E) { out[i] = '\0'; break; }
+    }
+    return i >= 6u;
+}
+
+/* Substring test without libc (this header never links one). */
+static inline int na_il2cpp_text_contains(const char* haystack, const char* needle)
+{
+    NA_U32 i, j;
+    if (!haystack || !needle || !needle[0]) return 0;
+    for (i = 0; haystack[i]; ++i) {
+        for (j = 0; needle[j] && haystack[i + j] == needle[j]; ++j) {
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static inline void na_il2cpp_digest_windows(na_il2cpp_read_fn read, void* ctx, NA_U64 domain,
+                                            na_il2cpp_digest* out)
+{
+    NA_U8 buf[0x60];
+    NA_U32 i, t = 0, want;
+    if (!out) return;
+    out->domain_va = domain;
+    out->readable = 0;
+    out->name_hits = 0;
+    out->name_seen[0] = '\0';
+    for (i = 0; i < 12u; ++i) out->qwords[i] = 0;
+    for (i = 0; i < 2u; ++i) {
+        out->targets[i] = 0;
+        out->target_read[i] = 0;
+        for (NA_U32 k = 0; k < 6u; ++k) out->target_qwords[i][k] = 0;
+    }
+    if (!read || !domain) return;
+    want = sizeof(buf);
+    while (want >= 0x40u) {
+        if (read(ctx, domain, buf, want)) break;
+        want /= 2u;
+    }
+    if (want < 0x40u) return;
+    out->readable = want;
+    for (i = 0; i < 12u && (i + 1u) * 8u <= want; ++i)
+        out->qwords[i] = (NA_U32)(na_il2cpp_u64(buf + i * 8u) & 0xFFFFFFFFull);
+    /* The top halves matter for pointers, so keep them separately in the log by
+     * printing the full qwords; this struct copies low 32 bits only because the
+     * formatter is narrow. Store the full pointers in `targets` instead. */
+    for (i = 0; i < 12u && (i + 1u) * 8u <= want && t < 2u; ++i) {
+        const NA_U64 v = na_il2cpp_u64(buf + i * 8u);
+        if (!na_il2cpp_heap_ptr(v)) continue;
+        out->targets[t] = v;
+        {
+            NA_U8 tb[0x30];
+            if (read(ctx, v, tb, sizeof(tb))) {
+                NA_U32 k;
+                out->target_read[t] = 1;
+                for (k = 0; k < 6u; ++k)
+                    out->target_qwords[t][k] = (NA_U32)(na_il2cpp_u64(tb + k * 8u) & 0xFFFFFFFFull);
+            }
+        }
+        ++t;
+    }
+    /* Does any pointer in either window lead to something that reads like an
+     * assembly name? That single bit separates "the list is right here" from
+     * "this object points somewhere else entirely". */
+    for (i = 0; i < 12u && (i + 1u) * 8u <= want; ++i) {
+        char text[40];
+        const NA_U64 v = na_il2cpp_u64(buf + i * 8u);
+        if (!na_il2cpp_digest_string(read, ctx, v, text, sizeof(text))) continue;
+        if (!na_il2cpp_text_contains(text, "Assembly")) continue;
+        ++out->name_hits;
+        if (!out->name_seen[0]) na_il2cpp_str_set(out->name_seen, sizeof(out->name_seen), text);
+    }
+    for (i = 0; i < 2u; ++i) {
+        NA_U32 k;
+        for (k = 0; k < 6u; ++k) {
+            char text[40];
+            if (!out->target_read[i]) break;
+            if (!na_il2cpp_digest_string(read, ctx, out->targets[i] + (NA_U64)k * 8u, text,
+                                         sizeof(text)))
+                continue;
+            if (!na_il2cpp_text_contains(text, "Assembly")) continue;
+            ++out->name_hits;
+            if (!out->name_seen[0])
+                na_il2cpp_str_set(out->name_seen, sizeof(out->name_seen), text);
+        }
+    }
+}
+
+/* Appends decimal / hex without libc: this header is compiled into the overlay,
+ * the probe and the tests, and none of them share a printf. */
+static inline NA_U32 na_il2cpp_append(char* out, NA_U32 out_len, NA_U32 at,
+                                      const char* text)
+{
+    NA_U32 i = 0;
+    if (!out || !text || at >= out_len) return at;
+    while (text[i] && at + 1u < out_len) out[at++] = text[i++];
+    out[at] = '\0';
+    return at;
+}
+
+static inline NA_U32 na_il2cpp_append_u64(char* out, NA_U32 out_len, NA_U32 at,
+                                          NA_U64 value, NA_U32 base, NA_U32 width)
+{
+    char tmp[24];
+    NA_U32 n = 0, i;
+    if (!out || at >= out_len) return at;
+    if (!value) {
+        tmp[n++] = '0';
+    } else {
+        while (value && n < sizeof(tmp)) {
+            const NA_U32 d = (NA_U32)(value % base);
+            tmp[n++] = (char)(d < 10u ? ('0' + d) : ('A' + (d - 10u)));
+            value /= base;
+        }
+    }
+    while (n < width && n < sizeof(tmp)) tmp[n++] = '0';
+    for (i = 0; i < n && at + 1u < out_len; ++i) out[at++] = tmp[n - 1u - i];
+    out[at] = '\0';
+    return at;
+}
+
+/* "domain=0x... read=96 qwords=<lo32 of first six> targets=<two pointers and
+ * their first three qwords> names=<count> first=\"...\"" - one line, no lies. */
+static inline NA_U32 na_il2cpp_digest_line(const na_il2cpp_digest* d, char* out,
+                                           NA_U32 out_len)
+{
+    NA_U32 at = 0, i;
+    if (!d || !out || out_len < 64u) return 0;
+    out[0] = '\0';
+    at = na_il2cpp_append(out, out_len, at, "domain=0x");
+    at = na_il2cpp_append_u64(out, out_len, at, d->domain_va, 16u, 1u);
+    at = na_il2cpp_append(out, out_len, at, " read=");
+    at = na_il2cpp_append_u64(out, out_len, at, d->readable, 10u, 1u);
+    at = na_il2cpp_append(out, out_len, at, " q0..q5=");
+    for (i = 0; i < 6u; ++i) {
+        if (i) at = na_il2cpp_append(out, out_len, at, ",");
+        at = na_il2cpp_append_u64(out, out_len, at, d->qwords[i], 16u, 1u);
+    }
+    for (i = 0; i < 2u; ++i) {
+        at = na_il2cpp_append(out, out_len, at, i ? " t1=0x" : " t0=0x");
+        at = na_il2cpp_append_u64(out, out_len, at, d->targets[i], 16u, 1u);
+        at = na_il2cpp_append(out, out_len, at, d->target_read[i] ? "[" : "[unreadable");
+        if (d->target_read[i]) {
+            NA_U32 k;
+            for (k = 0; k < 3u; ++k) {
+                if (k) at = na_il2cpp_append(out, out_len, at, ",");
+                at = na_il2cpp_append_u64(out, out_len, at, d->target_qwords[i][k], 16u, 1u);
+            }
+        }
+        at = na_il2cpp_append(out, out_len, at, "]");
+    }
+    at = na_il2cpp_append(out, out_len, at, " names=");
+    at = na_il2cpp_append_u64(out, out_len, at, d->name_hits, 10u, 1u);
+    at = na_il2cpp_append(out, out_len, at, " first=\"");
+    at = na_il2cpp_append(out, out_len, at, d->name_seen);
+    at = na_il2cpp_append(out, out_len, at, "\"");
+    return at;
+}
+
 /* Re-measures the Il2CppClass::name offset and the image types/count offsets
  * against live memory. A decoded offset is used as the first candidate, a probe
  * decides: a valid (name_off, types_off) pair answers with printable names for

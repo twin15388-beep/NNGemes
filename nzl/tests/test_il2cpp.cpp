@@ -791,6 +791,42 @@ void test_layout_d_no_exports() {
 }
 
 
+/* The digest exists because "domain walked" is a sentence, not evidence: it is
+ * equally true of an unreadable domain and of a domain that points somewhere
+ * this walk never visits. These checks pin the evidence, not a layout guess. */
+void test_domain_digest() {
+  std::printf("-- domain digest: bytes and pointers, not adjectives\n");
+  World w;
+  build_world(w);
+  w.reader.space = &w.space;
+
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout L{};
+  char why[256] = {0};
+  CHECK_EQ(prepare(w, pe, L, why, sizeof(why)), 5u);
+
+  na_il2cpp_digest dg{};
+  na_il2cpp_digest_windows(read_cb, &w.reader, w.domain_va, &dg);
+  CHECK_EQ(dg.domain_va, w.domain_va);
+  CHECK_EQ(dg.readable, 0x60u);              /* the whole small window landed */
+  /* The domain object starts with a self pointer (the fixture's decoy), which
+   * is exactly the kind of entry that used to be mistaken for assemblies[]. */
+  CHECK(na_il2cpp_heap_ptr(((NA_U64)dg.qwords[0]) | (w.domain_va & ~0xFFFFFFFFull)));
+  CHECK_EQ(dg.targets[0], w.domain_va);
+  CHECK_EQ(dg.target_read[0], 1u);
+
+  /* An unreadable domain is reported as unreadable, not as an empty one. */
+  na_il2cpp_digest dg2{};
+  na_il2cpp_digest_windows(read_cb, &w.reader, 0x7FF0DEAD0000ull, &dg2);
+  CHECK_EQ(dg2.readable, 0u);
+  CHECK_EQ(dg2.targets[0], 0ull);
+
+  /* A domain pointer with no readers at all must not be dereferenced. */
+  na_il2cpp_digest dg3{};
+  na_il2cpp_digest_windows(nullptr, nullptr, w.domain_va, &dg3);
+  CHECK_EQ(dg3.readable, 0u);
+}
+
 /* Round 25g, from the owner's 2026-12-02 19:36 log:
  *
  *   [il2cpp] exports 3/5 (2 decoded to a field): class_name=+0x10 image_name=+0x0
@@ -1463,6 +1499,7 @@ int main() {
   test_fieldinfo_measure();
   test_chain_resolve();
   test_class_name_any();
+  test_domain_digest();
   test_layout_g_zero_decode();
   test_find_classes_without_name_offset();
   test_identifier_filter();

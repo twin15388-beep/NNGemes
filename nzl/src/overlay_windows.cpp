@@ -7156,6 +7156,33 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
   if (!na_il2cpp_find_image(read, &read_ctx, &il2cpp, "Assembly-CSharp.dll", why,
                             sizeof(why))) {
     log_line("[il2cpp] %s\n", why);
+    /* The failure above is a sentence; this is the evidence for it. Three
+     * rounds in a row ended here and each time the log said only "domain walked,
+     * nothing named" - which is equally true of an unreadable domain, a domain
+     * whose assemblies live behind a layer the walk never visits, and a driver
+     * that answers a refused page with zeros. These lines print the bytes and
+     * the pointers so the next decision is made from data, not from a story. */
+    {
+      na_il2cpp_digest dg{};
+      char line[512] = {0};
+      na_il2cpp_digest_windows(read, &read_ctx, il2cpp.domain_va, &dg);
+      if (na_il2cpp_digest_line(&dg, line, sizeof(line)))
+        log_line("[il2cpp] domain bytes: %s\n", line);
+      if (!dg.readable)
+        log_line("[il2cpp] the domain object itself is unreadable at 0x%llX: the "
+                 "driver returned nothing for it, so no walk can work and the "
+                 "profile's domain global is the thing to check\n",
+                 static_cast<unsigned long long>(il2cpp.domain_va));
+      else if (dg.name_hits)
+        log_line("[il2cpp] an \"Assembly...\" string is reachable from the domain "
+                 "through %u pointer(s), first \"%s\" - the list is here, the offsets "
+                 "used by the walk are not\n",
+                 static_cast<unsigned>(dg.name_hits), dg.name_seen);
+      else
+        log_line("[il2cpp] no \"Assembly...\" string within two pointer hops of the "
+                 "domain: this object is not the assembly list this build uses, "
+                 "whatever its field names claim\n");
+    }
     return 0;
   }
   if (image_confirmed) *image_confirmed = 1;
