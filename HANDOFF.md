@@ -5759,3 +5759,40 @@ Round 28 (`arena/bdc72b1f-nngemes`).
 2. Бюджет 45 с на проход: при неудаче оверлей потратит до 45 с один раз.
 3. `discover` использует RVAs `kMetaRegRva=0x788EFC0`, `kCodeGenRva=0x6921EA0`
    из профиля **26866884** — того же билда, что у владельца.
+
+### Что должен показать следующий лог (25j)
+
+Ищем в `nzl_overlay.txt` строки `[discover]`. Ожидаемая последовательность при
+успехе — ровно как у r28 на этой же машине 2026-12-02:
+
+```
+[discover] scanning registrations for 7 class names
+[discover] metareg header: ...
+[discover] registrations gave N classes; scanning M regions by name (budget 45 s)
+[name-scan] strings: ..., regions, ... ms elapsed
+[discover] name scan: best name offset +0x10, K classes share image 0x... (P%)
+[discover] Game klass=0x... (by name, name+0x10)
+[discover] 7 of 7 classes usable after the name scan
+[patch] chain.battle_entities_models = 0x50 (BattleEntitiesModel._models : -)
+[NZL r25] Classes discovered by name - continuing
+```
+
+Если вместо этого:
+
+- `name scan over 0 regions` — сломан `NaQueryRegion` в этой ветке (риск назван
+  до прогона), и это чинится в клиенте, а не в discovery;
+- `probe budget spent` и `0 of 7` — поиск шёл, но не успел: поднимать
+  `NameScanLimits::probe_budget_ms`;
+- `registrations gave 0 classes` и затем `0 of 7 usable` — тогда логи
+  `[discover] metareg header: ...` покажут, читается ли регистрация вообще
+  (RVAs `0x788EFC0`/`0x6921EA0` привязаны к билду 26866884).
+
+### Команды владельцу
+
+```powershell
+cd "D:\NZL Rob run v3"
+git pull
+.\NZL.bat build
+```
+затем `. \NZL.bat play` (драйвер должен быть уже загружен). В матче — `.\NZL.bat probe`
+и прислать `nzl_overlay.txt` / отчёт `probe`.
