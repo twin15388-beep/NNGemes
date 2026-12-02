@@ -5134,3 +5134,90 @@ PS D:\NZL Rob run v2> .\NZL.bat version
 `not verified in-game`: живого процесса нет. Но до игры дело и не доходило — на
 машине владельца запускался бинарь из чужой папки; теперь это видно первой
 строкой любой команды.
+
+## Round 25 — почему «ошибка из-за обновы» и что именно было сломано
+
+Владелец: «Гейм асеблеры ошибка из за обновы в чем проблема??» — то есть после
+патча 2026-12-01 игра встаёт на `GameAssembly`, и из его слов нельзя понять,
+какой из пяти разных отказов это. Разбор кода дал не «магию обновы», а три
+конкретных дефекта в собственной проверке — они и делали вид, что виноват патч.
+
+### 1. Файл не хэшировался, если размер не совпал
+
+`nzl::windows_profile::verify_gameassembly_file` делала:
+
+```
+GetFileSizeEx -> size != profile.gameassembly_file_size -> return FILE_SIZE_MISMATCH
+```
+
+и до `sha256_file` дело не доходило. Значит после любого патча
+`actual_sha256` был **пустой строкой**. А `nzl_profile_cache.ini` ключуется
+именно `build_sha256`: кэш, записанный после такой сессии, содержал пустой SHA,
+и на следующем запуске `na_cache_matches_build` снова не мог его применить.
+Один патч стоил двух запусков, и лог винил кэш, а не ранний `return`.
+
+Теперь размер и хэш меряются оба, а вердикт выносит новая переносимая функция
+`na_build_key_verdict()` (`nzl/include/nzl/na_build_key.h`):
+
+| profile size | actual size | sha | verdict |
+|---|---|---|---|
+| равно | равно | равно | `MATCH` |
+| равно | равно | различается | `SHA256_MISMATCH` |
+| различается | различается | любой | `FILE_SIZE_MISMATCH` |
+| любой | любой | hash не удался, а в профиле SHA есть | `SHA256_FAILED` |
+| нет ни размера, ни SHA | — | — | `INVALID_PROFILE` |
+
+`FILE_SIZE_MISMATCH` остаётся статусом, но больше не обрывает измерение.
+
+### 2. `nzl_studio.exe` (main_windows) жёстко падал на несовпадении
+
+`main_windows.cpp` возвращал exit 6 с текстом `STOP: GameAssembly file does not
+match`, то есть вёл себя ровно как «после обновы ничего не работает»: новый билд
+отвергался до того, как его классы проверялись. Теперь, как в оверлее и probe,
+несовпадение печатается и работа продолжается — решают имена TypeInfo-классов.
+
+### 3. Ладдер восстановления классов был заблокирован без PE-размера
+
+В `esp_worker` ветка восстановления была `else if (!classes_relocated &&
+ga_image_size)`. `ga_image_size` заполняется только при удачном прямом чтении PE
+на основном пути; `anchor_classes()` парсит PE сам, а `relocate_classes()` берёт
+размер только как границу. Один неудачный read (гонка с маппингом модуля,
+отказанная страница) выключал **весь** ладдер на сессию и печатал
+`anchor not run - no image size`. Теперь ладдер запускается всегда, а повтор
+ограничен: `kMaxClassLadderRetries = 2`, не чаще раза в 15 с, с явной строкой
+`[classes] ladder did not find the classes; retry N of 2`.
+
+Плюс `PE TimeDateStamp` теперь читается и в оверлее (раньше заполнялся только в
+`ensure_field_layout`), потому что это вторая половина ключа кэша
+(`na_cache_matches_build` принимает кэш по `size + TimeDateStamp`, когда SHA нет).
+
+### Инструменты
+
+- `.\NZL.bat cache` печатает три компонента ключа (размер, TimeDateStamp, sha256)
+  и **готовые строки для `game_profile.h`** — тот же отпечаток, что пишет `repin`,
+  но без повторного запуска. Если sha256 в кэше нет, он прямо говорит, что файл
+  собран старой сборкой с ранним `return`.
+
+### Проверено здесь
+
+- `cmake -S nzl -B /tmp/nzl_r25 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release`
+  + build: exit 0; `ctest`: **7/7**; новый `nzl_build_key_tests`:
+  **28 checks, 0 failures**; `nzl_il2cpp_tests`: **257 checks, 0 failures**.
+- `tools/check_overlay_compile.sh` (zig, реальная компиляция
+  overlay/probe/studio/driver memory/client под x86_64-windows-gnu):
+  `OVERLAY_COMPILE_OK`.
+- `check_structs.py` -> `STRUCT_MEMBERS_OK`; `check_win_types.py` ->
+  `WIN_TYPES_OK`; `check_overlay_members.py` -> `OVERLAY_MEMBERS_OK (38 structs,
+  435 members, 0 suspicious accesses)`; `check_overlay_options.py` ->
+  `OVERLAY_OPTIONS_OK`; `check_overlay_scopes.py` -> `OVERLAY_SCOPES_OK`;
+  `check_ps1.py` -> `PS1_CHECKS_OK`.
+- `NZL_SOURCE_ROUND 25`, `NZL_SOURCE_ID "r25"`.
+
+### Не проверено в игре
+
+`not verified in-game`: живого процесса ROB RUN и его обновлённого
+`GameAssembly.dll` здесь нет. Проверена логика ключа (28 проверок), компиляция
+всех Windows-TU и статические гейты. Что именно в новом билде съехало —
+RVA классов, `Il2CppClass::name` или офсеты цепочки — по-прежнему решает прогон
+`.\NZL.bat fix`: он печатает `[il2cpp]`, `[field]`, `[classes]`, `[chain]` и
+кладёт `nzl_profile_cache.ini`, который оверлей применит сам.

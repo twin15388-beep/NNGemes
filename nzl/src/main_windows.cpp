@@ -99,10 +99,15 @@ int main() {
               (int)profile.fingerprint.gameassembly_sha256.size(), profile.fingerprint.gameassembly_sha256.data(),
               file_check.actual_sha256.c_str(), (unsigned long)file_check.win32_error,
               (unsigned long)file_check.bcrypt_status);
+  // A changed GameAssembly is the game patching itself. The fingerprint is
+  // bookkeeping; the TypeInfo class names below are the real check and they name
+  // the exact class that did not resolve. Stopping here is what the owner
+  // experienced as "it broke because of the update": the tool refused the new
+  // build before looking at it. Same decision as the overlay and the probe.
   if (!file_check.matched()) {
-    std::printf("[NZL][profile] STOP: GameAssembly file does not match the owner fingerprint; no build offsets used.\n");
-    mem.close();
-    return 6;
+    std::printf("[NZL][profile] file=%s - game updated or profile stale; the TypeInfo "
+                "class names decide, not the fingerprint.\n",
+                nzl::windows_profile::status_name(file_check.status));
   }
   const auto remote_read = [&](uint64_t address, void* output, size_t size) {
     return mem.read(address, output, size);

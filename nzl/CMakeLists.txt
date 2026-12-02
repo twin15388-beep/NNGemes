@@ -66,6 +66,18 @@ else()
 endif()
 add_test(NAME nzl_il2cpp_tests COMMAND nzl_il2cpp_tests)
 
+# The GameAssembly build key: the fingerprint verdict (size/SHA-256) and the
+# rule that a changed file is still hashed. This is the decision that made the
+# measured profile cache unusable after the 2026-12-01 update.
+add_executable(nzl_build_key_tests tests/test_build_key.cpp)
+target_include_directories(nzl_build_key_tests PRIVATE include)
+if(MSVC)
+  target_compile_options(nzl_build_key_tests PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(nzl_build_key_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME nzl_build_key_tests COMMAND nzl_build_key_tests)
+
 add_executable(nzl_protocol_tests tests/test_protocol.cpp)
 target_include_directories(nzl_protocol_tests PRIVATE include)
 if(MSVC)
