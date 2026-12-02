@@ -47,36 +47,58 @@ Write-Nzl "исходники: $sourceId (round $sourceRound)"
 # cmake его не пересобирает - время сборки у него старое совершенно законно.
 # Итог был тот самый, против которого этот скрипт и написан: настоящий статус
 # утонул в ложной тревоге, а build вернул exit 3 после успешной сборки.
-$exeSources = [ordered]@{
-    "nzl_overlay.exe"  = @("nzl\src\overlay_windows.cpp", "nzl\src\driver_memory_windows.cpp",
-                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
-                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
-                           "nzl\include", "nzl\client")
-    "nzl_probe.exe"    = @("nzl\src\probe_windows.cpp", "nzl\src\driver_memory_windows.cpp",
-                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
-                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
-                           "nzl\include", "nzl\client")
-    "nzl_studio.exe"   = @("nzl\src\main_windows.cpp", "nzl\src\driver_memory_windows.cpp",
-                           "nzl\client\sc_client.cpp", "nzl\src\chain.cpp",
-                           "nzl\src\esp_pipeline.cpp", "nzl\src\skeleton.cpp",
-                           "nzl\include", "nzl\client")
-    # Лаунчер - отдельная цель: один .cpp и ни одного общего заголовка.
-    "nzl_launcher.exe" = @("nzl\src\nzl_launcher.cpp")
+# Какие исходники реально входят в цель, решает не каталог, а #include: после
+# переноса discovery (Round 25j) каталог nzl\include стал новее main_windows.cpp,
+# и studio был объявлен устаревшим только за то, что лежит в том же проекте.
+# Теперь для каждого .cpp собирается замыкание по его #include, и «свои
+# исходники» = только они. Это ровно то, что делает компилятор.
+$projectRoot = $root
+$headerIndex = @{}
+foreach ($dir in @("nzl\include", "nzl\client", "nzl\src", "nzl\driver")) {
+    $full = Join-Path $projectRoot $dir
+    if (-not (Test-Path $full)) { continue }
+    foreach ($file in Get-ChildItem -Path $full -Recurse -Include *.h, *.hpp) {
+        $headerIndex[$file.Name] = $file.FullName
+    }
 }
-
-function Newest-Source([string[]]$paths) {
-    $found = @()
-    foreach ($rel in $paths) {
-        $full = Join-Path $root $rel
+function Get-IncludeClosure([string[]]$roots) {
+    $seen = New-Object System.Collections.Generic.HashSet[string]
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    foreach ($r in $roots) {
+        $full = Join-Path $projectRoot $r
         if (-not (Test-Path $full)) { continue }
-        $item = Get-Item $full
-        if ($item.PSIsContainer) {
-            $found += Get-ChildItem -Path $full -Recurse -Include *.cpp, *.h, *.c -ErrorAction SilentlyContinue
-        } else {
-            $found += $item
+        if ($seen.Add($full)) { $queue.Enqueue($full) }
+        # каталог без конкретного файла - берём всё, что в нём лежит
+        if ((Get-Item $full).PSIsContainer) {
+            foreach ($f in Get-ChildItem -Path $full -Recurse -Include *.cpp, *.h) {
+                if ($seen.Add($f.FullName)) { $queue.Enqueue($f.FullName) }
+            }
         }
     }
-    return ($found | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+    $result = New-Object System.Collections.Generic.List[string]
+    while ($queue.Count -gt 0) {
+        $file = $queue.Dequeue()
+        $result.Add($file)
+        if ($file -notmatch '\.(cpp|h|hpp)$') { continue }
+        $text = Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue
+        if (-not $text) { continue }
+        foreach ($m in [regex]::Matches($text, '#\s*include\s+"([^"]+)"')) {
+            $inc = $m.Groups[1].Value -replace '/', '\'
+            $name = Split-Path $inc -Leaf
+            if ($headerIndex.ContainsKey($name)) {
+                $dep = $headerIndex[$name]
+                if ($seen.Add($dep)) { $queue.Enqueue($dep) }
+            }
+        }
+    }
+    return $result
+}
+
+$exeSources = [ordered]@{
+    "nzl_overlay.exe"  = @("nzl\src\overlay_windows.cpp")
+    "nzl_probe.exe"    = @("nzl\src\probe_windows.cpp")
+    "nzl_studio.exe"   = @("nzl\src\main_windows.cpp")
+    "nzl_launcher.exe" = @("nzl\src\nzl_launcher.cpp")
 }
 
 $stale = $false
@@ -85,7 +107,9 @@ $checked = 0
 foreach ($name in $exeSources.Keys) {
     $rel = "build-nzl\Release\$name"
     $path = Join-Path $root $rel
-    $newest = Newest-Source $exeSources[$name]
+    $closure = Get-IncludeClosure $exeSources[$name]
+    $newest = ($closure | ForEach-Object { Get-Item $_ } |
+               Sort-Object LastWriteTime -Descending | Select-Object -First 1)
     if (-not (Test-Path $path)) {
         Write-Nzl "НЕТ:      $rel"
         ++$missing

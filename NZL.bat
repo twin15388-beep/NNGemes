@@ -116,8 +116,12 @@ if "%GATE%"=="1" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\NZL-Version.ps1"
     if errorlevel 1 (
         echo.
-        echo [NZL] exe не соответствует исходникам - запуск остановлен.
-        echo [NZL] приведи в порядок: .\NZL.bat fix   (или .\NZL.bat build^)
+        echo [NZL] exe does not match the sources - launch stopped.
+        echo [NZL] run: .\NZL.bat build      (fix details above)
+        rem cmd.exe renders UTF-8 Cyrillic as garbage under the default code
+        rem page, and the two lines above used to be unreadable exactly when
+        rem they mattered. Everything here stays ASCII; the PowerShell scripts
+        rem keep Russian because PowerShell switches its console to UTF-8.
         exit /b 3
     )
     echo.
