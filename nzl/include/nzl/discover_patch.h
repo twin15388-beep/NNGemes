@@ -132,6 +132,10 @@ inline PatchResult apply_patch(nzl::game_profile::GameProfile& profile, const Re
       {"GameModel", "BattleModel", nullptr, kGameModelBattle},
       {"BattleModel", "BattleEntitiesModel", nullptr, kBattleModelEntities},
       {"BattleModel", "BattleCameraModel", nullptr, kBattleModelCamera},
+      // The live field dump shows the world-entities field on BattleEntitiesModel
+      // (private readonly WorldEntitiesModel _worldEntitiesModel, 0x60), not on
+      // BattleModel - searching BattleModel left this slot unresolvable forever.
+      {"BattleEntitiesModel", "WorldEntitiesModel", nullptr, kBattleEntitiesWorld},
       {"BattleModel", "WorldEntitiesModel", nullptr, kBattleEntitiesWorld},
       {"BattleEntitiesModel", "Dictionary`2", nullptr, kBattleEntitiesModels},
       {"WorldEntitiesModel", "Dictionary`2", nullptr, kWorldEntitiesCharacters},
@@ -148,6 +152,7 @@ inline PatchResult apply_patch(nzl::game_profile::GameProfile& profile, const Re
       {"BattleModel", nullptr, "entities", kBattleModelEntities},
       {"BattleModel", nullptr, "camera", kBattleModelCamera},
       {"BattleModel", nullptr, "world", kBattleEntitiesWorld},
+      {"BattleEntitiesModel", nullptr, "worldentitiesmodel", kBattleEntitiesWorld},
       {"BattleEntitiesModel", nullptr, "models", kBattleEntitiesModels},
       {"WorldEntitiesModel", nullptr, "characters", kWorldEntitiesCharacters},
       {"BattleCharacterModel", nullptr, "transform", kCharacterTransform},
