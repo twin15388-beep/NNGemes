@@ -98,7 +98,7 @@ inline bool plausible(uint64_t value) {
 }
 
 inline bool identifier(const std::string& value) {
-  if (value.empty() || value.size() > 48) return false;
+  if (value.empty() || value.size() > 96) return false;  // long backing-field names exist
   const char first = value[0];
   // C# compiler-generated backing fields are named "<Property>k__BackingField" -
   // the leading '<' stopped the field-table walk at the first backing field
@@ -396,7 +396,7 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
       const uint64_t entry = table + static_cast<uint64_t>(index) * 0x20;
       uint64_t name_pointer = 0;
       if (!reader.read(entry, &name_pointer, sizeof(name_pointer))) break;
-      const std::string name = detail::read_text(reader, name_pointer, 64);
+      const std::string name = detail::read_text(reader, name_pointer, 96);
       if (!detail::identifier(name)) break;
       uint64_t parent = 0;
       if (reader.read(entry + 0x10, &parent, sizeof(parent)) && parent == klass)

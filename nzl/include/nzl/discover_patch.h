@@ -95,6 +95,14 @@ inline const char* target_name(int target) {
 // IL2CPP keeps the C# name, and the SDK sources spell it either way.
 inline bool name_is(const std::string& field, const char* wanted) {
   std::string lhs = field;
+  // C# auto-property backing fields arrive as "<PropertyName>k__BackingField".
+  // Unwrap them to the property name - every interesting rule wants THAT name,
+  // and the wrapper is 15 printable characters of noise that also broke the
+  // exact/suffix comparison entirely.
+  if (lhs.size() >= 2 && lhs[0] == '<') {
+    const size_t close = lhs.find('>');
+    if (close != std::string::npos && close > 1) lhs = lhs.substr(1, close - 1);
+  }
   if (!lhs.empty() && lhs[0] == '_') lhs.erase(0, 1);
   for (char& ch : lhs) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   const std::string pattern = wanted;
@@ -164,6 +172,7 @@ inline PatchResult apply_patch(nzl::game_profile::GameProfile& profile, const Re
       {"BattleModel", nullptr, "world", kBattleEntitiesWorld},
       {"BattleEntitiesModel", nullptr, "worldentitiesmodel", kBattleEntitiesWorld},
       {"BattleEntitiesModel", nullptr, "models", kBattleEntitiesModels},
+      {"WorldEntitiesModel", nullptr, "battlecharacters", kWorldEntitiesCharacters},
       {"WorldEntitiesModel", nullptr, "characters", kWorldEntitiesCharacters},
       {"WorldEntitiesModel", nullptr, "*battlecharacters", kWorldEntitiesCharacters},
       {"BattleCharacterModel", nullptr, "transform", kCharacterTransform},
