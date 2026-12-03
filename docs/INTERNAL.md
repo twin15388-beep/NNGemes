@@ -54,3 +54,8 @@ powershell -ExecutionPolicy Bypass -File tools\NZL-GetKdmapper.ps1
 powershell -ExecutionPolicy Bypass -File tools\NZL-Package.ps1
 ```
 Прислать выводы аудита + Package. Драйвер/игру не запускать до M0.
+
+## M1 done (2026-12-03, Windows)
+- `nzl_internal` собран на Windows: `cmake -S nzl_internal -B build-internal` + `cmake --build build-internal --config Release` exit 0, `build-internal\Release\nzl_internal.dll` создан (MSVC 19.51, SDK 10.0.26100). Скелет: DllMain + Present hook + LocalMemory, без ESP (M3).
+- Аудит `RobRunInternal.dll` (NZL-AuditInternal.ps1): x64, 7219712, SHA256 `4F9BB061F31B1EEE2DE976F62ACDF44B0CDDCB2838CC47D6A04830DDB70B69D0`, 6 секций, imports KERNEL32/USER32/SHELL32/WINMM/d3d11/IMM32, exports DllMain+rr_mapped_entry, ImGui 1.93.1, Present hook, il2cpp_* (domain_get/thread_attach/class_get_type/field_get_offset/...), ESP strings (name/clan/health/team/armor/dist/weapon), radar, aim (aa_aim/aim_cal), cargo/vehicle ESP, логи \RobRunInternal\..., robrun_chain.txt, rig-probe.log, PDB C:\Users\Manueeh\Downloads\extras\build\RobRunInternal.pdb. Вывод: готовый internal-чит на il2cpp name-based резолве, не хардкод RVA.
+- Следующий: M2 — тест RobRunInternal.dll через orelia-ioctl (mapper при выключенной игре + kernel dump ON), проверка robrun_chain.txt/rig-probe.log в матче. nzl_internal.dll — fallback/чистый код.
