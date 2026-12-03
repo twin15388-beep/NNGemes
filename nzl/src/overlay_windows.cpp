@@ -647,12 +647,20 @@ struct Ctx {
   // aim FOV brackets are only drawn then: a permanent ring around the crosshair
   // is what the owner called "ugly", and it hides whatever stands behind it.
   bool aim_active = false;
+  // F9 freecam. Worker-owned: the worker writes the camera and publishes these
+  // for the HUD. `gated` means the camera object is not resolved, so there is
+  // nothing to write and the toggle is refused visibly instead of silently.
+  bool freecam_active = false;
+  bool freecam_gated = false;
   int menu_key = 0;   // index into kMenuKeys
 };
 static const int kAimKeys[] = {VK_RBUTTON, VK_LBUTTON, VK_MENU, VK_SHIFT};
 static const char* kAimKeyNames[] = {"RMB", "LMB", "ALT", "SHIFT"};
-static const int kMenuKeys[] = {VK_INSERT, VK_DELETE, VK_HOME, VK_F9};
-static const char* kMenuKeyNames[] = {"INSERT", "DELETE", "HOME", "F9"};
+// F9 is the freecam toggle now, so it is no longer a menu hotkey candidate; F11
+// takes the fourth slot. menu_key is an index, so an old ini value of 3 simply
+// selects F11 from now on - no remap needed, and F9 is free for the freecam.
+static const int kMenuKeys[] = {VK_INSERT, VK_DELETE, VK_HOME, VK_F11};
+static const char* kMenuKeyNames[] = {"INSERT", "DELETE", "HOME", "F11"};
 static const char* kBoneNames[] = {"Head", "Neck", "Chest", "Pelvis", "Shoulders",
                                   "Elbows", "Hands", "Knees", "Feet", "Nearest"};
 // Body points for the aim: fraction of the box height, metres to the side. Elbow
@@ -777,6 +785,15 @@ static COLORREF loot_rarity_color(uint8_t rarity) {
                                       RGB(198, 130, 255), RGB(255, 176, 72),
                                       RGB(255, 92, 118)};
   return rarity >= 1 && rarity <= 6 ? palette[rarity] : RGB(255, 226, 130);
+}
+// The rarity tier as a word, so the label says "LEGENDARY" and not just an
+// orange diamond. Same RarityItem enum the colour uses (build 26866884,
+// InventoryItemDescription+0x30): 0 NoRare .. 6 Exotic. NoRare returns "" - most
+// containers have no item behind them and a "NONE" tag on every box is noise.
+static const char* loot_rarity_name(uint8_t rarity) {
+  static const char* const names[7] = {"",       "COMMON",   "UNCOMMON", "RARE",
+                                       "EPIC",   "LEGENDARY", "EXOTIC"};
+  return rarity >= 1 && rarity <= 6 ? names[rarity] : "";
 }
 // The big map. The game draws its own map and the overlay never presses M for
 // anybody - it watches the key the owner already presses and puts this on the
@@ -2424,7 +2441,16 @@ static void refresh_player_positions(Ctx& c, PlayerCache& cache) {
     for (uint32_t i = 0; i < n; ++i) {
       float xyz[3]{};
       std::memcpy(xyz, buffer.data() + static_cast<size_t>(i) * 12, 12);
-      cache.entries[base + i].pos = {xyz[0], xyz[1], xyz[2]};
+      // A transform pointer that is momentarily stale reads back as (0,0,0) or
+      // garbage. Writing that over a good position dropped the body from the
+      // snapshot for a frame and the box blinked - half of the "моргание". Keep
+      // the last good position unless the new one is a real place.
+      auto& entry = cache.entries[base + i];
+      const bool finite = std::isfinite(xyz[0]) && std::isfinite(xyz[1]) && std::isfinite(xyz[2]);
+      const bool nonzero = xyz[0] != 0.0f || xyz[1] != 0.0f || xyz[2] != 0.0f;
+      const bool bounded = std::fabs(xyz[0]) < 1.0e6f && std::fabs(xyz[1]) < 1.0e6f &&
+                           std::fabs(xyz[2]) < 1.0e6f;
+      if (finite && nonzero && bounded) entry.pos = {xyz[0], xyz[1], xyz[2]};
     }
   }
 }
@@ -3285,6 +3311,13 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
     cache.dictionary_capacity = stats.capacity;
     cache.dictionary_active_values = stats.active_values;
     cache.dictionary_read_failures = stats.read_failures;
+    // An empty read while we already hold a roster is a failed dictionary read,
+    // not "every player left the match". Clearing the entries here emptied the
+    // ESP for a frame or two on every hiccup - the other half of the "моргание".
+    // Keep the last good roster; the next successful check rebuilds it.
+    if (chars.empty() && !cache.entries.empty()) {
+      cache.last_roster_check = now;
+    } else {
     bool changed = !same_roster(cache, chars);
     if (changed) {
       cache.entries.clear(); cache.entries.reserve(chars.size());
@@ -3294,6 +3327,7 @@ static std::vector<nzl::PlayerSnap> snapshot_players(Ctx& c, const nzl::Vec3f& l
       cache.last_skeleton_refresh = 0;
     }
     cache.last_roster_check = now;
+    }
   }
   if (cache.entries.empty()) {
     clear_player_skeletons(cache);
@@ -5333,7 +5367,7 @@ static const MenuOption kMiscOptions[] = {
   {OptionId::BasisQuat, "Prefer quaternion", OptionKind::Toggle, 0, 0, 0, "",
    "cross-check the camera basis against the quaternion", "ENGINE"},
   {OptionId::MenuKey, "Menu hotkey", OptionKind::Cycle, 0, 0, 0, "",
-   "INSERT / DELETE / HOME / F9", "ENGINE"},
+   "INSERT / DELETE / HOME / F11 (F9 is freecam)", "ENGINE"},
 };
 static const MenuOption* page_options(int tab, size_t& count) {
   switch (tab) {
@@ -6470,6 +6504,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                           loot.name[0] ? loot.name : kind_name[loot.kind < 4 ? loot.kind : 0],
                           loot.dist);
             TextOutA(dc, x + 8, y - 6, text, static_cast<int>(std::strlen(text)));
+            // The rarity tier as a word under the name ("UNCOMMON", "LEGENDARY"):
+            // the colour alone does not say which tier an item is, and the owner
+            // asked to see the value, not just a tinted diamond. NoRare (0) draws
+            // nothing - a container with no item is not "COMMON".
+            if (const char* tier = loot_rarity_name(loot.rarity); tier[0]) {
+              TextOutA(dc, x + 8, y + 6, tier, static_cast<int>(std::strlen(tier)));
+            }
           }
           SelectObject(dc, oldbrush);
         }
@@ -6545,6 +6586,22 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
           HBRUSH centre_brush = CreateSolidBrush(RGB(236, 238, 244));
           FillRect(dc, &centre, centre_brush);
           DeleteObject(centre_brush);
+        }
+        // Freecam banner: a flown camera is disorienting without a reminder of how
+        // to steer it and how to get back. Shown only while F9 freecam is on.
+        if (g_ctx->freecam_active) {
+          const char* banner = "FREECAM  -  WASD move  |  arrows look  |  R/F up/down  |  "
+                               "Shift fast  -  F9 exit";
+          SelectObject(dc, overlay_small_font());
+          SIZE bs{};
+          GetTextExtentPoint32A(dc, banner, static_cast<int>(std::strlen(banner)), &bs);
+          const int bx = std::max(static_cast<int>((g_ctx->width - bs.cx) / 2), 8);
+          const int by = 14;
+          RECT chip{bx - 8, by - 4, bx + bs.cx + 8, by + bs.cy + 4};
+          HBRUSH bg = CreateSolidBrush(RGB(16, 20, 26));
+          FillRect(dc, &chip, bg); DeleteObject(bg);
+          SetTextColor(dc, RGB(120, 220, 255));
+          TextOutA(dc, bx, by, banner, static_cast<int>(std::strlen(banner)));
         }
         // Big map removed from the menu; nothing draws it any more.
         if (g_ctx->show_radar) {
@@ -8348,6 +8405,32 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
   }
   return 0;
 }
+// Quaternion (x,y,z,w) for a camera basis, matching basis_from_quaternion() in
+// esp_pipeline.cpp: the rotation matrix columns are right / up / forward, i.e.
+// the images of +X / +Y / +Z. Verified against the identity and a 90-degree yaw
+// in the host tests before it is ever written into the game's camera.
+static void freecam_quat_from_basis(const nzl::Vec3f& right, const nzl::Vec3f& up,
+                                    const nzl::Vec3f& fwd, float out[4]) {
+  const float m00 = right.x, m01 = up.x, m02 = fwd.x;
+  const float m10 = right.y, m11 = up.y, m12 = fwd.y;
+  const float m20 = right.z, m21 = up.z, m22 = fwd.z;
+  const float trace = m00 + m11 + m22;
+  float x, y, z, w;
+  if (trace > 0.0f) {
+    const float s = 0.5f / std::sqrt(trace + 1.0f);
+    w = 0.25f / s; x = (m21 - m12) * s; y = (m02 - m20) * s; z = (m10 - m01) * s;
+  } else if (m00 > m11 && m00 > m22) {
+    const float s = 2.0f * std::sqrt(1.0f + m00 - m11 - m22);
+    w = (m21 - m12) / s; x = 0.25f * s; y = (m01 + m10) / s; z = (m02 + m20) / s;
+  } else if (m11 > m22) {
+    const float s = 2.0f * std::sqrt(1.0f + m11 - m00 - m22);
+    w = (m02 - m20) / s; x = (m01 + m10) / s; y = 0.25f * s; z = (m12 + m21) / s;
+  } else {
+    const float s = 2.0f * std::sqrt(1.0f + m22 - m00 - m11);
+    w = (m10 - m01) / s; x = (m02 + m20) / s; y = (m12 + m21) / s; z = 0.25f * s;
+  }
+  out[0] = x; out[1] = y; out[2] = z; out[3] = w;
+}
 static void esp_worker(Ctx* ui) {
   struct WorkerDoneGuard { ~WorkerDoneGuard() { g_worker_done.store(true); } } worker_done_guard;
   constexpr const auto& profile = nzl::game_profile::kOwnerProfile26866884;
@@ -8448,6 +8531,22 @@ static void esp_worker(Ctx* ui) {
     // back - the 30 px jerk in the run-16 log.
     ULONGLONG last_seen = 0;
   } aim_state{};
+  // F9 freecam. The camera model is a managed object the view reads; while this
+  // is on we write its pose every tick and project the ESP from the same pose, so
+  // the boxes stay glued to the world while the camera flies. Whether the game's
+  // own camera controller lets the write stand is NOT verified on the live build
+  // (see the [freecam] log line); if it snaps back, the controller re-derives the
+  // pose from the player each frame and the next step is its source transform.
+  struct FreecamState {
+    bool enabled = false;
+    bool key_down = false;      // F9 edge detector
+    uint64_t camera = 0;        // camera object the pose was seeded from
+    nzl::Vec3f pos{};
+    float yaw = 0, pitch = 0;   // radians; yaw about +Y, pitch about the right axis
+    ULONGLONG last_ms = 0;
+    ULONGLONG write_ok = 0, write_fail = 0;
+    bool gated = false;         // camera object not resolved: nothing to write
+  } freecam{};
   while (!g_stop.load()) {
     DWORD pid = find_pid(L"ROB RUN.exe");
     if (!pid) {
@@ -8474,6 +8573,7 @@ static void esp_worker(Ctx* ui) {
       classes_discovered = false;
       classes_from_discovery = false;
       projection.reset(); last_projection_check = 0;
+      freecam = FreecamState{};
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
       set_runtime(ui, pid, false, "ROB RUN found - connecting to driver", true);
@@ -9178,6 +9278,126 @@ static void esp_worker(Ctx* ui) {
                    static_cast<double>(work.cam_lead_bias_ms), players.size());
         }
       }
+      // ---- F9 freecam -------------------------------------------------------
+      // A camera-only override: while it is on, the worker flies a free pose and
+      // writes it into BattleCameraModel every tick, and the ESP projects from the
+      // same pose so the boxes stay glued to the world. The game's own player input
+      // is NOT suppressed (external tool), so WASD also walks the player - fly from
+      // a standstill or use the arrow keys to look without moving. Whether the write
+      // stands against the game's camera controller is unverified on the live build;
+      // the [freecam] line reports the write success rate so a snap-back is visible.
+      {
+        const bool f9_down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        const bool camera_writable = nzl::plausible_ptr(chain.camera_model) &&
+            off.cam_pos && off.cam_fwd && off.cam_right && off.cam_up;
+        freecam.gated = !camera_writable;
+        if (f9_down && !freecam.key_down) {
+          if (!freecam.enabled && camera_writable) {
+            freecam.enabled = true;
+            freecam.camera = chain.camera_model;
+            freecam.pos = cam_pos;
+            freecam.yaw = std::atan2(cam_view_fwd.x, cam_view_fwd.z);
+            freecam.pitch = std::asin(std::clamp(cam_view_fwd.y, -1.0f, 1.0f));
+            freecam.last_ms = GetTickCount64();
+            log_line("[freecam] ON pos=(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f - WASD move, "
+                     "arrows look, R/F up/down, Shift fast, Ctrl slow, F9 off\n",
+                     static_cast<double>(freecam.pos.x), static_cast<double>(freecam.pos.y),
+                     static_cast<double>(freecam.pos.z),
+                     static_cast<double>(freecam.yaw * 57.29578f),
+                     static_cast<double>(freecam.pitch * 57.29578f));
+          } else if (freecam.enabled) {
+            freecam.enabled = false;
+            log_line("[freecam] OFF (writes ok=%llu fail=%llu) - game camera resumes\n",
+                     static_cast<unsigned long long>(freecam.write_ok),
+                     static_cast<unsigned long long>(freecam.write_fail));
+          } else {
+            log_line("[freecam] refused: camera object not resolved (chain.camera_model=0x%llX)\n",
+                     static_cast<unsigned long long>(chain.camera_model));
+          }
+        }
+        freecam.key_down = f9_down;
+        // A new match hands out a new camera object; the old pose is meaningless.
+        if (freecam.enabled && freecam.camera != chain.camera_model) {
+          freecam.enabled = false;
+          log_line("[freecam] dropped: camera object changed with the match\n");
+        }
+        if (freecam.enabled) {
+          const ULONGLONG fc_now = GetTickCount64();
+          float dt = freecam.last_ms ? static_cast<float>(fc_now - freecam.last_ms) / 1000.0f
+                                     : 0.016f;
+          dt = std::clamp(dt, 0.001f, 0.1f);
+          freecam.last_ms = fc_now;
+          HWND fc_fg = GetForegroundWindow(); DWORD fc_pid = 0;
+          if (fc_fg) GetWindowThreadProcessId(fc_fg, &fc_pid);
+          const bool control = fc_pid == pid && !work.menu;
+          if (control) {
+            float speed = 8.0f;
+            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) speed *= 4.0f;
+            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) speed *= 0.25f;
+            const float cp = std::cos(freecam.pitch), sp = std::sin(freecam.pitch);
+            const float cy = std::cos(freecam.yaw), sy = std::sin(freecam.yaw);
+            const nzl::Vec3f f{sy * cp, sp, cy * cp};
+            nzl::Vec3f ff{}, rr{}, uu{};
+            if (nzl::basis_from_forward(f, ff, rr, uu)) {
+              float mx = 0, my = 0, mz = 0;
+              if (GetAsyncKeyState('W') & 0x8000) mz += 1;
+              if (GetAsyncKeyState('S') & 0x8000) mz -= 1;
+              if (GetAsyncKeyState('D') & 0x8000) mx += 1;
+              if (GetAsyncKeyState('A') & 0x8000) mx -= 1;
+              if (GetAsyncKeyState('R') & 0x8000) my += 1;
+              if (GetAsyncKeyState('F') & 0x8000) my -= 1;
+              freecam.pos.x += (rr.x * mx + uu.x * my + ff.x * mz) * speed * dt;
+              freecam.pos.y += (rr.y * mx + uu.y * my + ff.y * mz) * speed * dt;
+              freecam.pos.z += (rr.z * mx + uu.z * my + ff.z * mz) * speed * dt;
+              const float look = 1.8f * dt;
+              if (GetAsyncKeyState(VK_LEFT) & 0x8000) freecam.yaw -= look;
+              if (GetAsyncKeyState(VK_RIGHT) & 0x8000) freecam.yaw += look;
+              if (GetAsyncKeyState(VK_UP) & 0x8000) freecam.pitch += look;
+              if (GetAsyncKeyState(VK_DOWN) & 0x8000) freecam.pitch -= look;
+              freecam.pitch = std::clamp(freecam.pitch, -1.55f, 1.55f);
+              freecam.pos.x = std::clamp(freecam.pos.x, -1.0e5f, 1.0e5f);
+              freecam.pos.y = std::clamp(freecam.pos.y, -1.0e4f, 1.0e4f);
+              freecam.pos.z = std::clamp(freecam.pos.z, -1.0e5f, 1.0e5f);
+            }
+          }
+          const float cp = std::cos(freecam.pitch), sp = std::sin(freecam.pitch);
+          const float cy = std::cos(freecam.yaw), sy = std::sin(freecam.yaw);
+          const nzl::Vec3f f{sy * cp, sp, cy * cp};
+          nzl::Vec3f ff{}, rr{}, uu{};
+          if (nzl::basis_from_forward(f, ff, rr, uu)) {
+            // Project the ESP from the flown pose, not the game's read-back.
+            cam_pos = freecam.pos;
+            cam_view_fwd = ff; cam_view_right = rr; cam_view_up = uu;
+            work.cam_fwd = ff; work.cam_right = rr; work.radar_cam = freecam.pos;
+            float quat[4];
+            freecam_quat_from_basis(rr, uu, ff, quat);
+            const uint64_t cam = chain.camera_model;
+            bool ok = true;
+            ok = NaWrite(pid, cam + off.cam_pos, 12, &freecam.pos) && ok;
+            ok = NaWrite(pid, cam + off.cam_fwd, 12, &ff) && ok;
+            ok = NaWrite(pid, cam + off.cam_right, 12, &rr) && ok;
+            ok = NaWrite(pid, cam + off.cam_up, 12, &uu) && ok;
+            if (off.cam_look_at_orientation)
+              ok = NaWrite(pid, cam + off.cam_look_at_orientation, 16, quat) && ok;
+            if (off.cam_orientation)
+              ok = NaWrite(pid, cam + off.cam_orientation, 16, quat) && ok;
+            if (ok) ++freecam.write_ok; else ++freecam.write_fail;
+            static ULONGLONG fc_log_last = 0;
+            if (work.diag_log && (!fc_log_last || fc_now - fc_log_last >= 2000)) {
+              fc_log_last = fc_now;
+              log_line("[freecam] pos=(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f writes ok=%llu "
+                       "fail=%llu%s\n",
+                       static_cast<double>(freecam.pos.x), static_cast<double>(freecam.pos.y),
+                       static_cast<double>(freecam.pos.z),
+                       static_cast<double>(freecam.yaw * 57.29578f),
+                       static_cast<double>(freecam.pitch * 57.29578f),
+                       static_cast<unsigned long long>(freecam.write_ok),
+                       static_cast<unsigned long long>(freecam.write_fail),
+                       freecam.write_fail > freecam.write_ok ? " (writes failing)" : "");
+            }
+          }
+        }
+      }
       nzl::CameraView view;
       // The ray origin. eye_offset_m moves it along the view direction when the
       // camera object is not the point the picture is drawn from.
@@ -9531,6 +9751,30 @@ static void esp_worker(Ctx* ui) {
             if (e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis])
               e.bone_count = 3;
           }
+          // Is this body's rig trustworthy enough to drive the box and the aim?
+          // Two tests, both geometry, neither depends on the box (so the box can
+          // depend on this): the spine is ordered head-above-chest-above-pelvis on
+          // screen, and every resolved part sits on this body, not at the origin
+          // of a half-read hierarchy. This replaces the old `box_measured` gate,
+          // which was always false and so forced the aim onto box fractions even
+          // when real bones were available - the "scattered points" the owner saw.
+          const bool rig_ordered =
+              e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis] &&
+              e.part_y[kPartHead] < e.part_y[kPartChest] &&
+              e.part_y[kPartChest] < e.part_y[kPartPelvis];
+          // Four resolved parts are enough: the spine (head/neck/chest/pelvis) is
+          // what the default Head aim and the box top need, and it is walked from
+          // the game's own head index, not guessed from joint order. Limbs are a
+          // bonus, not a requirement.
+          bool rig_near_body = e.part_count >= 4;
+          for (int part = 0; part < kAimPartCount && rig_near_body; ++part) {
+            if (!e.part_ok[part]) continue;
+            const float dx = e.part_world[part].x - e.pos.x;
+            const float dy = e.part_world[part].y - e.pos.y;
+            const float dz = e.part_world[part].z - e.pos.z;
+            if (dx * dx + dz * dz > 9.0f || std::fabs(dy) > 3.5f) rig_near_body = false;
+          }
+          const bool rig_trustworthy = rig_ordered && rig_near_body;
           // The box, measured instead of assumed: top is the head joint, bottom
           // is the lower of the two feet. This is what keeps a frame off the air
           // above a crouching, seated or prone body.
@@ -9566,18 +9810,37 @@ static void esp_worker(Ctx* ui) {
             const bool top_ok = top_y > -0.35f * static_cast<float>(view.height);
             const bool plausible = measured && span > 2.0f && span_ok && top_ok;
             if (measured && !plausible) ++g_box_rejects;
-            // ...and even a plausible rig box is no longer used. The part map does
-            // not match this game's joint order, so the measured box is right about
-            // one body and wrong about the next, and the frame visibly jumped
-            // between the two geometries from pass to pass - that jump is what the
-            // owner described as the ESP flying off when he was not looking straight
-            // at the player. One source of truth now: the body position and the
-            // measured 2.02 m height. It cannot crouch, and it cannot fly either.
-            top_y = std::min(e.hy, e.fy);
-            bottom_y = std::max(e.hy, e.fy);
-            e.top_y = top_y;
-            e.bottom_y = bottom_y;
-            e.box_measured = false;
+            // A measured box is used only when the rig passed the trust test above
+            // AND the span is a human height at this distance. That is what lets the
+            // frame sit on a crouching or seated body instead of a standing column.
+            // Round 9 saw the frame jump between the two geometries because the
+            // verdict flipped every pass; a per-body latch now holds the decision
+            // for 400 ms, so a single thin frame cannot swap the box back and forth.
+            struct BoxLatch { bool measured = false; ULONGLONG at = 0; };
+            static std::unordered_map<int, BoxLatch> box_latches;
+            if (box_latches.size() > 128) box_latches.clear();
+            BoxLatch& bl = box_latches[e.id];
+            const ULONGLONG box_now = GetTickCount64();
+            const bool want_measured = rig_trustworthy && plausible;
+            if (want_measured) {
+              bl.measured = true; bl.at = box_now;
+            } else if (bl.measured && box_now - bl.at <= 400) {
+              // Hold the measured decision briefly, but only while this frame still
+              // has a plausible measured span to draw - stale screen coords are not
+              // reused, so a bad frame falls back to the column for that frame.
+              if (!plausible) bl.measured = false;
+            } else {
+              bl.measured = false;
+            }
+            if (bl.measured && plausible) {
+              e.top_y = top_y;
+              e.bottom_y = bottom_y;
+              e.box_measured = true;
+            } else {
+              e.top_y = std::min(e.hy, e.fy);
+              e.bottom_y = std::max(e.hy, e.fy);
+              e.box_measured = false;
+            }
           }
           // Three box fractions, filled only for a body whose hierarchy never
           // resolved. The side component of all three is zero, so this needs no
@@ -9590,7 +9853,18 @@ static void esp_worker(Ctx* ui) {
           //     tall, because 2.02 is the top of the skull: aiming there put the
           //     reticle on the hair and read as the crosshair jumping upwards.
           const float lead_s = std::clamp(work.aim_lead_ms, 0.0f, 250.0f) / 1000.0f;
-          const float aim_h = std::min(std::clamp(e.hh, 1.0f, 3.4f), 1.90f);
+          // Posture, for the no-rig fallback only. A seated or crouching body whose
+          // hierarchy never resolved still gets a standing-height column otherwise,
+          // so the aim pulled above it. When the head joint DID resolve, e.hh already
+          // carries the real (shorter) height and no factor is applied - doubling it
+          // would aim at the knees. Uncalibrated fractions; the real-bone path above
+          // is the accurate one and needs no guess.
+          float posture = 1.0f;
+          if (!e.part_ok[kPartHead]) {
+            if (e.in_vehicle) posture = 0.62f;
+            else if (e.crouching) posture = 0.66f;
+          }
+          const float aim_h = std::min(std::clamp(e.hh, 1.0f, 3.4f), 1.90f) * posture;
           e.point_count = 0;
           for (const AimBodyPoint& body_point : kAimBodyPoints) {
             const nzl::Vec3f fallback{e.pos.x + e.vel.x * lead_s,
@@ -9609,24 +9883,34 @@ static void esp_worker(Ctx* ui) {
             const float cross_x = view.width * 0.5f, cross_y = view.height * 0.5f;
             // "The terrible skeleton breaks the aim" is literal: the reticle chases
             // the picked joint, so one garbage rig frame throws the joint across the
-            // body and the crosshair follows it. The aim now refuses a rig it cannot
-            // trust and goes for the measured box instead. Solid means: twelve of
-            // the fourteen parts present, the box measured from the rig, and the
-            // head above the chest above the pelvis on screen. Every hierarchy
-            // fallback and every thin frame fails at least one of those.
-            const bool rig_ordered =
-                e.part_ok[kPartHead] && e.part_ok[kPartChest] && e.part_ok[kPartPelvis] &&
-                e.part_y[kPartHead] < e.part_y[kPartChest] &&
-                e.part_y[kPartChest] < e.part_y[kPartPelvis];
-            const bool rig_solid = e.part_count >= 12 && e.box_measured && rig_ordered;
+            // body and the crosshair follows it. The aim refuses a rig it cannot
+            // trust and goes for the box instead. The trust verdict is computed once
+            // above (ordered spine + parts on the body) and shared with the box, so
+            // the two can never disagree. It no longer requires box_measured: that
+            // was always false and forced every aim onto box fractions, which is the
+            // "много точек по скелету" the owner reported. Real bones follow a crouch
+            // and a seated pose; a fraction of a standing box does not.
+            const bool rig_solid = rig_trustworthy;
             e.rig_solid = rig_solid;
-            const float box_w = std::max(e.rx - e.lx, 1.0f);
+            // Horizontal bounds for the part gate. e.lx / e.rx are only filled by
+            // the shoulder pass AFTER the render loop, so reading them here tested
+            // every joint against x in [-8,8] and rejected the whole rig. Compute
+            // the bounds from the projected shoulders now, head-centred fallback.
+            float aim_box_l, aim_box_r;
+            if (e.part_ok[kPartShoulderL] && e.part_ok[kPartShoulderR]) {
+              aim_box_l = std::min(e.part_x[kPartShoulderL], e.part_x[kPartShoulderR]);
+              aim_box_r = std::max(e.part_x[kPartShoulderL], e.part_x[kPartShoulderR]);
+            } else {
+              const float half = std::max(e.bottom_y - e.top_y, 8.0f) * 0.25f;
+              aim_box_l = e.hx - half; aim_box_r = e.hx + half;
+            }
+            const float box_w = std::max(aim_box_r - aim_box_l, 1.0f);
             // A joint outside the box the same rig produced is garbage even when the
             // rig looks solid, so every part has to land inside it to be aimable.
             const auto inside_box = [&](float x, float y) {
               const float mx = box_w * 0.3f + 8.0f;
               const float my = std::max(e.bottom_y - e.top_y, 1.0f) * 0.2f + 8.0f;
-              return x >= e.lx - mx && x <= e.rx + mx && y >= e.top_y - my &&
+              return x >= aim_box_l - mx && x <= aim_box_r + mx && y >= e.top_y - my &&
                      y <= e.bottom_y + my;
             };
             int picked = -1;
@@ -9679,14 +9963,30 @@ static void esp_worker(Ctx* ui) {
               last_part_of[e.id] = picked;
             }
             if (picked < 0 && e.point_count > 0) {
-              // No rig: fall back to the three box fractions, so a body whose
-              // hierarchy never resolved is still aimable the old way.
-              for (uint8_t i = 0; i < e.point_count; ++i) {
-                const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
-                const float d2 = dx * dx + dy * dy;
-                if (d2 >= best_d2) continue;
-                best_d2 = d2;
-                picked = kBoxPoint + static_cast<int>(i);
+              // No rig: fall back to the box fractions, but honour the point the
+              // menu selected. The old code grabbed whichever of head/chest/pelvis
+              // was nearest the crosshair regardless of the setting - that is the
+              // "расбросанно много точек" hop between three heights. One chosen
+              // height now; only "Nearest" still picks between head and chest.
+              int prefer = -1;
+              const int primary = aim_choice.parts[0];
+              if (primary == kPartHead || primary == kPartNeck) prefer = 0;
+              else if (primary == kPartPelvis || primary == kPartKneeL ||
+                       primary == kPartFootL) prefer = 2;
+              else if (primary >= 0) prefer = 1;  // chest and the arm points
+              const bool nearest_choice = aim_choice.count == 2 &&
+                  aim_choice.parts[0] == kPartHead && aim_choice.parts[1] == kPartChest;
+              if (nearest_choice) prefer = -1;
+              if (prefer >= 0 && prefer < static_cast<int>(e.point_count)) {
+                picked = kBoxPoint + prefer;
+              } else {
+                for (uint8_t i = 0; i < e.point_count; ++i) {
+                  const float dx = e.point_x[i] - cross_x, dy = e.point_y[i] - cross_y;
+                  const float d2 = dx * dx + dy * dy;
+                  if (d2 >= best_d2) continue;
+                  best_d2 = d2;
+                  picked = kBoxPoint + static_cast<int>(i);
+                }
               }
             }
             e.point_pick = static_cast<int8_t>(picked);
@@ -10418,7 +10718,10 @@ static void esp_worker(Ctx* ui) {
       // The M-key watcher is gone with the map: the overlay must not hold a key
       // that belongs to the game, and nothing draws the map any more.
       work.big_map_open = false;
-      const bool aim_held = work.aim && !work.menu && foreground_pid == pid &&
+      // Freecam owns the camera while it is on; the aim must not also drag the
+      // mouse, or the flown pose and the assist fight over the same view.
+      const bool aim_held = work.aim && !work.menu && !freecam.enabled &&
+                            foreground_pid == pid &&
                             (GetAsyncKeyState(aim_key) & 0x8000) != 0;
       if (!aim_held) {
         aim_state = {};
@@ -10783,6 +11086,8 @@ static void esp_worker(Ctx* ui) {
         // The friend list and the click counters are the worker's copy; the menu
         // only reads them.
         ui->aim_active = aim_held;
+        ui->freecam_active = freecam.enabled;
+        ui->freecam_gated = freecam.gated;
         ui->friends = work.friends;
         ui->friend_mark_seq = work.friend_mark_seq;
         ui->friend_clear_seq = work.friend_clear_seq;
