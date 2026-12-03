@@ -7198,6 +7198,42 @@ struct DiscoveryReadStats { size_t classes = 0; size_t arrays_tested = 0; size_t
 // required to be named Assembly-CSharp.dll and its layout is not decoded: any
 // il2cpp image in the domain points into the same blob, and the magic at the
 // candidate region base decides, so a wrong candidate cannot pass silently.
+// Second fast path to the blob: the metareg/codereg headers inside GameAssembly
+// hold absolute VAs of the metadata registration arrays, and those arrays live
+// inside global-metadata. So any pointer in either header that the driver can
+// resolve to a region whose base reads FAB11BAF is the blob. No name checks,
+// no stack walking: just 16 reads and at most 32 ZwQuery calls.
+static std::vector<nzl::discover::Region> find_metadata_via_registrations(
+    DWORD pid, nzl::IMemory& mem, uint64_t ga) {
+  std::vector<nzl::discover::Region> out;
+  const uint64_t headers[] = {ga + nzl::discover::kMetaRegRva,
+                              ga + nzl::discover::kCodeGenRva};
+  std::unordered_set<uint64_t> seen_bases;
+  for (const uint64_t header : headers) {
+    uint64_t words[16] = {};
+    if (!mem.read(header, words, sizeof(words))) continue;
+    for (const uint64_t word : words) {
+      if (!nzl::plausible_ptr(word)) continue;
+      NaRegion r{};
+      if (!NaQueryRegion(pid, word, &r) || r.state != 0x1000 || !r.base) continue;
+      if (r.size < (8ull << 20) || r.size > (512ull << 20)) continue;
+      if (!seen_bases.insert(r.base).second) continue;
+      uint32_t magic = 0;
+      if (!mem.read(r.base, &magic, sizeof(magic)) || magic != 0xFAB11BAFu) continue;
+      log_line("[fast-meta] blob at 0x%llX size=0x%llX via registration pointer "
+               "0x%llX (header 0x%llX)\n",
+               static_cast<unsigned long long>(r.base),
+               static_cast<unsigned long long>(r.size),
+               static_cast<unsigned long long>(word),
+               static_cast<unsigned long long>(header));
+      out.push_back(nzl::discover::Region{r.base, r.size});
+      return out;
+    }
+  }
+  log_line("[fast-meta] no metadata region via the registration headers\n");
+  return out;
+}
+
 static std::vector<nzl::discover::Region> find_metadata_via_domain(
     DWORD pid, nzl::IMemory& mem, uint64_t ga) {
   std::vector<nzl::discover::Region> out;
@@ -7339,6 +7375,8 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
     // per-region ZwQuery over the whole address space. Falls back to NaScan on
     // the v39 magic qword, then to bounded enumeration.
     if (!g_stop.load()) regions = find_metadata_via_domain(pid, mem, ga);
+    if (regions.empty() && !g_stop.load())
+      regions = find_metadata_via_registrations(pid, mem, ga);
     // Second path: the magic qword is 0x00000027FAB11BAF (sanity 0xFAB11BAF +
     // version 0x27 for v39). The driver only scans MEM_PRIVATE regions, and the
     // blob is usually MEM_MAPPED, so this is a bonus for builds that allocate
