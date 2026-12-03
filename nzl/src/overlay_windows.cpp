@@ -70,73 +70,62 @@ static DWORD find_pid(const wchar_t* name) {
   if (Process32FirstW(s, &e)) do { if (_wcsicmp(e.szExeFile, name) == 0) { pid = e.th32ProcessID; break; } } while (Process32NextW(s, &e));
   CloseHandle(s); return pid;
 }
+// Reads the export name of an image region and returns true when it is
+// GameAssembly.dll. Shared by the ascending and descending scans below.
+static bool image_region_is_gameassembly(DWORD pid, uint64_t base) {
+  uint16_t mz = 0;
+  if (!NaRead(pid, base, &mz) || mz != 0x5A4D) return false;
+  uint32_t lfanew = 0;
+  if (!NaRead(pid, base + 0x3C, &lfanew) || !lfanew || lfanew >= 0x1000) return false;
+  uint16_t magic = 0;
+  if (!NaRead(pid, base + lfanew + 24, &magic)) return false;
+  uint32_t dd = (magic == 0x20b) ? 112 : (magic == 0x10b) ? 96 : 0;
+  if (!dd) return false;
+  uint32_t erva = 0;
+  if (!NaRead(pid, base + lfanew + 24 + dd, &erva) || !erva) return false;
+  uint32_t nrva = 0;
+  if (!NaRead(pid, base + erva + 12, &nrva) || !nrva) return false;
+  char name[64] = {};
+  if (!NaRead(pid, base + nrva, 63, name)) return false;
+  name[63] = 0;
+  return _stricmp(name, "GameAssembly.dll") == 0;
+}
 static uint64_t find_gameassembly(DWORD pid) {
-  // Start near the exe image: GameAssembly.dll is ASLR'd into the same
-  // 0x7ff... range, usually within a few hundred MB of the exe. Scanning
-  // from 0x10000 wastes minutes (15ms/region) and can hit the 16384 cap
-  // before reaching 0x7ff... (probe 2026-12-03: i=3584 at 0x206... still
-  // 130TB short of exe 0x7ff68dc20000). Fall back to full scan if needed.
-  uint64_t exe_base = NaGetBase(pid);
-  uint64_t addr = 0x10000;
-  uint64_t scan_end = 0x0000800000000000ULL;
-  int max_regions = 16384;
-  if (exe_base > 0x20000000ULL) {
-    addr = exe_base - 0x20000000ULL;  // 512MB below exe
-    scan_end = exe_base + 0x20000000ULL;
-    max_regions = 8192;
-  }
-  for (int i = 0; i < max_regions && addr < scan_end; i++) {
+  // This build maps its modules at the very top of the user range:
+  // ROB RUN.exe at 0x7FF68DC20000, GameAssembly.dll at 0x7FFE49100000
+  // (probe 2026-12-03). Scanning upward from 0x10000 has to walk every region
+  // below them and never finished within the old 16384-region budget, so the
+  // overlay sat on "Driver connected - waiting for GameAssembly" forever.
+  // Scanning DOWN from the top of the user range hits them in seconds.
+  uint64_t addr = 0x0000800000000000ULL - 0x10000;
+  for (int i = 0; i < 16384; i++) {
     if (g_stop.load()) return 0;
     NaRegion r{};
     if (!NaQueryRegion(pid, addr, &r)) break;
-    uint64_t next = r.base + (r.size ? r.size : 0x1000);
-    if (next <= addr) break;
-    addr = next;
-    if (r.type != 0x1000000 || !r.base) continue;
-    uint16_t mz = 0;
-    if (!NaRead(pid, r.base, &mz) || mz != 0x5A4D) continue;
-    uint32_t lfanew = 0; NaRead(pid, r.base + 0x3C, &lfanew);
-    if (!lfanew || lfanew >= 0x1000) continue;
-    uint16_t magic = 0; NaRead(pid, r.base + lfanew + 24, &magic);
-    uint32_t dd = (magic == 0x20b) ? 112 : (magic == 0x10b) ? 96 : 0;
-    if (!dd) continue;
-    uint32_t erva = 0; NaRead(pid, r.base + lfanew + 24 + dd, &erva);
-    if (!erva) continue;
-    uint32_t nrva = 0; NaRead(pid, r.base + erva + 12, &nrva);
-    char name[64] = {};
-    if (nrva && NaRead(pid, r.base + nrva, 63, name)) {
-      name[63] = 0;
-      if (_stricmp(name, "GameAssembly.dll") == 0) return r.base;
-    }
+    if (r.type == 0x1000000 && r.base && image_region_is_gameassembly(pid, r.base))
+      return r.base;
+    if (r.base == 0) break;
+    addr = r.base - 1;  // previous region (or the gap before it)
   }
-  // Fallback: full scan from low addresses (slow, but covers ASLR outliers).
-  if (exe_base > 0x20000000ULL) {
-    addr = 0x10000;
-    scan_end = 0x0000800000000000ULL;
-    for (int i = 0; i < 16384 && addr < scan_end; i++) {
+  // Fallback: ascending scan near the exe (covers other ASLR layouts).
+  uint64_t exe_base = NaGetBase(pid);
+  for (int i = 0; i < 16384 && exe_base > 0x20000000ULL; i++) {
+    if (g_stop.load()) return 0;
+    uint64_t scan_end = exe_base + 0x20000000ULL;
+    NaRegion r{};
+    uint64_t cursor = exe_base - 0x20000000ULL;
+    // one ascending pass, then stop (cheap: ±512MB around the exe)
+    for (;;) {
       if (g_stop.load()) return 0;
-      NaRegion r{};
-      if (!NaQueryRegion(pid, addr, &r)) break;
+      if (!NaQueryRegion(pid, cursor, &r)) break;
       uint64_t next = r.base + (r.size ? r.size : 0x1000);
-      if (next <= addr) break;
-      addr = next;
-      if (r.type != 0x1000000 || !r.base) continue;
-      uint16_t mz = 0;
-      if (!NaRead(pid, r.base, &mz) || mz != 0x5A4D) continue;
-      uint32_t lfanew = 0; NaRead(pid, r.base + 0x3C, &lfanew);
-      if (!lfanew || lfanew >= 0x1000) continue;
-      uint16_t magic = 0; NaRead(pid, r.base + lfanew + 24, &magic);
-      uint32_t dd = (magic == 0x20b) ? 112 : (magic == 0x10b) ? 96 : 0;
-      if (!dd) continue;
-      uint32_t erva = 0; NaRead(pid, r.base + lfanew + 24 + dd, &erva);
-      if (!erva) continue;
-      uint32_t nrva = 0; NaRead(pid, r.base + erva + 12, &nrva);
-      char name[64] = {};
-      if (nrva && NaRead(pid, r.base + nrva, 63, name)) {
-        name[63] = 0;
-        if (_stricmp(name, "GameAssembly.dll") == 0) return r.base;
-      }
+      if (next <= cursor) break;
+      cursor = next;
+      if (r.type == 0x1000000 && r.base && image_region_is_gameassembly(pid, r.base))
+        return r.base;
+      if (cursor >= scan_end) break;
     }
+    break;
   }
   return 0;
 }
