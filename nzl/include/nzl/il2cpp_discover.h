@@ -380,21 +380,23 @@ inline void scan_type_table(Reader& reader, uint64_t array, uint64_t count,
 //   uint32_t token; } - 0x20 bytes on 64-bit, and the offset is at +0x18.
 inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner,
                         int limit, Report& report) {
-  for (uint64_t field = 0x40; field < 0x1C0; field += 8) {
-    uint64_t table = 0;
-    if (!reader.read(klass + field, &table, sizeof(table)) || !detail::plausible(table))
-      continue;
-    uint64_t first = 0;
-    if (!reader.read(table, &first, sizeof(first))) continue;
-    if (!detail::identifier(detail::read_text(reader, first, 64))) continue;
-    int printed = 0;
+  // One candidate table: decode entries until one stops looking like a field,
+  // and count how many of them point back at this class as their parent.
+  auto walk = [&](uint64_t table, std::vector<FieldHit>& fields, std::vector<std::string>& lines,
+                  size_t& parent_hits) {
+    fields.clear();
+    lines.clear();
+    parent_hits = 0;
     for (int index = 0; index < limit; ++index) {
-      uint64_t entry = table + static_cast<uint64_t>(index) * 0x20;
+      const uint64_t entry = table + static_cast<uint64_t>(index) * 0x20;
       uint64_t name_pointer = 0;
-      int32_t offset = 0;
       if (!reader.read(entry, &name_pointer, sizeof(name_pointer))) break;
       const std::string name = detail::read_text(reader, name_pointer, 64);
       if (!detail::identifier(name)) break;
+      uint64_t parent = 0;
+      if (reader.read(entry + 0x10, &parent, sizeof(parent)) && parent == klass)
+        ++parent_hits;
+      int32_t offset = 0;
       if (!reader.read(entry + 0x18, &offset, sizeof(offset))) break;
       if (offset < 0 || offset > 0x4000) {
         // A static field keeps offset -1 in the same table. Treating that as the
@@ -406,8 +408,7 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
       if (!reader.read(entry + 0x08, &type_pointer, sizeof(type_pointer)))
         type_pointer = 0;
       const std::string type_name = detail::type_class_name(reader, type_pointer);
-      report.fields.push_back(
-          FieldHit{owner, name, type_name, static_cast<uint32_t>(offset)});
+      fields.push_back(FieldHit{owner, name, type_name, static_cast<uint32_t>(offset)});
       char line[256];
       if (type_name.empty())
         std::snprintf(line, sizeof(line), "%s.%s = 0x%X", owner.c_str(), name.c_str(),
@@ -415,17 +416,61 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
       else
         std::snprintf(line, sizeof(line), "%s.%s = 0x%X : %s", owner.c_str(), name.c_str(),
                       static_cast<uint32_t>(offset), type_name.c_str());
-      report.field_lines.emplace_back(line);
-      ++printed;
+      lines.emplace_back(line);
     }
-    if (printed) {
-      char note[160];
-      std::snprintf(note, sizeof(note),
-                    "field table of %s at +0x%llX, %d fields", owner.c_str(),
-                    static_cast<unsigned long long>(field), printed);
-      report.notes.push_back(note);
-      return;
-    }
+  };
+  auto finish = [&](uint64_t field, const std::vector<FieldHit>& fields,
+                    const std::vector<std::string>& lines, size_t parent_hits,
+                    const char* phase) {
+    for (const auto& hit : fields) report.fields.push_back(hit);
+    for (const auto& line : lines) report.field_lines.emplace_back(line);
+    char note[192];
+    std::snprintf(note, sizeof(note),
+                  "field table of %s at +0x%llX, %zu fields (%s, parent match %zu)",
+                  owner.c_str(), static_cast<unsigned long long>(field), fields.size(),
+                  phase, parent_hits);
+    report.notes.push_back(note);
+  };
+  // Phase A: the entry's parent pointer (FieldInfo+0x10) equals the class itself
+  // on every known runtime layout. A candidate that passes that check on its
+  // first entry is accepted immediately - before, the first plausible-looking
+  // table won, and one bogus single-field table hid the real one for five of
+  // the six classes the owner's build needed.
+  for (uint64_t field = 0x40; field < 0x1C0; field += 8) {
+    uint64_t table = 0;
+    if (!reader.read(klass + field, &table, sizeof(table)) || !detail::plausible(table))
+      continue;
+    uint64_t first = 0;
+    if (!reader.read(table, &first, sizeof(first))) continue;
+    if (!detail::identifier(detail::read_text(reader, first, 64))) continue;
+    uint64_t parent0 = 0;
+    if (!reader.read(table + 0x10, &parent0, sizeof(parent0)) || parent0 != klass)
+      continue;  // plausible-looking, but not this class's table
+    size_t parent_hits = 0;
+    std::vector<FieldHit> fields;
+    std::vector<std::string> lines;
+    walk(table, fields, lines, parent_hits);
+    if (fields.empty()) continue;
+    finish(field, fields, lines, parent_hits, "validated");
+    return;
+  }
+  // Phase B: no table passed the parent check. Fall back to the old behavior -
+  // first candidate whose first entry decodes - so a layout where the parent
+  // pointer lives elsewhere still produces output instead of nothing.
+  for (uint64_t field = 0x40; field < 0x1C0; field += 8) {
+    uint64_t table = 0;
+    if (!reader.read(klass + field, &table, sizeof(table)) || !detail::plausible(table))
+      continue;
+    uint64_t first = 0;
+    if (!reader.read(table, &first, sizeof(first))) continue;
+    if (!detail::identifier(detail::read_text(reader, first, 64))) continue;
+    size_t parent_hits = 0;
+    std::vector<FieldHit> fields;
+    std::vector<std::string> lines;
+    walk(table, fields, lines, parent_hits);
+    if (fields.empty()) continue;
+    finish(field, fields, lines, parent_hits, "unvalidated");
+    return;
   }
 }
 

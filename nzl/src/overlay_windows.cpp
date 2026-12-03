@@ -7398,6 +7398,8 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
   }
   for (const auto& field_line : report.field_lines)
     log_line("[field] %s\n", field_line.c_str());
+  log_line("[discover] fields total: %zu (across the discovered classes)\n",
+           report.fields.size());
   log_line("[discover] source=%s classes=%zu arrays tested=%zu used=%zu\n",
            report.source.empty() ? "none" : report.source.c_str(), report.classes.size(),
            report.arrays_tested, report.arrays_used);
