@@ -692,9 +692,10 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
                              std::to_string(found.size()) + " pointers, " +
                              std::to_string(best.classes) + " classes, " +
                              std::to_string(static_cast<long long>(elapsed)) + " ms");
-      // Keep probing the remaining names even after one class validated: a
-      // validated name only proves the offset, it does not find the other six
-      // classes - those come from the table (or from their own probes).
+      // One validated class is enough to locate the class table (section 3b);
+      // probing the rest up front was wasted driver time. The names the table
+      // cannot name get their own targeted probe below.
+      if (best.classes) break;
       (void)before_hits;
     }
     report.notes.push_back("name scan: pointer search done by the driver's scanner");
@@ -835,6 +836,54 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
         report.notes.push_back(note);
       }
       break;  // one table, one harvest
+    }
+  }
+
+  // ---- 3c. targeted probes for the names the table could not name ----
+  // The class table names what is in it; on this build "Game" and "GameModel"
+  // are the two it never returned. Probing all seven names up front kept the
+  // session busy for 30-60 s for nothing; probing only the missing ones is two
+  // driver sweeps.
+  if (finder && report.classes.size() < wanted.size()) {
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < wanted.size(); ++i) {
+      if (!string_count[i]) continue;
+      bool have = false;
+      for (const auto& cls : report.classes)
+        if (cls.name == wanted[i]) { have = true; break; }
+      if (!have) missing.push_back(i);
+    }
+    if (!missing.empty()) {
+      const auto targeted_t0 = std::chrono::steady_clock::now();
+      for (const size_t i : missing) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - targeted_t0).count();
+        if (static_cast<uint64_t>(elapsed_ms) > limits.probe_budget_ms) break;
+        std::vector<uint64_t> found;
+        const size_t count = std::min<size_t>(string_count[i], 2);
+        for (size_t j = 0; j < count; ++j)
+          finder->find(string_hits[i * limits.max_string_hits + j], found, 64);
+        for (const uint64_t address : found) hits.push_back(Hit{address, i});
+        if (progress) progress(scanned, regions_used, "pointers");
+        validate();
+        report.notes.push_back("name scan: targeted probe " + wanted[i] + " -> " +
+                               std::to_string(found.size()) + " pointers");
+      }
+      for (const auto& hit : hits) {
+        if (hit.address < best.name_offset) continue;
+        const uint64_t base = hit.address - best.name_offset;
+        if (name_detail::module_of_class(reader, base, nullptr).empty()) continue;
+        const std::string& name = wanted[hit.name_index];
+        bool already = false;
+        for (const auto& existing : report.classes)
+          if (existing.name == name) already = true;
+        if (already) continue;
+        report.classes.push_back(ClassHit{name, base, base, best.name_offset});
+        char note[192];
+        std::snprintf(note, sizeof(note), "name scan: %s at 0x%llX (name +0x%X, targeted probe)",
+                      name.c_str(), static_cast<unsigned long long>(base), best.name_offset);
+        report.notes.push_back(note);
+      }
     }
   }
 
