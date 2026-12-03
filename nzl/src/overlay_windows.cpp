@@ -57,6 +57,10 @@
 // synchronisation needs it long before that point in the file.
 static void log_line(const char* fmt, ...);
 
+// Shared worker stop flag, defined next to the g_state_mutex below. Declared
+// here because find_gameassembly() (near the top of the file) reads it.
+static std::atomic_bool g_stop{false};
+
 
 
 static DWORD find_pid(const wchar_t* name) {
@@ -1042,7 +1046,6 @@ static float aim_random_span(float span) {
   return (unit * 2.0f - 1.0f) * span;
 }
 static std::mutex g_state_mutex;
-static std::atomic_bool g_stop{false};
 static std::atomic_bool g_worker_done{false};
 static std::atomic<uint32_t> g_overlay_paint_millifps{0};
 // How long it takes from the worker publishing a frame to Windows painting it.
