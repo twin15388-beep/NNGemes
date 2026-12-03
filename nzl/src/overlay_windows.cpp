@@ -82,6 +82,7 @@ static uint64_t find_gameassembly(DWORD pid) {
     max_regions = 8192;
   }
   for (int i = 0; i < max_regions && addr < scan_end; i++) {
+    if (g_stop.load()) return 0;
     NaRegion r{};
     if (!NaQueryRegion(pid, addr, &r)) break;
     uint64_t next = r.base + (r.size ? r.size : 0x1000);
@@ -109,6 +110,7 @@ static uint64_t find_gameassembly(DWORD pid) {
     addr = 0x10000;
     scan_end = 0x0000800000000000ULL;
     for (int i = 0; i < 16384 && addr < scan_end; i++) {
+      if (g_stop.load()) return 0;
       NaRegion r{};
       if (!NaQueryRegion(pid, addr, &r)) break;
       uint64_t next = r.base + (r.size ? r.size : 0x1000);
@@ -1041,6 +1043,7 @@ static float aim_random_span(float span) {
 }
 static std::mutex g_state_mutex;
 static std::atomic_bool g_stop{false};
+static std::atomic_bool g_worker_done{false};
 static std::atomic<uint32_t> g_overlay_paint_millifps{0};
 // How long it takes from the worker publishing a frame to Windows painting it.
 // The camera is sampled before the frame is published, so this is exactly the
@@ -7991,6 +7994,7 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
   return 0;
 }
 static void esp_worker(Ctx* ui) {
+  struct WorkerDoneGuard { ~WorkerDoneGuard() { g_worker_done.store(true); } } worker_done_guard;
   constexpr const auto& profile = nzl::game_profile::kOwnerProfile26866884;
   DWORD active_pid = 0;
   std::unique_ptr<nzl::DriverMemory> mem;
@@ -10623,10 +10627,30 @@ int main() {
   }
   g_stop.store(true);
   ClipCursor(nullptr);
-  if (worker.joinable()) worker.join();
+  // The worker can be inside a driver call (region scan / NaScan) for seconds.
+  // Wait briefly, then abandon it: ExitProcess terminates the thread, the
+  // kernel side does not depend on the client, and END must not feel dead.
+  const ULONGLONG wait_start = GetTickCount64();
+  while (!g_worker_done.load() && GetTickCount64() - wait_start < 750)
+    Sleep(10);
+  bool worker_abandoned = false;
+  if (worker.joinable()) {
+    if (g_worker_done.load()) worker.join();
+    else {
+      log_line("[exit] worker still inside a driver call - detaching so END does not hang\n");
+      worker.detach();
+      worker_abandoned = true;
+    }
+  }
   if (ctx.menu_wnd && IsWindow(ctx.menu_wnd)) DestroyWindow(ctx.menu_wnd);
   if (ctx.overlay_wnd && IsWindow(ctx.overlay_wnd)) DestroyWindow(ctx.overlay_wnd);
   timeEndPeriod(1);
+  if (worker_abandoned) {
+    // Do not fclose under the detached worker: it may still write a line.
+    // The OS reclaims the handle at process exit anyway.
+    mirror_log(true);
+    return 0;
+  }
   log_line("[exit] overlay closed normally; settings saved\n");
   if (g_overlay_log) {
     std::fflush(g_overlay_log);
