@@ -67,8 +67,21 @@ static DWORD find_pid(const wchar_t* name) {
   CloseHandle(s); return pid;
 }
 static uint64_t find_gameassembly(DWORD pid) {
+  // Start near the exe image: GameAssembly.dll is ASLR'd into the same
+  // 0x7ff... range, usually within a few hundred MB of the exe. Scanning
+  // from 0x10000 wastes minutes (15ms/region) and can hit the 16384 cap
+  // before reaching 0x7ff... (probe 2026-12-03: i=3584 at 0x206... still
+  // 130TB short of exe 0x7ff68dc20000). Fall back to full scan if needed.
+  uint64_t exe_base = NaGetBase(pid);
   uint64_t addr = 0x10000;
-  for (int i = 0; i < 16384 && addr < 0x0000800000000000ULL; i++) {
+  uint64_t scan_end = 0x0000800000000000ULL;
+  int max_regions = 16384;
+  if (exe_base > 0x20000000ULL) {
+    addr = exe_base - 0x20000000ULL;  // 512MB below exe
+    scan_end = exe_base + 0x20000000ULL;
+    max_regions = 8192;
+  }
+  for (int i = 0; i < max_regions && addr < scan_end; i++) {
     NaRegion r{};
     if (!NaQueryRegion(pid, addr, &r)) break;
     uint64_t next = r.base + (r.size ? r.size : 0x1000);
@@ -89,6 +102,34 @@ static uint64_t find_gameassembly(DWORD pid) {
     if (nrva && NaRead(pid, r.base + nrva, 63, name)) {
       name[63] = 0;
       if (_stricmp(name, "GameAssembly.dll") == 0) return r.base;
+    }
+  }
+  // Fallback: full scan from low addresses (slow, but covers ASLR outliers).
+  if (exe_base > 0x20000000ULL) {
+    addr = 0x10000;
+    scan_end = 0x0000800000000000ULL;
+    for (int i = 0; i < 16384 && addr < scan_end; i++) {
+      NaRegion r{};
+      if (!NaQueryRegion(pid, addr, &r)) break;
+      uint64_t next = r.base + (r.size ? r.size : 0x1000);
+      if (next <= addr) break;
+      addr = next;
+      if (r.type != 0x1000000 || !r.base) continue;
+      uint16_t mz = 0;
+      if (!NaRead(pid, r.base, &mz) || mz != 0x5A4D) continue;
+      uint32_t lfanew = 0; NaRead(pid, r.base + 0x3C, &lfanew);
+      if (!lfanew || lfanew >= 0x1000) continue;
+      uint16_t magic = 0; NaRead(pid, r.base + lfanew + 24, &magic);
+      uint32_t dd = (magic == 0x20b) ? 112 : (magic == 0x10b) ? 96 : 0;
+      if (!dd) continue;
+      uint32_t erva = 0; NaRead(pid, r.base + lfanew + 24 + dd, &erva);
+      if (!erva) continue;
+      uint32_t nrva = 0; NaRead(pid, r.base + erva + 12, &nrva);
+      char name[64] = {};
+      if (nrva && NaRead(pid, r.base + nrva, 63, name)) {
+        name[63] = 0;
+        if (_stricmp(name, "GameAssembly.dll") == 0) return r.base;
+      }
     }
   }
   return 0;
