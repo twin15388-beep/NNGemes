@@ -104,6 +104,32 @@ struct Offsets {
   uint32_t cars_dictionary = 0;
   uint32_t car_transform = 0;
   uint32_t car_position = 0;
+  // Round 27 secondary chains (see game_profile.h SecondaryOffsets). The
+  // character-level ones are re-anchored from the live IL2CPP field table at
+  // attach by apply_discovered_secondary(); these carry the measured fallback.
+  uint32_t char_data = 0;
+  uint32_t char_config = 0;
+  uint32_t char_nickname = 0;
+  uint32_t char_has_armor = 0;
+  uint32_t char_role_model = 0;
+  uint32_t char_in_vehicle = 0;
+  uint32_t char_weapon = 0;
+  uint32_t char_item_in_hands = 0;
+  uint32_t char_velocity = 0;
+  uint32_t char_crouch = 0;
+  uint32_t data_common = 0;
+  uint32_t data_private = 0;
+  uint32_t data_public = 0;
+  uint32_t common_role = 0;
+  uint32_t common_item = 0;
+  uint32_t common_dead = 0;
+  uint32_t common_vehicle = 0;
+  uint32_t common_crouch = 0;
+  uint32_t public_armor = 0;
+  uint32_t public_shot_weapon = 0;
+  uint32_t public_nickname = 0;
+  uint32_t car_description = 0;
+  uint32_t loot_description = 0;
   // Houses and their protection modules: dictionary offsets only, the position
   // comes from the layout search (no documented transform on these models).
   uint32_t building_dictionary = 0;
@@ -193,12 +219,15 @@ struct Offsets {
         character_slot_data(profile_offset32(p.nickname.character_slot_data)),
         character_slot_entity_id(profile_offset32(p.nickname.character_slot_entity_id)),
         character_slot_nickname(profile_offset32(p.nickname.character_slot_nickname)),
+        // Round 27: the slot dictionary still gives the full-server roster
+        // (entity id + clan), but SlotData has no nickname field in build
+        // 148396544, so character_slot_nickname is no longer required here. The
+        // displayed name comes from the replicated character model instead.
         nickname_offsets_configured(
             game_profile::offset_usable32(p.nickname.battle_model_character_slots) &&
             game_profile::offset_usable32(p.nickname.client_slots_by_entity_id) &&
             game_profile::offset_usable32(p.nickname.character_slot_data) &&
             game_profile::offset_usable32(p.nickname.character_slot_entity_id) &&
-            game_profile::offset_usable32(p.nickname.character_slot_nickname) &&
             game_profile::offset_usable32(p.dictionary.entry_key) &&
             game_profile::offset_usable32(p.optional_features.primitive_value)),
         cam_pos(profile_offset32(p.camera.position)),
@@ -233,6 +262,29 @@ struct Offsets {
         cars_dictionary(profile_offset32(p.optional_features.cars_dictionary)),
         car_transform(profile_offset32(p.optional_features.car_transform)),
         car_position(profile_offset32(p.optional_features.car_position)),
+        char_data(profile_offset32(p.secondary.char_data)),
+        char_config(profile_offset32(p.secondary.char_config)),
+        char_nickname(profile_offset32(p.secondary.char_nickname)),
+        char_has_armor(profile_offset32(p.secondary.char_has_armor)),
+        char_role_model(profile_offset32(p.secondary.char_role_model)),
+        char_in_vehicle(profile_offset32(p.secondary.char_in_vehicle)),
+        char_weapon(profile_offset32(p.secondary.char_weapon)),
+        char_item_in_hands(profile_offset32(p.secondary.char_item_in_hands)),
+        char_velocity(profile_offset32(p.secondary.char_velocity)),
+        char_crouch(profile_offset32(p.secondary.char_crouch)),
+        data_common(profile_offset32(p.secondary.data_common)),
+        data_private(profile_offset32(p.secondary.data_private)),
+        data_public(profile_offset32(p.secondary.data_public)),
+        common_role(profile_offset32(p.secondary.common_role)),
+        common_item(profile_offset32(p.secondary.common_item)),
+        common_dead(profile_offset32(p.secondary.common_dead)),
+        common_vehicle(profile_offset32(p.secondary.common_vehicle)),
+        common_crouch(profile_offset32(p.secondary.common_crouch)),
+        public_armor(profile_offset32(p.secondary.public_armor)),
+        public_shot_weapon(profile_offset32(p.secondary.public_shot_weapon)),
+        public_nickname(profile_offset32(p.secondary.public_nickname)),
+        car_description(profile_offset32(p.secondary.car_description)),
+        loot_description(profile_offset32(p.secondary.loot_description)),
         building_dictionary(profile_offset32(p.optional_features.building_dictionary)),
         security_panel_dictionary(profile_offset32(p.optional_features.security_panel_dictionary)),
         security_alarm_dictionary(profile_offset32(p.optional_features.security_alarm_dictionary)),

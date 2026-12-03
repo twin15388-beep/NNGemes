@@ -1805,10 +1805,12 @@ struct ItemChain {
 };
 static ItemChain item_chain_of(Ctx& c, uint64_t character) {
   ItemChain chain;
+  const uint32_t hands_offset = c.off.char_item_in_hands ? c.off.char_item_in_hands
+                                                         : kItemInHandsOffset;
   if (!c.mem || !nzl::plausible_ptr(character) ||
-      character > UINT64_MAX - kItemInHandsOffset)
+      character > UINT64_MAX - hands_offset)
     return chain;
-  const auto hands = c.mem->ptr(character + kItemInHandsOffset);
+  const auto hands = c.mem->ptr(character + hands_offset);
   if (!hands || !nzl::plausible_ptr(*hands)) return chain;
   chain.hands = *hands;
   const uint32_t slots[] = {0x10, 0x50};
@@ -1832,17 +1834,17 @@ static ItemChain item_chain_of(Ctx& c, uint64_t character) {
   }
   return chain;
 }
-// The weapon's own description chain, assembled from the 2026-11-30 deep-3
-// dump instead of a blind string scan:
-//   BattleCharacterModel +0x150 -> WeaponModel   (the same object is at
-//                                 SkeletonAnimationModel+0x38)
-//   WeaponModel         +0x90  -> ReferenceData`1
-//   ReferenceData`1     +0x18  -> *Description    (PrimitiveModel+0x10 ->
-//                                 ReferenceData`1+0x18 is the shape the loot
-//                                 and container ids already use)
-//   *Description        +0x10  -> System.String id, e.g. "kl545"
-// The old code looked for any string within two levels of the model and found
-// none in every run; the id was one hop past the level it searched.
+// The weapon's own description chain. Round 27 re-measured it on the updated
+// build (owner probe 2026-12-04, [deep]/[deep2]):
+//   BattleCharacterModel +0x150 -> WeaponModel
+//   WeaponModel         +0x30  -> ReferenceData`1   (was +0x90 before the update;
+//                                 +0x90 now holds an EquipItemModel, not the
+//                                 description wrapper, which is why every weapon
+//                                 label came back empty)
+//   ReferenceData`1     +0x18  -> *Description
+//   *Description        +0x10  -> System.String id, e.g. "dp9_m1"
+// The same ReferenceData object is the replicated CommonData+0xB8 ItemInHands,
+// so this model route and refresh_core_stats agree by construction.
 static bool weapon_id_from(Ctx& c, uint64_t character, std::wstring& out) {
   out.clear();
   if (!c.mem || !c.off.profile_configured || !nzl::plausible_ptr(character))
@@ -1857,34 +1859,34 @@ static bool weapon_id_from(Ctx& c, uint64_t character, std::wstring& out) {
            object_klass_name_is(*c.mem, object, c.off.il2cpp_class_name,
                                 "WeaponModel", &c.class_name_cache);
   };
-  uint64_t model = field(character, kWeaponModelOffset);
+  auto id_from_description = [&](uint64_t description) -> bool {
+    const uint64_t string_object = field(description, 0x10);
+    if (!string_object) return false;
+    const auto text = read_system_string(*c.mem, string_object, c.off, 40);
+    if (!text || !weapon_text_ok(*text)) return false;
+    out = *text;
+    return true;
+  };
+  uint64_t model = field(character, c.off.char_weapon);
   if (!is_weapon_model(model)) {
     const uint64_t animation = field(character, 0x130);
     model = animation ? field(animation, 0x38) : 0;
     if (!is_weapon_model(model)) {
       // WeaponModel is not there: fall back on the hands chain before giving up.
-      // It is four fixed hops, so it costs less than the string scan that used to
-      // run instead, and it is the same object the game replicates.
       const ItemChain chain = item_chain_of(c, character);
-      if (!chain.description) return false;
-      const uint64_t string_object = field(chain.description, 0x10);
-      if (!string_object) return false;
-      const auto text = read_system_string(*c.mem, string_object, c.off, 40);
-      if (!text || !weapon_text_ok(*text)) return false;
-      out = *text;
-      return true;
+      return chain.description && id_from_description(chain.description);
     }
   }
-  const uint64_t reference = field(model, 0x90);
-  if (!reference) return false;
-  const uint64_t description = field(reference, 0x18);
-  if (!description) return false;
-  const uint64_t string_object = field(description, 0x10);
-  if (!string_object) return false;
-  const auto text = read_system_string(*c.mem, string_object, c.off, 40);
-  if (!text || !weapon_text_ok(*text)) return false;
-  out = *text;
-  return true;
+  // +0x30 is the measured reference offset on build 148396544; +0x90 is kept as
+  // a legacy fallback for the pre-update layout, tried only when +0x30 yields no
+  // description so a future move back does not silence the label.
+  for (uint32_t ref_offset : {0x30u, 0x90u}) {
+    const uint64_t reference = field(model, ref_offset);
+    if (!reference) continue;
+    const uint64_t description = field(reference, 0x18);
+    if (description && id_from_description(description)) return true;
+  }
+  return false;
 }
 // One driver call for a whole object. The overlay used to issue one NaRead per
 // field, and that is what made the weapon scan cost ~90 ms per character: two
@@ -2021,32 +2023,31 @@ static void refresh_weapon_in_hands(Ctx& c, PlayerCache& cache) {
 // while the player sits in a vehicle, so the pointer test IS the seat test. The
 // car-radius guess that came before missed everybody in a moving car, which is
 // why "машины не игнорирует" survived several rounds.
-static constexpr uint32_t kInVehicleOffset = 0x1C8;
+// Round 27: InVehicleModel moved to +0x1D0 on build 148396544 (the SDK's +0x1C8
+// is now WeaponClickTickIndex, a PrimitiveModel`1, so the old pointer test landed
+// on the wrong child). The offset is discovery-driven via off.char_in_vehicle.
+static constexpr uint32_t kInVehicleOffset = 0x1D0;
 static void refresh_in_vehicle(Ctx& c, PlayerCache& cache) {
   if (!c.mem || !c.off.profile_configured) return;
+  const uint32_t offset = c.off.char_in_vehicle ? c.off.char_in_vehicle : kInVehicleOffset;
   for (auto& e : cache.entries) {
-    if (!nzl::plausible_ptr(e.character)) continue;
-    e.in_vehicle = false;
-    if (e.character > UINT64_MAX - kInVehicleOffset) continue;
-    const auto model = c.mem->ptr(e.character + kInVehicleOffset);
+    // refresh_core_stats already wrote the authoritative flag from
+    // CommonData.VehicleEntityId plus the public vehicle type, and it runs BEFORE
+    // this pass. The old code reset e.in_vehicle=false here every beat, erasing
+    // that answer - which is why the log showed veh=0 for a player the probe read
+    // as vehicle=8340. This pass must never clear the flag; it only confirms
+    // riding from the InVehicleModel child when the replicated data said on foot
+    // AND the model carries a small positive vehicle entity id.
+    if (e.in_vehicle) continue;
+    if (!nzl::plausible_ptr(e.character) || e.character > UINT64_MAX - offset) continue;
+    const auto model = c.mem->ptr(e.character + offset);
     if (!model || !nzl::plausible_ptr(*model)) continue;
     if (!object_klass_name_is(*c.mem, *model, c.off.il2cpp_class_name, "InVehicleModel",
                               &c.class_name_cache))
       continue;
-    // The class name proves nothing here: InVehicleModel is attached to every
-    // character in this build, so the pointer test marked all 25 players in the
-    // 2026-11-29 log as seated (veh=1), including the men walking down the
-    // middle of the road. What is only written while riding is the model's
-    // entity id at +0x10 (the vehicle entity; +0x20 is the vehicle type). Zero
-    // or negative means on foot.
     if (*model > UINT64_MAX - 0x10) continue;
     const auto vehicle = c.mem->i32(*model + 0x10);
-    if (!vehicle || *vehicle <= 0) continue;
-    // This used to set the flag. In the owner's log it set it for all 25 players
-    // at once, because the int at +0x10 is not always the entity id - so it is
-    // only allowed to leave the flag alone now. CommonData.VehicleEntityId plus a
-    // real vehicle type is the authority.
-    (void)vehicle;
+    if (vehicle && *vehicle > 0 && *vehicle <= 2000000) e.in_vehicle = true;
   }
 }
 
@@ -2104,67 +2105,31 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
   if (!c.mem || cache.entries.empty()) return;
   const size_t count = cache.entries.size();
 
-  // Round 1: character -> Data / Config.
-  std::vector<BatchField> level1;
-  level1.reserve(count * 2);
-  for (const auto& e : cache.entries) {
-    const bool ok = nzl::plausible_ptr(e.character);
-    level1.push_back({ok && e.character <= UINT64_MAX - kCharDataOffset
-                          ? e.character + kCharDataOffset
-                          : 0, 8});
-    level1.push_back({ok && e.character <= UINT64_MAX - kCharConfigOffset
-                          ? e.character + kCharConfigOffset
-                          : 0, 8});
-  }
-  const std::vector<uint64_t> l1 = batch_read_fields(c.pid, level1);
-
-  // Round 2: Data -> CommonData / PrivateData / PublicData.
-  std::vector<BatchField> level2;
-  level2.reserve(count * 3);
-  for (size_t i = 0; i < count; ++i) {
-    const uint64_t data = nzl::plausible_ptr(l1[i * 2]) ? l1[i * 2] : 0;
-    for (uint32_t offset : {kDataCommonOffset, kDataPrivateOffset, kDataPublicOffset})
-      level2.push_back({data && data <= UINT64_MAX - offset ? data + offset : 0, 8});
-  }
-  const std::vector<uint64_t> l2 = batch_read_fields(c.pid, level2);
-
-  // Round 3: the wrapper fields themselves, plus MaxHealth (a plain int here).
-  constexpr int kFields = 9;
-  std::vector<BatchField> level3;
-  level3.reserve(count * kFields);
-  for (size_t i = 0; i < count; ++i) {
-    const uint64_t common = nzl::plausible_ptr(l2[i * 3]) ? l2[i * 3] : 0;
-    const uint64_t priv = nzl::plausible_ptr(l2[i * 3 + 1]) ? l2[i * 3 + 1] : 0;
-    const uint64_t pub = nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
-    const uint64_t config = nzl::plausible_ptr(l1[i * 2 + 1]) ? l1[i * 2 + 1] : 0;
-    auto field = [&](uint64_t base, uint32_t offset, uint32_t size) {
-      level3.push_back({base && base <= UINT64_MAX - offset ? base + offset : 0, size});
-    };
-    field(common, kCommonRoleOffset, 8);
-    field(common, kCommonCrouchOffset, 8);
-    field(common, kCommonItemInHandsOffset, 8);
-    field(common, kCommonDeadOffset, 8);
-    field(common, kCommonVehicleIdOffset, 8);
-    field(priv, kPrivateHealthOffset, 8);
-    field(pub, kPublicArmorOffset, 8);
-    field(pub, kPublicShotWeaponOffset, 8);
-    field(config, kConfigMaxHealthOffset, 4);
-  }
-  const std::vector<uint64_t> l3 = batch_read_fields(c.pid, level3);
-
-  // Round 4: the value inside each wrapper (all but MaxHealth, which is a field).
-  std::vector<BatchField> level4;
-  level4.reserve(count * (kFields - 1));
-  for (size_t i = 0; i < count; ++i) {
-    for (int slot = 0; slot < kFields - 1; ++slot) {
-      const uint64_t wrapper =
-          nzl::plausible_ptr(l3[i * kFields + slot]) ? l3[i * kFields + slot] : 0;
-      level4.push_back({wrapper && wrapper <= UINT64_MAX - kPrimitiveValueOffset
-                            ? wrapper + kPrimitiveValueOffset
-                            : 0, 8});
-    }
-  }
-  const std::vector<uint64_t> l4 = batch_read_fields(c.pid, level4);
+  // Round 27: this pass now reads exactly the chain the owner's probe proved
+  // live ([esp] role/hands/shot/armor/vehicle all resolved with these offsets).
+  // The previous four-round batched version returned 0 for the role/item/shot
+  // wrappers on the updated build while the probe's direct reads succeeded on
+  // the same objects, so the values are read per character through the same
+  // pointer primitives the probe uses. Offsets come from the discovery-driven
+  // secondary slots (c.off.*), not hand-pinned constants.
+  auto ptr_at = [&](uint64_t base, uint32_t offset) -> uint64_t {
+    if (!nzl::plausible_ptr(base) || base > UINT64_MAX - offset) return 0;
+    const auto value = c.mem->ptr(base + offset);
+    return value && nzl::plausible_ptr(*value) ? *value : 0;
+  };
+  // A description field is a wrapper whose +0x18 is the description object.
+  auto description_of = [&](uint64_t base, uint32_t offset) -> uint64_t {
+    const uint64_t wrapper = ptr_at(base, offset);
+    if (!wrapper || wrapper > UINT64_MAX - kPrimitiveValueOffset) return 0;
+    return ptr_at(wrapper, kPrimitiveValueOffset);
+  };
+  // An inline number/bool lives in the wrapper's +0x18 itself.
+  auto inline_i32 = [&](uint64_t base, uint32_t offset) -> int32_t {
+    const uint64_t wrapper = ptr_at(base, offset);
+    if (!wrapper || wrapper > UINT64_MAX - kPrimitiveValueOffset) return -999;
+    const auto value = c.mem->i32(wrapper + kPrimitiveValueOffset);
+    return value ? *value : -999;
+  };
 
   // The local character, read here instead of through read_self_player(): that
   // helper is defined further down, and this pass only needs the pointer.
@@ -2180,64 +2145,51 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
   }
   for (size_t i = 0; i < count; ++i) {
     auto& e = cache.entries[i];
-    const uint64_t dead_wrapper = l3[i * kFields + 3];
-    const uint64_t crouch_wrapper = l3[i * kFields + 1];
-    const uint64_t armor_wrapper = l3[i * kFields + 6];
-    const uint64_t vehicle_wrapper = l3[i * kFields + 4];
-    const uint64_t public_data_for_vehicle =
-        nzl::plausible_ptr(l2[i * 3 + 2]) ? l2[i * 3 + 2] : 0;
-    const uint64_t health_wrapper = l3[i * kFields + 5];
-    if (dead_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 3] & 0xFF);
-      if (value <= 1) e.dead = value != 0;   // corpses stop being drawn as alive
-    }
-    if (crouch_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 1] & 0xFF);
-      if (value <= 1) e.crouching = value != 0;
-    }
-    if (armor_wrapper) {
-      const uint8_t value = static_cast<uint8_t>(l4[i * 8 + 6] & 0xFF);
-      if (value <= 1) e.armor = value != 0;  // HasArmor is replicated for everyone
-    }
-    if (vehicle_wrapper) {
-      // VehicleEntityId is replicated for every player, unlike the
-      // InVehicleModel child that needed a model walk. 0 = on foot.
-      const int32_t vehicle_id = static_cast<int32_t>(l4[i * 8 + 4] & 0xFFFFFFFFu);
-      // Non-zero is not enough: a primitive read that lands on a pointer gives a
-      // huge number, and that is how every player in the match ended up tagged
-      // CAR. An entity id is small and positive, and the public vehicle type has
-      // to be there as well before anything is printed.
+    if (!nzl::plausible_ptr(e.character)) continue;
+    const uint64_t data = ptr_at(e.character, c.off.char_data);
+    const uint64_t config = ptr_at(e.character, c.off.char_config);
+    const uint64_t common = ptr_at(data, c.off.data_common);
+    const uint64_t priv = ptr_at(data, c.off.data_private);
+    const uint64_t pub = ptr_at(data, c.off.data_public);
+    const int32_t dead_value = inline_i32(common, c.off.common_dead);
+    if (dead_value == 0 || dead_value == 1) e.dead = dead_value != 0;
+    const int32_t crouch_value = inline_i32(common, c.off.common_crouch);
+    if (crouch_value == 0 || crouch_value == 1) e.crouching = crouch_value != 0;
+    const int32_t armor_value = inline_i32(pub, c.off.public_armor);
+    if (armor_value == 0 || armor_value == 1) e.armor = armor_value != 0;
+    {
+      // VehicleEntityId is replicated for every player. 0/-1 = on foot. A
+      // non-zero id is only believed when the public vehicle type is there too,
+      // so a primitive read landing on a pointer cannot tag everyone CAR.
+      const int32_t vehicle_id = inline_i32(common, c.off.common_vehicle);
       bool in_vehicle = false;
-      if (vehicle_id > 0 && vehicle_id <= 2000000) {
-        if (public_data_for_vehicle && public_data_for_vehicle <= UINT64_MAX - 0x40) {
-          const auto type_wrapper = c.mem->ptr(public_data_for_vehicle + 0x40);
-          if (type_wrapper && nzl::plausible_ptr(*type_wrapper)) {
-            const auto type_description = c.mem->ptr(*type_wrapper + kPrimitiveValueOffset);
-            in_vehicle = type_description && nzl::plausible_ptr(*type_description) &&
-                         *type_description != 0;
-          }
+      if (vehicle_id > 0 && vehicle_id <= 2000000 && pub && pub <= UINT64_MAX - 0x40) {
+        const uint64_t type_wrapper = ptr_at(pub, 0x40);
+        if (type_wrapper) {
+          const uint64_t type_description = ptr_at(type_wrapper, kPrimitiveValueOffset);
+          in_vehicle = type_description != 0;
         }
       }
       e.in_vehicle = in_vehicle;
     }
-    {
-      const int32_t maxhp = static_cast<int32_t>(l3[i * kFields + 8] & 0xFFFFFFFFu);
-      if (l3[i * kFields + 8] && maxhp >= 1 && maxhp <= 100000)
-        e.maxhp = maxhp;
+    if (config && config <= UINT64_MAX - kConfigMaxHealthOffset) {
+      if (const auto maxhp = c.mem->i32(config + kConfigMaxHealthOffset);
+          maxhp && *maxhp >= 1 && *maxhp <= 100000)
+        e.maxhp = *maxhp;
     }
     // Health lives in PrivateData: the server sends it only for your own
     // character, so every other player would show a default. Only the local
     // body is allowed to write it - a confident "HP 100" on everybody else is
     // exactly the kind of lie this pass exists to remove.
-    if (health_wrapper && self_character && e.character == self_character) {
-      const int32_t hp = static_cast<int32_t>(l4[i * 8 + 5] & 0xFFFFFFFFu);
+    if (self_character && e.character == self_character) {
+      const int32_t hp = inline_i32(priv, kPrivateHealthOffset);
       if (hp >= 0 && hp <= 100000) e.hp = hp;
     }
     // Role: CommonData.Role -> wrapper.Value -> PlayerRoleDescription, whose id
     // string at +0x10 is "robber" / "cop" / "hubber". The name the game itself
     // uses, not a guess from free text, and the description is shared between
     // players so the string is read once per pointer.
-    const uint64_t role_description = l4[i * 8 + 0];
+    const uint64_t role_description = description_of(common, c.off.common_role);
     if (role_description) {
       e.role_desc = role_description;
       int32_t kind = -2;
@@ -2274,7 +2226,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     // Item in hands: CommonData.ItemInHands -> InventoryItemDescription+0x10,
     // the same id the loot labels use. Replicated for every player, so a
     // remote player's gun no longer depends on his WeaponModel being loaded.
-    const uint64_t item_description = l4[i * 8 + 2];
+    const uint64_t item_description = description_of(common, c.off.common_item);
     e.item_desc = item_description;
     std::wstring item_id;
     if (item_description) {
@@ -2305,7 +2257,7 @@ static void refresh_core_stats(Ctx& c, PlayerCache& cache) {
     // PublicData.ShotWeapon: the gun this player last fired. Unlike ItemInHands
     // it is replicated for everybody, so it is the reliable source for a remote
     // player - and the only one when his hands are empty in our snapshot.
-    const uint64_t shot_description = l4[i * 8 + 7];
+    const uint64_t shot_description = description_of(pub, c.off.public_shot_weapon);
     e.shot_desc = shot_description;
     std::wstring shot_id;
     if (shot_description) {
@@ -2581,6 +2533,13 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
   // The whole lobby, not only the bodies whose model the network replicated to
   // us: this is the same slot dictionary the game draws its own player list
   // from, eighteen names in a match where three characters exist in the world.
+  // Round 27: the full-server roster. SlotData no longer carries a nickname
+  // (+0x30 is ClanTagData, +0x38 EOSProductUserIdData - a 32-hex id, NOT a name),
+  // so a row is created for EVERY slot from its entity id, and the clan is read
+  // from +0x30. The displayed nickname is filled below from the replicated
+  // character model for the bodies the network sent us; a distant player the
+  // client has no model for stays #id (the game itself only replicates names for
+  // nearby players, so there is no client-side source for the rest).
   cache.lobby_slots.clear();
   for (const auto& entry : entries) {
     const uint64_t slot = entry.value;
@@ -2588,18 +2547,27 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
       continue;
     const auto data = c.mem->ptr(slot + c.off.character_slot_data);
     if (!data || !nzl::plausible_ptr(*data)) continue;
-    auto nickname_data = c.mem->ptr(*data + c.off.character_slot_nickname);
-    if (!nickname_data || !nzl::plausible_ptr(*nickname_data)) continue;
-    auto nickname = read_string_data(*c.mem, *nickname_data, c.off, &c.class_name_cache);
-    if (!nickname || nickname->empty()) continue;
     PlayerCache::LobbySlot row;
     row.id = entry.key;
-    row.nickname = std::move(*nickname);
-    // ClanTag sits directly behind Nickname in BattleCharacterSlotData (0x38).
-    if (*data <= UINT64_MAX - 0x38) {
-      const auto clan_data = c.mem->ptr(*data + 0x38);
+    // Some builds still keep a nickname wrapper here; read it only when the
+    // profile actually configured one (this build leaves it unset).
+    if (c.off.character_slot_nickname &&
+        *data <= UINT64_MAX - c.off.character_slot_nickname) {
+      const auto nickname_data = c.mem->ptr(*data + c.off.character_slot_nickname);
+      if (nickname_data && nzl::plausible_ptr(*nickname_data)) {
+        if (auto nickname = read_string_data(*c.mem, *nickname_data, c.off, &c.class_name_cache);
+            nickname && !nickname->empty())
+          row.nickname = std::move(*nickname);
+      }
+    }
+    // ClanTag is at +0x30 in build 148396544 (ClanTagData). The old +0x38 now
+    // holds the EOS product-user id, which is why every clan came out a 32-hex
+    // string; reading it as the clan also poisoned the teammate grouping.
+    if (*data <= UINT64_MAX - 0x30) {
+      const auto clan_data = c.mem->ptr(*data + 0x30);
       if (clan_data && nzl::plausible_ptr(*clan_data)) {
-        if (auto clan = read_string_data(*c.mem, *clan_data, c.off, &c.class_name_cache))
+        if (auto clan = read_string_data(*c.mem, *clan_data, c.off, &c.class_name_cache);
+            clan && clan->size() <= 8)
           row.clan = std::move(*clan);
       }
     }
@@ -2700,17 +2668,39 @@ static void refresh_player_nicknames(Ctx& c, PlayerCache& cache) {
       fail(NameStage::IdMismatch);
       continue;
     }
-    auto nickname_data = c.mem->ptr(*data + c.off.character_slot_nickname);
-    if (!nickname_data || !nzl::plausible_ptr(*nickname_data)) {
-      fail(NameStage::Nickname);
-      continue;
+    // Round 27: the name comes from the replicated character model, not the
+    // slot (SlotData has no nickname in build 148396544). BattleCharacterModel
+    // .Nickname (char+0x1C0, PrimitiveModel`1 -> StringData) is present for every
+    // replicated body; PublicData.Nickname (+0x50, NicknameData) is the fallback.
+    auto read_wrapper_string = [&](uint64_t base, uint32_t offset)
+        -> std::optional<std::wstring> {
+      if (!nzl::plausible_ptr(base) || base > UINT64_MAX - offset) return std::nullopt;
+      const auto wrapper = c.mem->ptr(base + offset);
+      if (!wrapper || !nzl::plausible_ptr(*wrapper)) return std::nullopt;
+      return read_string_data(*c.mem, *wrapper, c.off, &c.class_name_cache);
+    };
+    std::optional<std::wstring> nickname;
+    if (c.off.char_nickname)
+      nickname = read_wrapper_string(player.character, c.off.char_nickname);
+    if ((!nickname || nickname->empty()) && c.off.public_nickname) {
+      const auto data_ptr = c.mem->ptr(player.character + c.off.char_data);
+      if (data_ptr && nzl::plausible_ptr(*data_ptr)) {
+        const auto pub = c.mem->ptr(*data_ptr + c.off.data_public);
+        if (pub && nzl::plausible_ptr(*pub))
+          nickname = read_wrapper_string(*pub, c.off.public_nickname);
+      }
     }
-    auto nickname = read_string_data(*c.mem, *nickname_data, c.off,
-                                     &c.class_name_cache);
-    if (!nickname) { fail(NameStage::Nickname); continue; }
+    if (!nickname || nickname->empty()) { fail(NameStage::Nickname); continue; }
     player.nickname = std::move(*nickname);
     player.nick_source = 1;
     ++named;
+    // Carry the name into the roster row so the player list shows it too.
+    for (auto& row : cache.lobby_slots) {
+      if (row.id == player.id && row.nickname.empty()) {
+        row.nickname = player.nickname;
+        break;
+      }
+    }
   }
   // The same string on two different players is a shared model string, not a
   // nickname: the owner's screenshot showed three players all labelled "hubber"
@@ -3448,12 +3438,13 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
                                             int self_id, uint64_t self_addr) {
   std::vector<LobbyPlayer> out;
   out.reserve(cache.entries.size() + cache.lobby_slots.size());
-  // The slot dictionary is the only place a real nickname exists. A body whose
-  // name came from a model scan is either right or wrong with no way to tell,
-  // and one wrong name next to three right ones is exactly what "то показывает
-  // кто есть кто, то нет" looks like. So: a slot name always wins, a body with no
-  // slot match gets its scanned name cleared (the panel then shows #id), and a
-  // slot that a body already claimed is not appended twice.
+  // Round 27: the displayed nickname is the replicated character-model name
+  // (BattleCharacterModel.Nickname / PublicData.Nickname), authoritative for every
+  // body. SlotData no longer carries a nickname in build 148396544, so the slot
+  // roster only contributes the clan tag and the full-server list. A body with no
+  // slot match keeps its replicated name - the old "clear the scanned name" rule
+  // belonged to the unreliable model-scan path and no longer applies. A slot a
+  // body already claimed is not appended twice.
   auto lower = [](const std::wstring& text) {
     std::wstring out_text;
     out_text.reserve(text.size());
@@ -3485,22 +3476,28 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
     row.self = (self_addr && e.character == self_addr) ||
                (self_id >= 0 && e.id == self_id);
     row.friend_of_mine = is_friend(c, e.nickname, e.id) || cache.teammates.count(e.id) != 0;
+    const PlayerCache::LobbySlot* matched = nullptr;
     if (!cache.lobby_slots.empty()) {
       const auto by_id = slot_by_id.find(e.id);
       if (by_id != slot_by_id.end()) {
-        row.nickname = by_id->second->nickname;
+        matched = by_id->second;
         claimed.insert(e.id);
       } else if (!e.nickname.empty()) {
         const auto by_name = slot_by_name.find(lower(e.nickname));
         if (by_name != slot_by_name.end()) {
-          row.nickname = by_name->second->nickname;
+          matched = by_name->second;
           row.id = by_name->second->id;
           claimed.insert(by_name->second->id);
-        } else {
-          // Nothing in the lobby carries this string: it came from a model scan.
-          row.nickname.clear();
         }
       }
+    }
+    if (matched) {
+      // Keep the replicated name; only fall back to the slot copy when the body
+      // has none yet, then prepend the clan tag once.
+      if (row.nickname.empty()) row.nickname = matched->nickname;
+      if (!matched->clan.empty() && matched->clan.size() <= 8 &&
+          row.nickname.find(matched->clan) == std::wstring::npos)
+        row.nickname = L"[" + matched->clan + L"] " + row.nickname;
     }
     for (const auto& snap : players) {
       if (snap.addr != e.character) continue;
@@ -3517,7 +3514,7 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
       if (row.id != slot.id) continue;
       present = true;
       if (row.nickname.empty()) row.nickname = slot.nickname;
-      if (!slot.clan.empty() && slot.clan.size() <= 6 &&
+      if (!slot.clan.empty() && slot.clan.size() <= 8 &&
           row.nickname.find(slot.clan) == std::wstring::npos)
         row.nickname = L"[" + slot.clan + L"] " + row.nickname;
       break;
@@ -3525,8 +3522,9 @@ static std::vector<LobbyPlayer> build_lobby(const Ctx& c, const PlayerCache& cac
     if (present) continue;
     LobbyPlayer row;
     row.id = slot.id;
-    row.nickname = slot.clan.empty() ? slot.nickname
-                                     : L"[" + slot.clan + L"] " + slot.nickname;
+    row.nickname = (slot.clan.empty() || slot.clan.size() > 8)
+                       ? slot.nickname
+                       : L"[" + slot.clan + L"] " + slot.nickname;
     row.self = self_id >= 0 && slot.id == self_id;
     row.friend_of_mine = is_friend(c, slot.nickname, slot.id) ||
                          cache.teammates.count(slot.id) != 0;
@@ -3614,6 +3612,17 @@ static uint64_t loot_item_description(Ctx& c, uint64_t object) {
            object_klass_name_is(*c.mem, address, c.off.il2cpp_class_name,
                                 "InventoryItemDescription");
   };
+  // Round 27: the model's Description slot moved to +0x20 on build 148396544
+  // (owner probe [loot]: RandomLootObjectModel+0x20 -> RandomLootObjectDescription).
+  // It is tried first, discovery-driven via off.loot_description, and accepted
+  // only when it really is an InventoryItemDescription - LootNodeModel keeps its
+  // item at +0x68 (id "lockpick_1"), which the loop below still resolves. The
+  // pre-update offsets stay as fallbacks for a build that moves the slot back.
+  const uint32_t desc_offset = c.off.loot_description ? c.off.loot_description : 0x20;
+  if (object <= UINT64_MAX - desc_offset) {
+    const uint64_t candidate = ptr(object + desc_offset);
+    if (is_item(candidate)) return candidate;
+  }
   for (uint32_t field : {0x68u, 0x128u, 0xA8u}) {
     if (object > UINT64_MAX - field) continue;
     const uint64_t candidate = ptr(object + field);
@@ -3628,21 +3637,46 @@ static uint64_t loot_item_description(Ctx& c, uint64_t object) {
   }
   return 0;
 }
+// Round 27: a readable item label instead of the raw uppercased id. The game's
+// ids are lower snake_case with a numeric variant tail ("lockpick_1",
+// "metal_detector_1", "cupboard_small_interactive_2"). The owner called the old
+// "LOCKPICK 1" / "CUPBOARD SMALL INTERACTIVE" labels unrealistic, so the variant
+// tail is dropped, underscores become spaces and each word is title-cased:
+// "lockpick_1" -> "Lockpick", "metal_detector_1" -> "Metal Detector". A long id
+// is cut on a word boundary so it never ends mid-word.
+static void format_loot_id(const std::wstring& text, char (&out)[20]) {
+  std::wstring id = text;
+  // Drop a trailing "_<digits>" variant segment (but keep ids like "dp9_m1").
+  const size_t last_us = id.rfind(L'_');
+  if (last_us != std::wstring::npos && last_us + 1 < id.size()) {
+    bool digits = true;
+    for (size_t i = last_us + 1; i < id.size(); ++i)
+      if (id[i] < L'0' || id[i] > L'9') { digits = false; break; }
+    if (digits) id.erase(last_us);
+  }
+  size_t written = 0;
+  bool word_start = true;
+  for (wchar_t ch : id) {
+    if (written + 1 >= sizeof(out)) break;
+    if (ch == L'_') { out[written++] = ' '; word_start = true; continue; }
+    wchar_t mapped = ch;
+    if (word_start && ch >= L'a' && ch <= L'z') mapped = static_cast<wchar_t>(ch - L'a' + L'A');
+    else if (!word_start && ch >= L'A' && ch <= L'Z') mapped = static_cast<wchar_t>(ch - L'A' + L'a');
+    word_start = false;
+    out[written++] = static_cast<char>(mapped < 128 ? mapped : '?');
+  }
+  out[written] = '\0';
+  if (written >= sizeof(out) - 1) {
+    int cut = -1;
+    for (int i = static_cast<int>(written) - 1; i > 0; --i)
+      if (out[i] == ' ') { cut = i; break; }
+    if (cut > 0) out[cut] = '\0';
+  }
+}
 static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
   out[0] = '\0';
   if (!c.mem || !nzl::plausible_ptr(object)) return;
-  auto take = [&](const std::wstring& text) {
-    size_t written = 0;
-    for (wchar_t ch : text) {
-      if (written + 1 >= sizeof(out)) break;
-      if (ch == L'_') { out[written++] = ' '; continue; }
-      const wchar_t upper = (ch >= L'a' && ch <= L'z')
-                                ? static_cast<wchar_t>(ch - L'a' + L'A')
-                                : ch;
-      out[written++] = static_cast<char>(upper < 128 ? upper : '?');
-    }
-    out[written] = '\0';
-  };
+  auto take = [&](const std::wstring& text) { format_loot_id(text, out); };
   // Fast path: the verified chain. One description read and one string read.
   const uint64_t description = loot_item_description(c, object);
   if (description && description <= UINT64_MAX - 0x10) {
@@ -3650,25 +3684,7 @@ static void loot_name_from(Ctx& c, uint64_t object, char (&out)[20]) {
     if (id) {
       if (const auto text = read_system_string(*c.mem, *id, c.off, 40);
           text && loot_id_ok(*text)) {
-        // Underscores become spaces and the label is cut on a word boundary:
-        // "cupboard_small_interactive_2" -> "CUPBOARD SMALL".
-        size_t written = 0;
-        for (wchar_t ch : *text) {
-          const wchar_t upper =
-              (ch >= L'a' && ch <= L'z') ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
-          const char plain = upper == L'_' ? ' ' : (upper < 128 ? static_cast<char>(upper) : '?');
-          if (written + 1 >= sizeof(out)) break;
-          out[written++] = plain;
-        }
-        out[written] = '\0';
-        // Cut at the last space that still fits, so a long id does not end in
-        // the middle of a word.
-        if (written >= sizeof(out) - 1) {
-          int cut = -1;
-          for (int i = static_cast<int>(written) - 1; i > 0; --i)
-            if (out[i] == ' ') { cut = i; break; }
-          if (cut > 0) out[cut] = '\0';
-        }
+        format_loot_id(*text, out);
         if (out[0]) return;
       }
     }
@@ -3943,14 +3959,25 @@ static void loot_label_from(Ctx& c, uint64_t object, char (&out)[20]) {
   if (object <= UINT64_MAX - 0x20) {
     const auto holder = c.mem->ptr(object + 0x20);
     if (holder && nzl::plausible_ptr(*holder) && *holder <= UINT64_MAX - 0x10) {
-      const auto value = c.mem->ptr(*holder + 0x10);
-      if (value && nzl::plausible_ptr(*value)) {
-        const auto text = read_system_string(*c.mem, *value, c.off);
-        if (text && text->size() > 0 && text->size() < 5) {
-          bool digits = true;
-          for (wchar_t ch : *text)
-            if (ch < L'0' || ch > L'9') { digits = false; break; }
-          if (digits) narrow_text(*text, count, sizeof(count));
+      // Round 27: in build 148396544 the +0x20 slot is the object's Description
+      // (RandomLootObjectDescription), whose +0x10 string is a spawn-node id like
+      // "13" - not an item count. Reading it as a count produced bogus "x13"
+      // labels on ground loot. Only treat +0x20 -> +0x10 as a count when the
+      // holder is a plain primitive, never a *Description object.
+      const auto holder_klass = read_klass_name(*c.mem, *holder, c.off.il2cpp_class_name);
+      const bool is_description =
+          holder_klass && holder_klass->size() >= 11 &&
+          holder_klass->compare(holder_klass->size() - 11, 11, "Description") == 0;
+      if (!is_description) {
+        const auto value = c.mem->ptr(*holder + 0x10);
+        if (value && nzl::plausible_ptr(*value)) {
+          const auto text = read_system_string(*c.mem, *value, c.off);
+          if (text && text->size() > 0 && text->size() < 5) {
+            bool digits = true;
+            for (wchar_t ch : *text)
+              if (ch < L'0' || ch > L'9') { digits = false; break; }
+            if (digits) narrow_text(*text, count, sizeof(count));
+          }
         }
       }
     }
@@ -4263,10 +4290,11 @@ static std::vector<CarEnt> snapshot_cars(Ctx& c, const nzl::Vec3f& local) {
   // the 250 ms refresh - cheap next to the dictionary walk that found them.
   std::vector<std::string> names(count);
   if (!objects.empty()) {
+    const uint32_t car_desc_offset = c.off.car_description ? c.off.car_description : 0x78;
     for (size_t i = 0; i < count; ++i) {
       const uint64_t object = objects[i];
-      if (!nzl::plausible_ptr(object) || object > UINT64_MAX - 0x78) continue;
-      const auto description = c.mem->ptr(object + 0x78);
+      if (!nzl::plausible_ptr(object) || object > UINT64_MAX - car_desc_offset) continue;
+      const auto description = c.mem->ptr(object + car_desc_offset);
       if (!description || !nzl::plausible_ptr(*description) ||
           *description > UINT64_MAX - 0x10)
         continue;
@@ -7418,6 +7446,17 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
 
   std::vector<std::string> wanted;
   for (const auto& slot : profile.type_info) wanted.emplace_back(slot.class_name);
+  // Round 27: the secondary chains (role/weapon/armor/nickname/vehicle on the
+  // character data classes, car and loot descriptions) are re-anchored from the
+  // live field table too, so a game update that moves them does not silence the
+  // feature. These classes are appended after the seven primary slots: the
+  // klass[7] mapping below only consumes the first seven, the rest are found so
+  // their fields land in report.fields for apply_discovered_secondary().
+  static const char* const kSecondaryClasses[] = {
+      "BattleCharacterData", "BattleCharacterCommonData", "BattleCharacterPublicData",
+      "BattleCharacterPrivateData", "CarModel", "VehicleTransformModel",
+      "RandomLootObjectModel", "ClientCharacterSlotsModel", "BattleCharacterSlotData"};
+  for (const char* name : kSecondaryClasses) wanted.emplace_back(name);
   const std::vector<std::pair<std::string, uint64_t>> registrations = {
       {"metareg", nzl::discover::kMetaRegRva},
       {"codereg", nzl::discover::kCodeGenRva}};
@@ -7621,6 +7660,83 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
   }
   discovered = report;
   return hits;
+}
+
+// Round 27: re-anchor the secondary chains from the live IL2CPP field table.
+// BattleCharacterModel is one of the seven primary classes, so its children
+// (Nickname, HasArmor, Role, InVehicleModel, Weapon, ItemInHandsModel, Velocity,
+// CrouchModel, Data, Config) are already in report.fields; the data classes, car
+// and loot were appended to the wanted list so their fields are here too. Each
+// offset is taken from the field whose declared name matches, exactly the way
+// the primary chain is retuned - a game update that moves a field is followed
+// automatically instead of leaving the feature on a stale hand-pinned constant.
+// A field that is not found keeps the measured profile fallback, and every
+// change is logged so one run shows what was re-anchored.
+static void apply_discovered_secondary(nzl::Offsets& off,
+                                       const nzl::discover::Report& report) {
+  if (report.fields.empty()) return;
+  auto norm = [](std::string name) {
+    if (name.size() >= 2 && name[0] == '<') {
+      const size_t close = name.find('>');
+      if (close != std::string::npos && close > 1) name = name.substr(1, close - 1);
+    }
+    if (!name.empty() && name[0] == '_') name.erase(0, 1);
+    for (char& ch : name)
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return name;
+  };
+  auto find = [&](const char* owner, const char* field) -> uint32_t {
+    const std::string wanted = norm(field);
+    // Indexed walk with an explicit element type: the member lint resolves a
+    // range-for over any "...fields" to the local std::vector<BatchField>, which
+    // would flag FieldHit's real members. FieldHit lives in the discover header.
+    for (size_t i = 0; i < report.fields.size(); ++i) {
+      const nzl::discover::FieldHit& fh = report.fields[i];
+      if (fh.owner != owner) continue;
+      if (norm(fh.name) == wanted) return fh.offset;
+    }
+    return 0;
+  };
+  size_t applied = 0;
+  auto take = [&](uint32_t& slot, const char* owner, const char* field,
+                  const char* label) {
+    const uint32_t value = find(owner, field);
+    if (!value || value == slot) return;
+    log_line("[patch2] %s = 0x%X (%s.%s, was 0x%X)\n", label,
+             static_cast<unsigned>(value), owner, field, static_cast<unsigned>(slot));
+    slot = value;
+    ++applied;
+  };
+  // Character children: declared on BattleCharacterModel.
+  take(off.char_data, "BattleCharacterModel", "Data", "char_data");
+  take(off.char_config, "BattleCharacterModel", "Config", "char_config");
+  take(off.char_nickname, "BattleCharacterModel", "Nickname", "char_nickname");
+  take(off.char_has_armor, "BattleCharacterModel", "HasArmor", "char_has_armor");
+  take(off.char_role_model, "BattleCharacterModel", "Role", "char_role_model");
+  take(off.char_in_vehicle, "BattleCharacterModel", "InVehicleModel", "char_in_vehicle");
+  take(off.char_weapon, "BattleCharacterModel", "Weapon", "char_weapon");
+  take(off.char_item_in_hands, "BattleCharacterModel", "ItemInHandsModel", "char_item_in_hands");
+  take(off.char_velocity, "BattleCharacterModel", "Velocity", "char_velocity");
+  take(off.char_crouch, "BattleCharacterModel", "CrouchModel", "char_crouch");
+  // BattleCharacterData -> Common/Private/Public.
+  take(off.data_common, "BattleCharacterData", "CommonData", "data_common");
+  take(off.data_private, "BattleCharacterData", "PrivateData", "data_private");
+  take(off.data_public, "BattleCharacterData", "PublicData", "data_public");
+  // CommonData fields. The C# names are matched without the leading underscore.
+  take(off.common_role, "BattleCharacterCommonData", "Role", "common_role");
+  take(off.common_item, "BattleCharacterCommonData", "ItemInHands", "common_item");
+  take(off.common_dead, "BattleCharacterCommonData", "IsDead", "common_dead");
+  take(off.common_vehicle, "BattleCharacterCommonData", "VehicleEntityId", "common_vehicle");
+  take(off.common_crouch, "BattleCharacterCommonData", "Crouch", "common_crouch");
+  // PublicData fields.
+  take(off.public_armor, "BattleCharacterPublicData", "HasArmor", "public_armor");
+  take(off.public_shot_weapon, "BattleCharacterPublicData", "ShotWeapon", "public_shot_weapon");
+  take(off.public_nickname, "BattleCharacterPublicData", "Nickname", "public_nickname");
+  // Car and loot descriptions.
+  take(off.car_description, "CarModel", "CarDescription", "car_description");
+  take(off.loot_description, "RandomLootObjectModel", "Description", "loot_description");
+  if (applied)
+    log_line("[patch2] %zu secondary offsets re-anchored from the running game\n", applied);
 }
 
 /* `image_confirmed` (may be null) is set to 1 only when the IL2CPP anchor
@@ -8490,7 +8606,16 @@ static void esp_worker(Ctx* ui) {
   // Velocity per target: the ESP reads positions 60 times a second, so a
   // two-sample difference is enough to lead a sprinting player. Tracked by id in
   // a fixed table because the roster is small and this runs every frame.
-  struct TrackEnt { int id = 0; nzl::Vec3f pos{}; ULONGLONG t = 0; };
+  // Round 27: the tracker also carries a smoothed velocity and the time it was
+  // last measured, so the aim lead survives a single missed/slow frame instead
+  // of dropping to zero (the owner's "aim is late when the man is moving").
+  struct TrackEnt {
+    int id = 0;
+    nzl::Vec3f pos{};
+    ULONGLONG t = 0;
+    nzl::Vec3f vel{};
+    ULONGLONG vel_t = 0;
+  };
   TrackEnt tracks[96]{};
   auto track_of = [&](int id) -> TrackEnt& {
     for (auto& t : tracks) if (t.id == id && t.id != 0) return t;
@@ -8768,6 +8893,10 @@ static void esp_worker(Ctx* ui) {
             set_runtime(ui, pid, false, "Classes discovered by name - continuing", true);
             log_line("[discover] %zu of %zu classes; continuing with the found slots\n",
                      found, profile.type_info.size());
+            // Re-anchor the secondary chains (role/weapon/armor/nickname/vehicle,
+            // car/loot descriptions) from the same live field table, so the game
+            // update that moved them does not leave the features on stale offsets.
+            apply_discovered_secondary(off, g_discovered);
             classes_from_discovery = true;
             chain_tuned = false;
             continue;
@@ -9556,11 +9685,31 @@ static void esp_worker(Ctx* ui) {
               const float speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
               // 40 m/s, not 14: a car is faster than a sprint, and dropping its
               // velocity is what made the aim trail a moving car.
-              if (speed > 0.05f && speed < 40.0f) e.vel = v;
+              if (speed > 0.05f && speed < 40.0f) {
+                // Light smoothing: the first sample seeds the velocity at once
+                // (fast startup), later samples blend so a single noisy frame
+                // does not whip the lead around. A genuinely stopped or
+                // teleported body clears it so the aim does not overshoot.
+                if (tr.vel_t && now - tr.vel_t < 400) {
+                  constexpr float a = 0.5f;
+                  tr.vel = {tr.vel.x * (1.0f - a) + v.x * a,
+                            tr.vel.y * (1.0f - a) + v.y * a,
+                            tr.vel.z * (1.0f - a) + v.z * a};
+                } else {
+                  tr.vel = v;
+                }
+                tr.vel_t = now;
+              } else {
+                tr.vel = {};
+                tr.vel_t = now;
+              }
             }
           }
           tr.pos = p.pos;
           tr.t = now;
+          // Carry the measured velocity forward for a short grace window so one
+          // missed frame keeps the lead instead of snapping the reticle back.
+          if (tr.vel_t && now - tr.vel_t < 200) e.vel = tr.vel;
         }
         for (const auto& cached : player_cache.entries) {
           if (cached.character != p.addr) continue;
@@ -9649,10 +9798,13 @@ static void esp_worker(Ctx* ui) {
             for (int part = 0; part < kAimPartCount; ++part) {
               nzl::Vec3f world{};
               if (!body || !rig_point(body->rig_part[part], world)) continue;
-              // The head joint is the base of the skull, not its centre: a lift of
-              // six centimetres puts the reticle inside the head instead of under
-              // the chin.
-              if (part == kPartHead) world.y += 0.06f;
+              // Round 27: the owner's live report says the old +0.06 m lift put the
+              // reticle on the skull tip / hair ("aim jumps up"). The head joint in
+              // this rig already sits near the top of the skull, not at the neck
+              // pivot the old comment assumed, so the lift is reduced to +0.02 m -
+              // enough to centre on the head, not crown it. Tunable; verified only
+              // by compilation here, the owner confirms the hit point in a match.
+              if (part == kPartHead) world.y += 0.02f;
               e.part_world[part] = world;
               float sx = 0, sy = 0, depth = 0;
               if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
@@ -10033,7 +10185,15 @@ static void esp_worker(Ctx* ui) {
           float depth = 0;
           const bool car_ok = nzl::world_to_screen_loose(view, car.pos, car.sx, car.sy, depth);
           car.behind = !car_ok;
-          car.on = car.dist <= work.loot_range_m;
+          // Round 27: world_to_screen_loose intentionally keeps off-screen points
+          // (player boxes need feet/head outside the frame), but a car marker has
+          // a single anchor: an item 90 deg to the side projects to x=4083 and was
+          // drawn far outside the window. Cull anything whose anchor is not on the
+          // screen, with a small margin so edge markers and their label survive.
+          const bool car_on_screen =
+              car_ok && car.sx >= -24.0f && car.sx <= view.width + 24.0f &&
+              car.sy >= -24.0f && car.sy <= view.height + 24.0f;
+          car.on = car.dist <= work.loot_range_m && car_on_screen;
         }
       } else { work.cars.clear(); last_car_refresh = 0; }
       if (work.show_loot) {
@@ -10117,7 +10277,13 @@ static void esp_worker(Ctx* ui) {
           float depth = 0;
           const bool loot_ok = nzl::world_to_screen_loose(view, loot.pos, loot.sx, loot.sy, depth);
           loot.behind = !loot_ok;
-          loot.on = loot.dist <= work.loot_range_m;
+          // Same on-screen cull as cars: a ground item off to the side projects
+          // far outside the frame and must not be drawn (or counted against the
+          // 64-marker cap) just because it is within range.
+          const bool loot_on_screen =
+              loot_ok && loot.sx >= -24.0f && loot.sx <= view.width + 24.0f &&
+              loot.sy >= -24.0f && loot.sy <= view.height + 24.0f;
+          loot.on = loot.dist <= work.loot_range_m && loot_on_screen;
         }
       } else { work.loot.clear(); last_loot_refresh = 0; }
       if (work.show_npcs) {

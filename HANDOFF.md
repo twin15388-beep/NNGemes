@@ -5972,3 +5972,93 @@ git merge origin/arena/ea8ec45b-nngemes   # подтянет 1f68749 (r26)
 Dropbox подключён к сессии: после `report` файл `nzl_report_*.txt` читается
 ассистентом прямо из корня Dropbox — вставлять лог в чат больше не обязательно.
 Ключевые строки для разбора: `[freecam]`, `[aim]`, `[box]`, `[weapon]`, `[NZL r26]`.
+
+---
+
+## Round 27 — игра обновилась (GameAssembly 148396544), цепочки пересобраны по живому пробнику
+
+**Что случилось.** Хозяин прислал 12 жалоб + `nzl_probe.txt` (39981 строк) и
+`nzl_overlay.txt`. Пробник показал: игра обновилась, fingerprint не совпал (терпимо),
+кэш HIT устарел, discovery перепривязал только первичную цепочку (7 классов / 372
+поля). Из-за этого часть полей уехала, и оверлей читал мусор там, где пробник на тех
+же объектах читал правду. Ключевое сравнение сессии: пробник `[esp]` id=8311 →
+role "citizen", vehicle=8340, hp/max=100/100; оверлей в той же сессии → role=-2 (""),
+veh=0, `[lobby] slots=1 rows=7 named=1`, `[perf] core=0`. То есть offsets семантически
+те же, но оверлей брал не те поля / не тем путём.
+
+**Корневые причины, закрепленные пробником (build 148396544, sha 66b144c2, metadata v39):**
+- `Role` уехал 0x208→**0x210** (0x208 теперь `IsBackgroundReload`, bool → role=-2).
+- `InVehicleModel` 0x1C8→**0x1D0** (0x1C8 теперь `WeaponClickTickIndex`). Плюс
+  `refresh_in_vehicle` шёл ПОСЛЕ `refresh_core_stats` и каждый такт сбрасывал флаг →
+  veh=0 при живом vehicle=8340. Теперь флаг не сбрасывается, только подтверждается.
+- Словарь слотов 0x18→**0x10** (0x18 — другой, пустой словарь; 0x10 — count=25).
+- `SlotData` больше не несёт ник: +0x30 = `ClanTagData`, +0x38 = EOS 32-hex. Клан
+  читается с **+0x30** (≤8 символов), ростер строится по одной строке на слот.
+- Ник берётся с реплицированной модели: `BattleCharacterModel.Nickname` **char+0x1C0**
+  (PrimitiveModel`1 → StringData), фолбэк `PublicData.Nickname` **+0x50**. Это есть у
+  каждого реплицированного тела; `build_lobby` больше НЕ стирает имя при отсутствии
+  слот-совпадения (старое правило «стереть скан-имя» относилось к ненадёжному скану).
+- `WeaponModel` ссылка 0x90→**0x30** (0x90 — legacy фолбэк) → пустые ярлыки оружия.
+- `CarModel` позиция 0x28→**0x38** ([deep2] 196.06/10.93/249.04 — уличное место);
+  0x28 после апдейта читает 0.0 → машин не было. `cars_profile_supported` = true.
+- Core-stats: четырёхраундовый батч заменён прямыми per-character чтениями как в
+  пробнике (`ptr_at`/`description_of`/`inline_i32`, все offsets из `c.off.*`). Батч не
+  переполнялся (лимит 64/65536), но один невалидный item обнулял весь chunk → core=0.
+
+**Что сделано (код):**
+1. `game_profile.h`: новый `SecondaryOffsets` (23 поля, evidence=OwnerFingerprint),
+   `GameProfile.secondary`, инициализатор `p.secondary`; role 0x210, car_position 0x38,
+   slot dict 0x10, slot nickname намеренно unset.
+2. `chain.h`: 23 secondary `uint32_t` в `Offsets` + маппинг в ctor;
+   `nickname_offsets_configured` больше не требует slot-nickname.
+3. `overlay_windows.cpp`:
+   - discovery `wanted` += 9 secondary-классов; новая `apply_discovered_secondary()`
+     перепривязывает 23 offsets из живой таблицы полей (`[patch2]` в логе), вызов в
+     ветке `if (found)`. Обновление игры теперь не оставляет фичи на устаревших константах.
+   - `refresh_core_stats` переписан на прямые чтения (role/hands/shot/armor/vehicle/hp).
+   - `weapon_id_from` (ref 0x30→0x90), `item_chain_of` (char_item_in_hands),
+     `refresh_in_vehicle` (0x1D0, не сбрасывает).
+   - ростер: строка на слот, клан +0x30; ник из реплицированной модели в per-player
+     цикле; `build_lobby` хранит реплицированное имя, клан-тег для matched, не стирает.
+   - лут: `format_loot_id` — реалистичные имена («lockpick_1»→«Lockpick»,
+     «metal_detector_1»→«Metal Detector», хвост `_N` отбрасывается, title-case);
+     bogus «x13» больше не строится (+0x20 — Description, а не счётчик);
+     `loot_item_description` пробует +0x20 первым (discovery-driven, гейт по классу).
+   - лут/машины: screen-bounds cull (якорь за экраном → `on=false`, не рисуется и не
+     ест лимит 64 маркеров); раньше x=4083 рисовался за окном.
+   - аим: head lift +0.06→**+0.02** (хозяин: +0.06 бил в макушку/«прицел прыгает вверх»).
+   - velocity: трекер несёт сглаженную скорость + grace-window 200 мс — лид переживает
+     один пропущенный кадр («аим опаздывает на движущемся»), первый сэмпл сидит сразу.
+     Прямой offset вектора скорости НЕ угадывался: пробник стоячего игрока дал одни нули.
+4. `nzl_version.h`: r26→**r27** (правило: поднимать каждый раунд с изменением поведения).
+5. `test_profile.cpp`: две устаревшие проверки обновлены под R27 + новые guards на
+   secondary offsets (ник/клан/role/vehicle/weapon/velocity/data-children/car-loot desc).
+6. Удалён мусорный 0-байтный файл `orld_to_screen_loose(...` (случайный артефакт команды).
+
+**Проверено здесь (все exit 0):**
+- `tools/check_overlay_compile.sh` → OVERLAY_COMPILE_OK (overlay, probe, studio, driver memory, client).
+- `tools/check_msvc_like.sh` → MSVC_LIKE_OK (19 TUs; VLA/shadow как ошибки).
+- `check_overlay_members.py` → OVERLAY_MEMBERS_OK (42 structs, 454 members, 0 suspicious).
+- `check_overlay_options.py` → OVERLAY_OPTIONS_OK (55 строк).
+- `check_overlay_scopes.py` → OVERLAY_SCOPES_OK.
+- cmake (g++ 20) + ctest → **9/9** (profile tests обновлены и зелёные).
+
+**Не проверено в игре.** Windows/игры в песочнице нет. Аим/бокс/лут/машины/ники —
+логические правки, скомпилированы, но в матче не прогнаны. Head lift +0.02 и
+velocity-grace калибруются хозяином в матче. Прямой вектор скорости (char+0xB8
+CharacterVelocityModel) не внедрён — нет живого ненулевого образца; если хозяин
+пришлёт пробник движущегося игрока/машины с ненулевыми float, можно будет привязать
+точный offset и убрать frame-differencing совсем.
+
+**Следующий шаг Хозяина (PowerShell в `D:\NZL Rob run v2`):**
+```powershell
+git fetch origin
+git merge origin/arena/ea8ec45b-nngemes   # подтянет r27
+.\NZL.bat build
+.\NZL.bat play                            # в матче: ники, клан, роль, оружие, лут, машины, аим
+.\NZL.bat probe                           # [esp]/[slots]/[field] в матче
+.\NZL.bat report -Zip -CopyToDropbox      # отчёт в Dropbox
+```
+Ключевые строки для разбора: `[patch2]` (что перепривязано), `[names]`, `[core]`,
+`[lobby]`, `[loot]`, `[aim]`, `[NZL r27]`. Если снова role=-2 / veh=0 / пустые ники —
+смотреть `[patch2]`: какие secondary offsets нашлись в живой таблице, какие нет.

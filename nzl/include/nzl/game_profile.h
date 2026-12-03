@@ -190,6 +190,40 @@ struct OptionalFeatureOffsets {
   bool cars_profile_supported = false;
 };
 
+// Round 27 secondary chains. The 2026-12-04 game update (GameAssembly 148396544,
+// sha 66b144c2) moved every character/world child field while the primary chain
+// was re-anchored by discovery; these are the measured replacements from the
+// owner's live probe ([field] IL2CPP table + [esp]/[deep]/[slots] dumps). The
+// character-level ones are re-read from the live field table at attach
+// (apply_discovered_secondary in the overlay), so a future update that moves
+// them again does not silence the feature - the value here is the fallback and
+// the evidence record, not a hand-pinned constant the reader trusts forever.
+struct SecondaryOffsets {
+  OffsetValue char_data{};            // BattleCharacterModel.Data
+  OffsetValue char_config{};          // BattleCharacterModel.Config
+  OffsetValue char_nickname{};        // BattleCharacterModel.Nickname (PrimitiveModel`1)
+  OffsetValue char_has_armor{};       // BattleCharacterModel.HasArmor
+  OffsetValue char_role_model{};      // BattleCharacterModel.Role
+  OffsetValue char_in_vehicle{};      // BattleCharacterModel.InVehicleModel
+  OffsetValue char_weapon{};          // BattleCharacterModel.Weapon (WeaponModel)
+  OffsetValue char_item_in_hands{};   // BattleCharacterModel.ItemInHandsModel
+  OffsetValue char_velocity{};        // BattleCharacterModel.Velocity
+  OffsetValue char_crouch{};          // BattleCharacterModel.CrouchModel
+  OffsetValue data_common{};          // BattleCharacterData.CommonData
+  OffsetValue data_private{};         // BattleCharacterData.PrivateData
+  OffsetValue data_public{};          // BattleCharacterData.PublicData
+  OffsetValue common_role{};          // CommonData.Role (ReferenceData`1)
+  OffsetValue common_item{};          // CommonData.ItemInHands (ReferenceData`1)
+  OffsetValue common_dead{};          // CommonData.IsDead (BoolData)
+  OffsetValue common_vehicle{};       // CommonData.VehicleEntityId (BattleEntityIdData)
+  OffsetValue common_crouch{};        // CommonData.Crouch (BoolData)
+  OffsetValue public_armor{};         // PublicData.HasArmor (BoolData)
+  OffsetValue public_shot_weapon{};   // PublicData.ShotWeapon (ReferenceData`1)
+  OffsetValue public_nickname{};      // PublicData.Nickname (NicknameData)
+  OffsetValue car_description{};      // CarModel.CarDescription
+  OffsetValue loot_description{};     // RandomLootObjectModel.Description
+};
+
 struct GameProfile {
   BuildFingerprint fingerprint{};
   std::array<TypeInfoSlot, 7> type_info{};
@@ -200,6 +234,7 @@ struct GameProfile {
   NicknameOffsets nickname{};
   CameraOffsets camera{};
   OptionalFeatureOffsets optional_features{};
+  SecondaryOffsets secondary{};
   float head_height_m = 1.80f;
   float aim_head_height_m = 1.75f;
   float aim_chest_height_m = 1.30f;
@@ -295,11 +330,17 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
   // -> BattleCharacterSlotData.EntityId/Nickname -> StringData.Value (also
   // accepts the SDK's NicknameData subclass). Class names and the slot/entity
   // ID agreement are checked before accepting a name.
-  p.nickname = {offset(0x248, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; BattleModel.CharacterSlotsModel"),
-                offset(0x18, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; ClientCharacterSlotsModel._slotByEntityId"),
-                offset(0x10, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; BattleCharacterSlotModel._data"),
-                offset(0x20, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; BattleCharacterSlotData.EntityId, must agree with BattleCharacterModel.Id/dictionary key"),
-                offset(0x30, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; BattleCharacterSlotData.Nickname")};
+  // Round 27: the slot dictionary is the full-server roster (25 entries in the
+  // owner's 2026-12-04 probe), but SlotData no longer carries a nickname - +0x30
+  // is now ClanTagData and +0x38 EOSProductUserIdData (a 32-hex id, not a name).
+  // The roster is still built from these slots (entity id + clan); the displayed
+  // nickname comes from the replicated character model instead (secondary.
+  // char_nickname / public_nickname), which exists for every replicated body.
+  p.nickname = {offset(0x248, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [slots] BattleModel+0x248 -> ClientCharacterSlotsModel; also BattleEntitiesModel._characterSlotModel = 0x80"),
+                offset(0x10, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [slots] ClientCharacterSlotsModel+0x10 -> Dictionary`2 count=25 (the SDK's 0x18 is a different, empty dictionary in build 148396544)"),
+                offset(0x10, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [slots] BattleCharacterSlotModel+0x10 -> BattleCharacterSlotData"),
+                offset(0x20, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [slots] BattleCharacterSlotData+0x20 -> BattleEntityIdData (value 8388), agrees with BattleCharacterModel.Id/dictionary key"),
+                {}};  // character_slot_nickname: unset - SlotData has no nickname in this build
 
   p.camera = {offset(0x10, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate, Steam build ID not recorded there"),
               offset(0x1C, Evidence::SingleSource, "uxxx00/Robrun-offsets-newest headers 2026-11-23; Steam build ID not recorded; not used by current renderer"),
@@ -326,7 +367,7 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x1B8, Evidence::SingleSource, "owner SDK dump, build 26866884; armor chain not live-verified"),
       offset(0x10, Evidence::SingleSource, "owner SDK dump, build 26866884; armor/role chain not live-verified"),
       offset(0x18, Evidence::SingleSource, "InsideExploit SDK build 26866884; BasePrimitiveData<T> field order on x64 IL2CPP (_serializer then _value); runtime StringData/System.String class and length gates; not live-verified"),
-      offset(0x208, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
+      offset(0x210, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [field] BattleCharacterModel.<Role>k__BackingField = 0x210; the SDK's 0x208 is IsBackgroundReload (a bool) in build 148396544, which is why every role read returned -2"),
       offset(0x18, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
       offset(0x18, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
       offset(0xA0, Evidence::OwnerFingerprint, "owner live WorldEntitiesModel sweep: +0xA0 holds a 19-entry dictionary of RandomLootObjectModel; the SDK's 0x38 is an empty dictionary in this build"),
@@ -337,7 +378,7 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       {}, {}, {},  // loot coordinate members are unknown; leave the feature gated off
       offset(0x60, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; WorldEntitiesModel._cars"),
       offset(0xC0, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; CarModel.Transform"),
-      offset(0x28, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-29 (world+0x060 CarModel x20): VehicleTransformModel floats at +0x28/+0x2C/+0x30 read -207.19 / 2.47 / -74.10, a street-level place in the same scene as the players; the SDK's 0x38 holds 0.0 in this build and yielded no cars at all"),
+      offset(0x38, Evidence::OwnerFingerprint, "owner live probe 2026-12-04 [deep2] world+0x060 CarModel x18: VehicleTransformModel float dump from +0x10, position triple at idx10..12 = +0x38/+0x3C/+0x40 reads (196.06, 10.93, 249.04), a street-level place in the players' scene; the 2026-11-29 build used +0x28 and the update moved it, so +0x28 now reads 0.0 and yielded no cars"),
       offset(0x190, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x190 -> BuildingModel (houses), 7 objects in that match"),
       offset(0xB8, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0xB8 -> SecurityPanelModel (house protection panel), 4 objects"),
       offset(0x30, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x30 -> SecurityAlarmModel (alarm module), 7 objects"),
@@ -348,6 +389,36 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x020, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x020 -> ContainerModel (death bags), 28 objects"),
       offset(0x040, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x040 -> VehicleLootModel (car loot crate), 1 object"),
       false, false, false, false, true};
+
+  // Round 27 secondary chains, measured from the owner's 2026-12-04 live probe
+  // (GameAssembly 148396544, sha 66b144c2): the [field] IL2CPP table for the
+  // character children and the [esp]/[deep]/[slots]/[deep2] dumps for the data
+  // classes, car and loot. The character-level offsets are re-anchored from the
+  // live field table at attach; these are the fallback + evidence record.
+  p.secondary = {
+      offset(0x40, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Data>k__BackingField = 0x40"),
+      offset(0x48, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Config>k__BackingField = 0x48"),
+      offset(0x1C0, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Nickname>k__BackingField = 0x1C0 (PrimitiveModel`1 -> StringData); present for all 4 replicated chars"),
+      offset(0x1B8, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<HasArmor>k__BackingField = 0x1B8"),
+      offset(0x210, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Role>k__BackingField = 0x210"),
+      offset(0x1D0, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<InVehicleModel>k__BackingField = 0x1D0; the SDK's 0x1C8 is WeaponClickTickIndex (a PrimitiveModel`1) in this build"),
+      offset(0x150, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Weapon>k__BackingField = 0x150 (WeaponModel)"),
+      offset(0x170, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<ItemInHandsModel>k__BackingField = 0x170"),
+      offset(0xB8, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<Velocity>k__BackingField = 0xB8 (CharacterVelocityModel)"),
+      offset(0x160, Evidence::OwnerFingerprint, "probe 2026-12-04 [field] BattleCharacterModel.<CrouchModel>k__BackingField = 0x160"),
+      offset(0x20, Evidence::OwnerFingerprint, "probe 2026-12-04 [slots] BattleCharacterData+0x20 -> BattleCharacterCommonData"),
+      offset(0x28, Evidence::OwnerFingerprint, "probe 2026-12-04 [slots] BattleCharacterData+0x28 -> BattleCharacterPrivateData"),
+      offset(0x30, Evidence::OwnerFingerprint, "probe 2026-12-04 [slots] BattleCharacterData+0x30 -> BattleCharacterPublicData"),
+      offset(0x20, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] CommonData+0x20 -> ReferenceData`1 -> +0x18 PlayerRoleDescription, id citizen/robber/cop"),
+      offset(0xB8, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] CommonData+0xB8 -> ReferenceData`1 -> +0x18 InventoryItemDescription, id dp9_m1/jp7_m1"),
+      offset(0xE0, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] CommonData+0xE0 -> BoolData IsDead, wrapper +0x18"),
+      offset(0xF0, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] CommonData+0xF0 -> BattleEntityIdData VehicleEntityId, wrapper +0x18 (8340/8417/-1)"),
+      offset(0xA8, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] CommonData+0xA8 -> BoolData Crouch, wrapper +0x18"),
+      offset(0x38, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] PublicData+0x38 -> BoolData HasArmor, wrapper +0x18 (0/1)"),
+      offset(0x30, Evidence::OwnerFingerprint, "probe 2026-12-04 [esp] PublicData+0x30 -> ReferenceData`1 ShotWeapon -> +0x18 WeaponDescription, id dp_9_m_1"),
+      offset(0x50, Evidence::OwnerFingerprint, "probe 2026-12-04 [walk] PublicData+0x50 -> NicknameData (replicated nickname)"),
+      offset(0x78, Evidence::OwnerFingerprint, "probe 2026-12-04 [deep2] CarModel+0x78 -> CarDescription, id fukurou_spark_9 at +0x10"),
+      offset(0x20, Evidence::OwnerFingerprint, "probe 2026-12-04 [deep2] RandomLootObjectModel+0x20 -> Description, id lockpick_1 at +0x10")};
 
   p.head_height_m = 1.80f;
   p.aim_head_height_m = 1.75f;

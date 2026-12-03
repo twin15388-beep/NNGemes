@@ -18,7 +18,7 @@
 #ifndef NZL_NZL_VERSION_H
 #define NZL_NZL_VERSION_H
 
-#define NZL_SOURCE_ROUND 26
-#define NZL_SOURCE_ID    "r26"
+#define NZL_SOURCE_ROUND 27
+#define NZL_SOURCE_ID    "r27"
 
 #endif /* NZL_NZL_VERSION_H */
