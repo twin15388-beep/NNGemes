@@ -100,7 +100,12 @@ inline bool plausible(uint64_t value) {
 inline bool identifier(const std::string& value) {
   if (value.empty() || value.size() > 48) return false;
   const char first = value[0];
-  if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_'))
+  // C# compiler-generated backing fields are named "<Property>k__BackingField" -
+  // the leading '<' stopped the field-table walk at the first backing field
+  // (BattleEntitiesModel ended at 13 fields this way, 2026-12-03). '<' and '>'
+  // are printable and unique to that pattern, so accept them.
+  if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_' ||
+        first == '<'))
     return false;
   for (const char ch : value) {
     const unsigned char uch = static_cast<unsigned char>(ch);
@@ -454,9 +459,14 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
     finish(field, fields, lines, parent_hits, "validated");
     return;
   }
-  // Phase B: no table passed the parent check. Fall back to the old behavior -
-  // first candidate whose first entry decodes - so a layout where the parent
-  // pointer lives elsewhere still produces output instead of nothing.
+  // Phase B: no table passed the parent check. Walk every plausible candidate
+  // and keep the strongest (most parent matches, then most fields) - the first
+  // plausible table is not necessarily the real one, and taking it hid the real
+  // Game table behind a one-field false positive on the owner's build.
+  uint64_t best_field = 0;
+  size_t best_parent = 0, best_count = 0;
+  std::vector<FieldHit> best_fields;
+  std::vector<std::string> best_lines;
   for (uint64_t field = 0x40; field < 0x1C0; field += 8) {
     uint64_t table = 0;
     if (!reader.read(klass + field, &table, sizeof(table)) || !detail::plausible(table))
@@ -469,8 +479,17 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
     std::vector<std::string> lines;
     walk(table, fields, lines, parent_hits);
     if (fields.empty()) continue;
-    finish(field, fields, lines, parent_hits, "unvalidated");
-    return;
+    if (parent_hits > best_parent ||
+        (parent_hits == best_parent && fields.size() > best_count)) {
+      best_field = field;
+      best_parent = parent_hits;
+      best_count = fields.size();
+      best_fields = std::move(fields);
+      best_lines = std::move(lines);
+    }
+  }
+  if (best_count) {
+    finish(best_field, best_fields, best_lines, best_parent, "unvalidated");
   }
 }
 
