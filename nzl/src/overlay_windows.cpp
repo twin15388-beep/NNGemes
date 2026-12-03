@@ -7413,44 +7413,8 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
     // A class object always carries a pointer to its own name string, and those
     // strings live in global-metadata, so this route cannot be hidden by a layout
     // change - only by a driver that cannot search. Hence the fallback.
-    const size_t notes_before = report.notes.size();
-    std::vector<nzl::discover::Region> regions;
-    // Fastest path: walk the il2cpp domain, take any image's imageDefinition
-    // pointer, and ask the driver which region holds it. ~15 calls instead of a
-    // per-region ZwQuery over the whole address space. Falls back to NaScan on
-    // the v39 magic qword, then to bounded enumeration.
-    if (!g_stop.load()) regions = find_metadata_via_domain(pid, mem, ga);
-    if (regions.empty() && !g_stop.load())
-      regions = find_metadata_via_registrations(pid, mem, ga);
-    // Second path: the magic qword is 0x00000027FAB11BAF (sanity 0xFAB11BAF +
-    // version 0x27 for v39). The driver only scans MEM_PRIVATE regions, and the
-    // blob is usually MEM_MAPPED, so this is a bonus for builds that allocate
-    // it as private memory; otherwise it costs one driver call.
-    if (regions.empty()) {
-      constexpr uint64_t kMetadataMagicQword = 0x00000027FAB11BAFull;
-      uint64_t start = 0x10000;
-      uint64_t candidates[16] = {};
-      size_t magic_hits = 0;
-      while (start && magic_hits < 16 && !g_stop.load()) {
-        uint64_t next = 0;
-        const uint32_t found = NaScan(pid, kMetadataMagicQword, start, candidates,
-                                      16, &next);
-        for (uint32_t i = 0; i < found && magic_hits < 16; ++i, ++magic_hits) {
-          NaRegion region{};
-          if (NaQueryRegion(pid, candidates[i], &region) && region.base && region.size)
-            regions.push_back(nzl::discover::Region{region.base, region.size});
-          else
-            regions.push_back(nzl::discover::Region{candidates[i] & ~0xFFFull, 0x4000000ull});
-        }
-        if (!next || next <= start) break;
-        start = next;
-      }
-      log_line("[discover] metadata magic scan: %zu candidate(s), %zu region(s)\n",
-               magic_hits, regions.size());
-    }
-    // Fallback (metadata not MEM_PRIVATE or scan failed): bounded enumeration,
-    // only large readable regions, interruptible by END.
-    if (regions.empty()) {
+    const auto enumerate_all = [&]() {
+      std::vector<nzl::discover::Region> found;
       uint64_t address = 0x10000;
       int enumerated = 0;
       for (int i = 0; i < 30000 && address < 0x00007FFFFFFFFFFFull && !g_stop.load(); ++i) {
@@ -7464,15 +7428,16 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
                               protection != 0x01 /* PAGE_NOACCESS */ && protection != 0x00 &&
                               !(region.protect & 0x100 /* PAGE_GUARD */);
         if (readable && region.size >= 0x800000ull)  // >= 8 MiB: blob-sized only
-          regions.push_back(nzl::discover::Region{region.base, region.size});
+          found.push_back(nzl::discover::Region{region.base, region.size});
         address = next;
         if (i > 0 && (i & 0x1FF) == 0)
           log_line("[discover] enumerating regions: i=%d addr=0x%llX kept=%zu\n", i,
-                   static_cast<unsigned long long>(address), regions.size());
+                   static_cast<unsigned long long>(address), found.size());
       }
       log_line("[discover] region enumeration: %d queried, %zu blob-sized kept\n",
-               enumerated, regions.size());
-    }
+               enumerated, found.size());
+      return found;
+    };
     struct NaValueFinder : nzl::discover::PointerFinder {
       uint32_t pid = 0;
       size_t find(uint64_t value, std::vector<uint64_t>& out, size_t limit) override {
@@ -7494,47 +7459,98 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
       }
     } finder;
     finder.pid = pid;
-    const ULONGLONG names_t0 = GetTickCount64();
-    ULONGLONG last_report = names_t0;
-    nzl::discover::Progress progress = [&](uint64_t bytes, size_t regions_done, const char* pass) {
-      const ULONGLONG now = GetTickCount64();
-      if (now - last_report < 2000) return;
-      last_report = now;
-      log_line("[name-scan] %s: %llu MiB read, %zu regions, %llums elapsed\n", pass,
-               static_cast<unsigned long long>(bytes >> 20), regions_done,
-               static_cast<unsigned long long>(now - names_t0));
-    };
-    log_line("[discover] registrations gave %zu classes; scanning %zu regions by name "
-             "(budget 45 s)\n", report.classes.size(), regions.size());
-    nzl::discover::discover_by_names(reader, regions, wanted, report,
-                                     nzl::discover::NameScanLimits{}, progress, &finder);
-    for (size_t i = notes_before; i < report.notes.size(); ++i)
-      log_line("[discover] %s\n", report.notes[i].c_str());
-    log_line("[discover] name scan over %zu regions took %llums, %zu classes\n",
-             regions.size(), static_cast<unsigned long long>(GetTickCount64() - names_t0),
-             report.classes.size());
-    // Round 27's bug in this branch's terms: the scan fills report.classes, and
-    // nothing copies them into klass[] unless this loop exists - the search finds
-    // every class of the game and the session still says "0 relocated by name".
-    hits = 0;
-    for (const auto& hit : report.classes) {
-      for (size_t i = 0; i < wanted.size() && i < 7; ++i) {
-        if (hit.name != wanted[i] || klass[i]) continue;
-        klass[i] = hit.klass;
-        ++hits;
-        if (hit.name_offset != class_name_offset) class_name_offset = hit.name_offset;
-        log_line("[discover] %s klass=0x%llX (by name, name+0x%X)\n", hit.name.c_str(),
-                 static_cast<unsigned long long>(hit.klass), hit.name_offset);
+    const auto scan_regions = [&](std::vector<nzl::discover::Region>& regions) -> size_t {
+      if (regions.empty()) return 0;
+      const size_t notes_before = report.notes.size();
+      const ULONGLONG names_t0 = GetTickCount64();
+      ULONGLONG last_report = names_t0;
+      nzl::discover::Progress progress =
+          [&](uint64_t bytes, size_t regions_done, const char* pass) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - last_report < 2000) return;
+            last_report = now;
+            log_line("[name-scan] %s: %llu MiB read, %zu regions, %llums elapsed\n",
+                     pass, static_cast<unsigned long long>(bytes >> 20), regions_done,
+                     static_cast<unsigned long long>(now - names_t0));
+          };
+      log_line("[discover] registrations gave %zu classes; scanning %zu regions by name "
+               "(budget 45 s)\n",
+               report.classes.size(), regions.size());
+      nzl::discover::discover_by_names(reader, regions, wanted, report,
+                                       nzl::discover::NameScanLimits{}, progress, &finder);
+      for (size_t i = notes_before; i < report.notes.size(); ++i)
+        log_line("[discover] %s\n", report.notes[i].c_str());
+      log_line("[discover] name scan over %zu regions took %llums, %zu classes\n",
+               regions.size(), static_cast<unsigned long long>(GetTickCount64() - names_t0),
+               report.classes.size());
+      // Round 27's bug in this branch's terms: the scan fills report.classes, and
+      // nothing copies them into klass[] unless this loop exists - the search finds
+      // every class of the game and the session still says "0 relocated by name".
+      size_t copied = 0;
+      for (const auto& hit : report.classes) {
+        for (size_t i = 0; i < wanted.size() && i < 7; ++i) {
+          if (hit.name != wanted[i] || klass[i]) continue;
+          klass[i] = hit.klass;
+          ++copied;
+          if (hit.name_offset != class_name_offset) class_name_offset = hit.name_offset;
+          log_line("[discover] %s klass=0x%llX (by name, name+0x%X)\n", hit.name.c_str(),
+                   static_cast<unsigned long long>(hit.klass), hit.name_offset);
+        }
       }
+      log_line("[discover] %zu of %zu classes usable after the name scan\n", copied,
+               wanted.size());
+      // The registrations path prints its field lines above; the name-scan path
+      // filled the same report structure and nobody printed its lines, so every
+      // live field dump of this discovery was invisible to the owner.
+      for (const auto& field_line : report.field_lines)
+        log_line("[field] %s\n", field_line.c_str());
+      log_line("[discover] fields total: %zu\n", report.fields.size());
+      return copied;
+    };
+    std::vector<nzl::discover::Region> regions;
+    // Fastest path: walk the il2cpp domain, take any image's imageDefinition
+    // pointer, and ask the driver which region holds it. ~15 calls instead of a
+    // per-region ZwQuery over the whole address space. Falls back to NaScan on
+    // the v39 magic qword, then to bounded enumeration.
+    if (!g_stop.load()) regions = find_metadata_via_domain(pid, mem, ga);
+    if (regions.empty() && !g_stop.load())
+      regions = find_metadata_via_registrations(pid, mem, ga);
+    bool from_magic = false;
+    if (regions.empty()) {
+      constexpr uint64_t kMetadataMagicQword = 0x00000027FAB11BAFull;
+      uint64_t start = 0x10000;
+      uint64_t candidates[16] = {};
+      size_t magic_hits = 0;
+      while (start && magic_hits < 16 && !g_stop.load()) {
+        uint64_t next = 0;
+        const uint32_t found = NaScan(pid, kMetadataMagicQword, start, candidates,
+                                      16, &next);
+        for (uint32_t i = 0; i < found && magic_hits < 16; ++i, ++magic_hits) {
+          NaRegion region{};
+          if (NaQueryRegion(pid, candidates[i], &region) && region.base && region.size)
+            regions.push_back(nzl::discover::Region{region.base, region.size});
+          else
+            regions.push_back(nzl::discover::Region{candidates[i] & ~0xFFFull, 0x4000000ull});
+        }
+        if (!next || next <= start) break;
+        start = next;
+      }
+      log_line("[discover] metadata magic scan: %zu candidate(s), %zu region(s)\n",
+               magic_hits, regions.size());
+      from_magic = !regions.empty();
     }
-    log_line("[discover] %zu of %zu classes usable after the name scan\n", hits,
-             wanted.size());
-    // The registrations path prints its field lines above; the name-scan path
-    // filled the same report structure and nobody printed its lines, so every
-    // live field dump of this discovery was invisible to the owner.
-    for (size_t i = 0; i < report.field_lines.size(); ++i)
-      log_line("[field] %s\n", report.field_lines[i].c_str());
-    log_line("[discover] fields total: %zu\n", report.fields.size());
+    size_t scanned_hits = scan_regions(regions);
+    if (scanned_hits == 0 && !g_stop.load()) {
+      // The magic qword points at MEM_MAPPED metadata the driver does not scan,
+      // or at decoy copies; either way the fast path failed. The bounded
+      // enumeration below always sees the real blob.
+      if (from_magic)
+        log_line("[discover] the magic candidates yielded no classes; falling back to "
+                 "the full region enumeration\n");
+      regions = enumerate_all();
+      scanned_hits = scan_regions(regions);
+    }
+    hits = scanned_hits;
   }
   // apply_patch edits a profile copy: the compiled-in owner profile is constexpr
   // and must stay the record of what was measured offline. The copy is where the
