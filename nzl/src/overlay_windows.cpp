@@ -7368,11 +7368,33 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
       if (hit.name != wanted[i]) continue;
       klass[i] = hit.klass;
       ++hits;
-      if (hit.name_offset != class_name_offset) class_name_offset = hit.name_offset;
       log_line("[discover] %s klass=0x%llX slot=0x%llX name+0x%X\n", hit.name.c_str(),
                static_cast<unsigned long long>(hit.klass),
                static_cast<unsigned long long>(hit.slot), hit.name_offset);
     }
+  }
+  if (!report.classes.empty()) {
+    // One build, one Il2CppClass layout: the shared name offset must be the one
+    // the majority of hits validated at. Last-hit-wins made an odd single class
+    // (Game at +0x18 while five others validate at +0x10) steal the offset the
+    // whole session reads.
+    uint32_t seen[16] = {};
+    size_t counts[16] = {};
+    size_t distinct = 0;
+    for (const auto& hit : report.classes) {
+      size_t i = 0;
+      for (; i < distinct && seen[i] != hit.name_offset; ++i) {}
+      if (i == 16) break;
+      if (i == distinct) { seen[distinct] = hit.name_offset; ++distinct; }
+      ++counts[i];
+    }
+    size_t best = 0;
+    for (size_t i = 1; i < distinct; ++i)
+      if (counts[i] > counts[best]) best = i;
+    if (distinct > 1)
+      log_line("[discover] name offsets disagree; keeping +0x%X (%zu of %zu hits)\n",
+               seen[best], counts[best], report.classes.size());
+    class_name_offset = seen[best];
   }
   for (const auto& field_line : report.field_lines)
     log_line("[field] %s\n", field_line.c_str());
@@ -8221,6 +8243,12 @@ static void esp_worker(Ctx* ui) {
   // Discovery runs once per process. It costs tens of seconds in the worst case
   // (the driver scans the whole address space), so a retry would only repeat it.
   bool classes_discovered = false;
+  // Set when discovery actually found the essential classes; from then on the
+  // profile TypeInfo slots are known-stale for this build and read_classes()
+  // would only overwrite the discovered pointers with zeros (or the slot
+  // garbage), losing the session's one good answer. The profile path is
+  // bypassed entirely and the discovered klass[] is used as-is.
+  bool classes_from_discovery = false;
   // What discovery measured (classes, fields, live offsets). Kept for this session
   // only; nothing is written into the compiled-in profile.
   nzl::discover::Report g_discovered;
@@ -8297,6 +8325,7 @@ static void esp_worker(Ctx* ui) {
       class_ladder_retries = 0;
       classes_scan_proven = false;
       classes_discovered = false;
+      classes_from_discovery = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       set_runtime(ui, 0, false, "Waiting for ROB RUN process", true);
@@ -8310,6 +8339,7 @@ static void esp_worker(Ctx* ui) {
       class_ladder_retries = 0;
       classes_scan_proven = false;
       classes_discovered = false;
+      classes_from_discovery = false;
       projection.reset(); last_projection_check = 0;
       std::fill(std::begin(klass), std::end(klass), 0);
       mem = std::make_unique<nzl::DriverMemory>(pid);
@@ -8424,7 +8454,11 @@ static void esp_worker(Ctx* ui) {
     }
     if (!profile_identity_ok) { Sleep(2000); continue; }
     size_t failed_index = 0;
-    if (!read_classes(*mem, ga, off, profile, klass, failed_class, &failed_index)) {
+    const bool classes_read_ok =
+        classes_from_discovery
+            ? true
+            : read_classes(*mem, ga, off, profile, klass, failed_class, &failed_index);
+    if (!classes_read_ok) {
       // Rung 0, before any scan: the slot may still point at the right class
       // while only Il2CppClass::name moved with the patch. This is the cheap half
       // of "Profile class check failed: Game", and it recovers without touching
@@ -8501,6 +8535,7 @@ static void esp_worker(Ctx* ui) {
             set_runtime(ui, pid, false, "Classes discovered by name - continuing", true);
             log_line("[discover] %zu of %zu classes; continuing with the found slots\n",
                      found, profile.type_info.size());
+            classes_from_discovery = true;
             chain_tuned = false;
             continue;
           }
