@@ -7184,6 +7184,86 @@ static bool read_classes(nzl::DriverMemory& mem, uint64_t ga,
 // name-string scan with the driver's own value search. Both are bounded by the
 // budgets inside il2cpp_names.h, so a session cannot hang in here.
 struct DiscoveryReadStats { size_t classes = 0; size_t arrays_tested = 0; size_t arrays_used = 0; };
+// Fast path to the global-metadata blob, without enumerating the process.
+//
+//   domain (from il2cpp_domain_get's global)
+//     -> assemblies[] -> assembly -> image
+//          -> Il2CppImage+0 == imageDefinition (Unity 6) or == name (older):
+//             either way a pointer INTO global-metadata
+//             -> ZwQueryVirtualMemory at that pointer returns the base of the
+//                MEM_MAPPED / MEM_PRIVATE region that holds it, which is the
+//                start of the metadata file mapping == the blob magic
+// The enumeration path cost one driver round trip per virtual region (~7000 of
+// them, ~90 s); this walk is a dozen reads plus one ZwQuery. The image is NOT
+// required to be named Assembly-CSharp.dll and its layout is not decoded: any
+// il2cpp image in the domain points into the same blob, and the magic at the
+// candidate region base decides, so a wrong candidate cannot pass silently.
+static std::vector<nzl::discover::Region> find_metadata_via_domain(
+    DWORD pid, nzl::IMemory& mem, uint64_t ga) {
+  std::vector<nzl::discover::Region> out;
+  struct ReadCtx { nzl::IMemory* mem; } read_ctx{&mem};
+  const na_il2cpp_read_fn read = [](void* ctx, NA_U64 va, void* out, NA_U32 size) -> int {
+    if (!ctx || !out) return 0;
+    return static_cast<ReadCtx*>(ctx)->mem->read(va, out, size) ? 1 : 0;
+  };
+  na_il2cpp_pe pe{};
+  na_il2cpp_layout il2cpp{};
+  char why[192] = {0};
+  if (!na_il2cpp_pe_parse(read, &read_ctx, ga, &pe, why, sizeof(why))) {
+    log_line("[fast-meta] PE parse failed: %s\n", why);
+    return out;
+  }
+  na_il2cpp_measure(read, &read_ctx, ga, &pe, &il2cpp, why, sizeof(why));
+  if (!il2cpp.domain_va) {
+    log_line("[fast-meta] no domain pointer (%s)\n", why);
+    return out;
+  }
+  log_line("[fast-meta] domain=0x%llX, walking assemblies\n",
+           static_cast<unsigned long long>(il2cpp.domain_va));
+  uint8_t domain_buf[0x400] = {};
+  if (!mem.read(il2cpp.domain_va, domain_buf, sizeof(domain_buf))) {
+    if (!mem.read(il2cpp.domain_va, domain_buf, 0x100)) {
+      log_line("[fast-meta] domain unreadable at 0x%llX\n",
+               static_cast<unsigned long long>(il2cpp.domain_va));
+      return out;
+    }
+  }
+  for (size_t d = 0; d + 8 <= sizeof(domain_buf) && out.empty(); d += 8) {
+    uint64_t arr = 0;
+    std::memcpy(&arr, domain_buf + d, sizeof(arr));
+    if (!nzl::plausible_ptr(arr)) continue;
+    uint8_t arr_buf[0x100] = {};
+    if (!mem.read(arr, arr_buf, sizeof(arr_buf))) continue;
+    for (size_t a = 0; a < sizeof(arr_buf) / 8 && out.empty(); ++a) {
+      uint64_t asm_va = 0;
+      std::memcpy(&asm_va, arr_buf + a * 8, sizeof(asm_va));
+      if (!nzl::plausible_ptr(asm_va)) continue;
+      uint8_t asm_buf[0x60] = {};
+      if (!mem.read(asm_va, asm_buf, sizeof(asm_buf))) continue;
+      for (size_t off = 0; off + 8 <= sizeof(asm_buf) && out.empty(); off += 8) {
+        uint64_t img = 0;
+        std::memcpy(&img, asm_buf + off, sizeof(img));
+        if (!nzl::plausible_ptr(img)) continue;
+        uint64_t def = 0;
+        if (!mem.read(img, &def, sizeof(def)) || !nzl::plausible_ptr(def)) continue;
+        NaRegion r{};
+        if (!NaQueryRegion(pid, def, &r)) continue;
+        if (r.state != 0x1000 /* MEM_COMMIT */ || !r.base) continue;
+        if (r.size < (8ull << 20) || r.size > (512ull << 20)) continue;
+        uint32_t magic = 0;
+        if (!mem.read(r.base, &magic, sizeof(magic)) || magic != 0xFAB11BAFu) continue;
+        log_line("[fast-meta] blob at 0x%llX size=0x%llX via domain+0x%zX -> "
+                 "assemblies+0x%zX -> image+0x%zX (imageDefinition 0x%llX)\n",
+                 static_cast<unsigned long long>(r.base),
+                 static_cast<unsigned long long>(r.size), d, a * 8, off,
+                 static_cast<unsigned long long>(def));
+        out.push_back(nzl::discover::Region{r.base, r.size});
+      }
+    }
+  }
+  if (out.empty()) log_line("[fast-meta] no metadata region found via the domain walk\n");
+  return out;
+}
 
 static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
                                uint32_t image_size,
@@ -7254,13 +7334,16 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
     // change - only by a driver that cannot search. Hence the fallback.
     const size_t notes_before = report.notes.size();
     std::vector<nzl::discover::Region> regions;
-    // Fast path: the global-metadata blob starts with
-    //   sanity 0xFAB11BAF (bytes AF 1B B1 FA) + version 0x27 (v39)
-    // so the first qword of the blob is 0x00000027FAB11BAF. The driver's
-    // kernel-side NaScan finds it in committed MEM_PRIVATE regions in a handful
-    // of calls; enumerating every region of the process first (the old route)
-    // cost up to 60000 driver round trips and the session never got past it.
-    {
+    // Fastest path: walk the il2cpp domain, take any image's imageDefinition
+    // pointer, and ask the driver which region holds it. ~15 calls instead of a
+    // per-region ZwQuery over the whole address space. Falls back to NaScan on
+    // the v39 magic qword, then to bounded enumeration.
+    if (!g_stop.load()) regions = find_metadata_via_domain(pid, mem, ga);
+    // Second path: the magic qword is 0x00000027FAB11BAF (sanity 0xFAB11BAF +
+    // version 0x27 for v39). The driver only scans MEM_PRIVATE regions, and the
+    // blob is usually MEM_MAPPED, so this is a bonus for builds that allocate
+    // it as private memory; otherwise it costs one driver call.
+    if (regions.empty()) {
       constexpr uint64_t kMetadataMagicQword = 0x00000027FAB11BAFull;
       uint64_t start = 0x10000;
       uint64_t candidates[16] = {};
