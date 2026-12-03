@@ -1,5 +1,7 @@
 #include "nzl/chain.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -133,9 +135,12 @@ std::optional<DictHeader> read_dict(const IMemory& memory, uint64_t dict,
 std::optional<uint64_t> dict_value_at(const IMemory& memory,
                                       const DictHeader& header, int index,
                                       const Offsets& offsets) {
+  // Dictionary.Count is the number of live entries; the entries array is sized
+  // to ArrayLength and freed slots stay as holes (hash < 0). Live entries can
+  // therefore sit anywhere in [0, array_length) - bounding the scan by Count
+  // hides every player that landed past the first Count slots.
   if (index < 0 || header.count < 0 ||
       static_cast<uint32_t>(index) >= header.array_length ||
-      index >= header.count ||
       static_cast<uint64_t>(header.count) > header.array_length ||
       !plausible_ptr(header.entries) || offsets.dict_stride == 0)
     return std::nullopt;
@@ -200,6 +205,44 @@ std::optional<Vec3f> read_char_pos(const IMemory& memory, uint64_t character,
       std::fabs(*y) > kMaxWorldCoordinate || std::fabs(*z) > kMaxWorldCoordinate ||
       (*x == 0 && *y == 0 && *z == 0)) return std::nullopt;
   return Vec3f{*x, *y, *z};
+}
+
+std::optional<ProjectionTerms> find_projection_matrix(const IMemory& memory,
+                                                      uint64_t camera_model,
+                                                      uint32_t scan_end,
+                                                      uint32_t step) {
+  if (!plausible_ptr(camera_model) || step == 0) return std::nullopt;
+  constexpr size_t kMatrixBytes = 16 * sizeof(float);
+  std::array<float, 16> matrix{};
+  for (uint32_t offset = 0; offset + kMatrixBytes <= scan_end; offset += step) {
+    if (camera_model > UINT64_MAX - offset) break;
+    if (!memory.read(camera_model + offset, matrix.data(), kMatrixBytes))
+      continue;
+    auto finite = [](float v) { return std::isfinite(v); };
+    if (!std::all_of(matrix.begin(), matrix.end(), finite)) continue;
+    // Unity's perspective projection: m00 and m11 are the horizontal and
+    // vertical cotangents (both positive), m23 is -1 and m33 is 0. The shape
+    // check is deliberately a little loose: this scan has now missed the matrix
+    // in every single report, and a stored copy that went through a multiply by
+    // the viewport can carry m33 ~1e-3 and a few thousandths in m01/m10. Being
+    // strict found nothing for ten rounds, which is worse than being loose.
+    const float m00 = matrix[0], m11 = matrix[5];
+    const float m23 = matrix[11], m33 = matrix[15];
+    if (!(m00 > 0.01f) || !(m11 > 0.01f) || !(m23 < -0.5f)) continue;
+    if (std::fabs(m33) > 1.0e-2f) continue;
+    if (std::fabs(matrix[1]) > 1.0e-2f || std::fabs(matrix[4]) > 1.0e-2f) continue;
+    if (std::fabs(matrix[2]) > 2.0f || std::fabs(matrix[3]) > 2.0f) continue;
+    if (m00 > m11 * 4.0f || m11 > m00 * 4.0f) continue;
+    ProjectionTerms terms;
+    terms.offset = offset;
+    terms.proj_x = m00;
+    terms.proj_y = m11;
+    const float half = std::atan(1.0f / m11);
+    terms.fov_y_deg = half * 2.0f * (180.0f / 3.14159265358979323846f);
+    if (!(terms.fov_y_deg > 5.0f && terms.fov_y_deg < 175.0f)) continue;
+    return terms;
+  }
+  return std::nullopt;
 }
 
 }  // namespace nzl

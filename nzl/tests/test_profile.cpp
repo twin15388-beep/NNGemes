@@ -51,8 +51,69 @@ int main() {
   check(!offsets.hp_live_verified && !offsets.armor_live_verified &&
             !offsets.role_live_verified && !offsets.loot_live_verified &&
             offsets.cars_profile_supported && offsets.cars_dictionary == 0x60 &&
-            offsets.car_transform == 0xC0 && offsets.car_position == 0x38,
+            offsets.car_transform == 0xC0 && offsets.car_position == 0x28,
         "unverified nested features stay disabled; car fields use exact-build profile gates");
+  // 0x38 was the public SDK's VehicleTransformModel centre-of-mass and read 0.0
+  // in the owner's build, so no car ever appeared. The owner's deep-2 dump of
+  // 2026-11-29 shows the street position at +0x28 in the same object -207.19 /
+  // 2.47 / -74.10 - so the pinned value moved with the evidence, not with a guess.
+  check(offsets.building_dictionary == 0x190 && offsets.security_panel_dictionary == 0xB8 &&
+            offsets.security_alarm_dictionary == 0x30 &&
+            offsets.metal_detector_dictionary == 0x90,
+        "houses and their protection modules use the WorldEntitiesModel offsets of the owner deep-2 dump");
+  check(offsets.plot_container_dictionary == 0x140 && offsets.plot_dictionary == 0x150,
+        "a plot map uses PlotContainerModel / PlotModel for houses instead of BuildingModel");
+  check(offsets.plot_container_dictionary != offsets.building_dictionary &&
+            offsets.plot_dictionary != offsets.plot_container_dictionary &&
+            offsets.plot_dictionary != offsets.building_dictionary,
+        "the three house dictionaries are distinct");
+  // Town NPCs: VigilantNpcModel is what the owner called the white civilians, and
+  // it has to stay out of the loot / house families so nobody draws an NPC as a box.
+  check(offsets.vigilant_npc_dictionary == 0x120,
+        "town NPCs come from WorldEntitiesModel+0x120 VigilantNpcModel (owner deep-2 dump)");
+  // Death bags and car loot crates: ContainerModel / VehicleLootModel, and they
+  // must not alias any house, module or loot dictionary.
+  check(offsets.container_dictionary == 0x20 && offsets.vehicle_loot_dictionary == 0x40,
+        "bags and car crates come from WorldEntitiesModel+0x20/+0x40 (owner deep-2 dump)");
+  check(offsets.container_dictionary != offsets.building_dictionary &&
+            offsets.container_dictionary != offsets.plot_container_dictionary &&
+            offsets.container_dictionary != offsets.plot_dictionary &&
+            offsets.container_dictionary != offsets.security_panel_dictionary &&
+            offsets.container_dictionary != offsets.security_alarm_dictionary &&
+            offsets.container_dictionary != offsets.metal_detector_dictionary &&
+            offsets.container_dictionary != offsets.vigilant_npc_dictionary &&
+            offsets.container_dictionary != offsets.loot_dictionary &&
+            offsets.container_dictionary != offsets.loot_node_dictionary &&
+            offsets.container_dictionary != offsets.static_loot_dictionary &&
+            offsets.container_dictionary != offsets.hide_object_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.container_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.building_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.plot_container_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.plot_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.security_alarm_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.vigilant_npc_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.loot_node_dictionary &&
+            offsets.vehicle_loot_dictionary != offsets.static_loot_dictionary,
+        "the bag and car-crate dictionaries are distinct from every other world dictionary");
+  check(offsets.vigilant_npc_dictionary != offsets.loot_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.loot_node_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.static_loot_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.hide_object_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.building_dictionary &&
+            offsets.vigilant_npc_dictionary != offsets.plot_dictionary,
+        "the NPC dictionary is separate from loot and houses");
+  // A house must not be read as loot: the six world dictionaries share one
+  // enumeration, so every new offset has to stay distinct from the older ones.
+  check(offsets.building_dictionary != offsets.loot_dictionary &&
+            offsets.building_dictionary != offsets.loot_node_dictionary &&
+            offsets.building_dictionary != offsets.static_loot_dictionary &&
+            offsets.building_dictionary != offsets.hide_object_dictionary &&
+            offsets.building_dictionary != offsets.cars_dictionary &&
+            offsets.security_panel_dictionary != offsets.security_alarm_dictionary &&
+            offsets.security_panel_dictionary != offsets.metal_detector_dictionary &&
+            offsets.security_alarm_dictionary != offsets.metal_detector_dictionary &&
+            offsets.security_panel_dictionary != offsets.cars_dictionary,
+        "structure dictionaries do not collide with loot or vehicle dictionaries");
   GameProfile missing_nickname_value = profile;
   missing_nickname_value.optional_features.primitive_value = {};
   check(!nzl::Offsets(missing_nickname_value).nickname_offsets_configured,

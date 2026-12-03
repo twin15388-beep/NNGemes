@@ -66,20 +66,42 @@ if ($Kdmapper -eq "") {
     )) { if (Test-Path $c) { $Kdmapper = $c; break } }
 }
 if ($Kdmapper -eq "" -or -not (Test-Path $Kdmapper)) {
-    Write-Nzl "FAIL: kdmapper.exe не найден. Скачай kdmapper (TheCruZ/kdmapper, GitHub, последний release),"
-    Write-Nzl "положи в nzl\driver\kdmapper.exe и повтори. Или укажи: -Kdmapper `"C:\путь\kdmapper.exe`""
+    # "Скачай последний release" было просто неверно: у TheCruZ/kdmapper нет
+    # релизов вообще (проверено 2026-12-02: /releases и /tags пустые), есть только
+    # исходники. Человек с чистой машиной упирался в exit 4 и в совет, который
+    # физически нельзя выполнить. Правильный путь - .\NZL.bat getkdmapper, он
+    # собирает kdmapper.sln тем же Visual Studio.
+    Write-Nzl "FAIL: kdmapper.exe не найден - без маппера драйвер не отобразить."
+    Write-Nzl "Готовых релизов у kdmapper нет, он собирается из исходников твоим Visual Studio:"
+    Write-Nzl "    .\NZL.bat getkdmapper"
+    Write-Nzl "Потом повтори:  .\NZL.bat load"
+    Write-Nzl "Если маппер уже есть под другим именем (kd2.exe и т.п.), укажи его напрямую:"
+    Write-Nzl "    powershell -ExecutionPolicy Bypass -File tools\NZL-LoadDriver.ps1 -Kdmapper `"ПУТЬ\kd2.exe`""
     exit 4
 }
 Write-Nzl "kdmapper: $Kdmapper"
 
-# --- Предохранитель после двух BSOD: нужен kernel dump для настоящего стека ---
+# --- Предохранитель после BSOD: нужен дамп, в котором есть kernel-память ---
+# 1 = complete, 2 = kernel, 7 = automatic: все три пишут C:\Windows\MEMORY.DMP и
+# дают настоящий стек. Windows по умолчанию ставит 7, и это нормальный режим -
+# раньше скрипт из-за него останавливался на ровном месте.
+# 0 = дампы выключены (блокируем), 3 = small dump (пускаем, но предупреждаем).
 $cd = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" -ErrorAction SilentlyContinue).CrashDumpEnabled
-if ($cd -ne 2) {
-    Write-Nzl "FAIL: CrashDumpEnabled=$cd, нужен 2 (kernel dump). Без него третий краш опять даст пустой стек."
+if ($cd -eq 0) {
+    Write-Nzl "FAIL: CrashDumpEnabled=0 - дампы памяти выключены, при BSOD не останется ничего для разбора."
     Write-Nzl "Выполни: powershell -ExecutionPolicy Bypass -File tools\NZL-SetKernelDump.ps1, затем Restart-Computer, и только потом загрузка драйвера."
     exit 9
 }
-Write-Nzl "Kernel dump включён (CrashDumpEnabled=2): OK"
+switch ($cd) {
+    1 { Write-Nzl "Дампы: complete memory dump (CrashDumpEnabled=1) - MEMORY.DMP будет: OK" }
+    2 { Write-Nzl "Дампы: kernel memory dump (CrashDumpEnabled=2): OK" }
+    7 { Write-Nzl "Дампы: automatic memory dump (CrashDumpEnabled=7) - это kernel-класс, MEMORY.DMP будет: OK" }
+    3 {
+        Write-Nzl "ВНИМАНИЕ: CrashDumpEnabled=3 (small dump). Стека упавшего потока может не оказаться."
+        Write-Nzl "Если снова будет BSOD: .\NZL.bat dump, перезагрузка, и только потом драйвер. Сейчас гружу."
+    }
+    default { Write-Nzl "ВНИМАНИЕ: неизвестный CrashDumpEnabled=$cd; гружу, но стек может не сохраниться." }
+}
 
 # --- Повторная проверка перед kdmapper: не маппить второй экземпляр ---
 if (Test-Path $reg) {
@@ -130,9 +152,11 @@ if (-not $props.Key -or -not $props.Shm) {
     exit 7
 }
 Write-Nzl "TRANSPORT_LOADED: sharedmem-драйвер жив, ключ опубликован."
-Write-Nzl "Дальше: 1) запусти игру через Steam, зайди в матч; 2) выполни:"
-Write-Nzl '  "D:\NZL Rob run\build-nzl\Release\nzl_probe.exe"'
-Write-Nzl "3) пришли файл nzl_probe.txt оттуда, где запускал probe."
+Write-Nzl "Дальше: 1) запусти игру через Steam и зайди в матч;"
+Write-Nzl "2) cd `"$root`"; .\NZL.bat overlay    (INSERT = меню, END = выход)"
+Write-Nzl "3) .\NZL.bat probe   - он сам проверит драйвер и напечатает nzl_probe.txt"
+Write-Nzl "4) пришли мне nzl_probe.txt"
+Write-Nzl "Запускать nzl_probe.exe напрямую не нужно: без проверки драйвера получится файл из трёх строк."
 Write-Nzl "Повторный запуск overlay не требует перезагрузки: драйвер останется загруженным."
 Write-Nzl "Перезагружай Windows только если нужно заменить/снять этот driver.sys или транспорт завис."
 exit 0

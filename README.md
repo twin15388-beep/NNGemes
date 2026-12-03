@@ -1,6 +1,125 @@
+# NNGemes / NZL
+
+## Меню (для себя)
+
+Двойной клик по **`NZL-START.bat`** (он же `NZL-MENU.bat`) — интерактивное меню:
+показывает состояние (драйвер / игра / собран ли оверлей / есть ли один файл) и
+предлагает действия:
+
+```
+1  PLAY - открыть игру через Steam и включить оверлей
+2  оверлей (игра уже запущена)
+3  загрузить драйвер (игра закрыта)
+4  собрать всё
+5  собрать один файл для другого ПК
+6  doctor   7 report   8 collect   9 update   0 выход
+```
+
+Пункт 1 делает всё сам: грузит драйвер (если ещё не загружен), открывает
+`steam://rungameid/4262460`, ждёт процесс `ROB RUN.exe`, даёт 12 секунд на
+загрузку и запускает оверлей. Меню само поднимает права администратора, поэтому
+ничего не нужно запускать «от имени администратора» вручную.
+
+Русские подписи в меню не используются намеренно: cmd читает bat-файл в текущей
+кодовой странице, и UTF-8 кириллица в нём ломается на части конфигураций Windows.
+
+## Один файл для другого человека
+
+Собрать одну переносимую сборку (Windows, из корня проекта):
+
+```powershell
+.\NZL.bat build      # драйвер + приложения + тесты, в конце сам собирает пакет
+.\NZL.bat one        # только пакет: NZL-Studio.exe в корне проекта
+```
+
+Рабочая копия проекта — `D:\NZL Rob run`. Запускать надо только её: на рабочем
+столе может лежать вторая, старая копия (`C:\Users\...\Desktop\NZL`), и тогда
+`driver.sys`, `build-nzl` и `NZL-Studio.exe` в ней — вчерашние, поэтому «фиксы не
+работают». `NZL.bat` печатает `[NZL] Project: <путь>` первой строкой, а лаунчер —
+`[NZL] This file: <путь>`, чтобы это было видно сразу.
+
+`NZL-Studio.exe` — это **для получателя один файл и больше ничего**. Внутри:
+нативный лаунчер (`nzl/src/nzl_launcher.cpp`) и пришитый к нему архив с
+`driver.sys`, `kdmapper.exe` и `nzl_overlay.exe`. Получателю не нужны Visual
+Studio, WDK, CMake, PowerShell-скрипты и VC++ runtime (рантайм линкуется
+статически).
+
+Раньше этот же пакет был `.bat` с base64 внутри и распаковкой через однострочник
+PowerShell — на чужих машинах он и не работал: кодовые страницы, эвристики
+антивируса на многомегабайтном `.bat`, лимиты cmd. У нативного exe этих проблем
+нет.
+
+Что делает получатель: двойной клик по файлу.
+
+1. Запрашивает права администратора (UAC), перезапуская себя.
+2. Добавляет свой exe и папку `%LOCALAPPDATA%\NZL-Studio` в исключения Defender
+   (сам, через `Add-MpPreference`), чтобы драйвер не удалили при распаковке.
+3. Распаковывает архив и **проверяет каждый файл на диске**: «записан» и «лежит
+   там» — разные вещи, антивирус удаляет `driver.sys` на лету. Затем ставит
+   `nzl_settings.ini` с измеренными настройками, если своего ещё нет:
+   `head_height=2.02`, `foot_offset=0`, `shoulder_half=0.26`, `fov_mode=1`.
+4. Включает kernel dump сам, если `CrashDumpEnabled=0` (`1/2/7` — уже норма).
+5. Если включена «целостность памяти» (HVCI) — предлагает выключить её и
+   перезагрузить ПК, вместо того чтобы отправлять человека в настройки Windows.
+6. Проверяет `HKLM\SYSTEM\NaCoreFilter`: если драйвер уже загружен в этой
+   сессии — переиспользует его и не маппит второй экземпляр. Иначе отказывается
+   работать при запущенной игре и грузит `driver.sys` через `kdmapper.exe`,
+   ожидая публикации ключа до 30 секунд.
+7. `Enter` — открывает ROB RUN через Steam (AppID 4262460), ждёт процесс и
+   запускает оверлей; `2` — открыть игру вручную. Если оверлей упал сразу,
+   лаунчер печатает код выхода (`0xC0000135` = не хватает DLL).
+
+Настройки и лог получателя лежат в `%LOCALAPPDATA%\NZL-Studio`
+(`nzl_settings.ini`, `nzl_overlay.txt`, `setup.txt` — журнал самого лаунчера).
+Клавиши: INSERT — меню, END — выход, F6 — режим FOV, F10 — скриншот в BMP
+(путь пишется в лог).
+
+Антивирус почти наверняка ругается на такой файл: внутри лежит маппящийся
+драйвер, и это не ложное срабатывание по форме — по сути так и есть.
+
+### Дамп, по которому делаются ESP и aim
+
+`.\NZL.bat probe` (игра в матче, драйвер загружен) пишет `nzl_probe.txt` рядом с
+`nzl_probe.exe`. С версии `deep-3` в нём, кроме цепочки и камеры:
+
+- `[walk]` — обход объектов: для лута, персонажей, машин, контейнеров и
+  `AimTarget` печатается каждое вложенное поле с **именем класса**, каждая строка
+  и каждый маленький int (кандидат в role/rarity enum). Именам лута и редкости
+  не хватало именно этого: они лежат во вложенных объектах, а не на первом
+  уровне, поэтому прежний дамп их не видел.
+- `[rig]` — **все** кости (до 64) с матрицами, а не первые 12: без этого нельзя
+  выбрать кость для aim.
+- `[lootid]` — до 40 объектов лута: id предмета (поле `InventoryItemDescription+0x10`)
+  и два соседних int — кандидаты в редкость.
+- `[rolechain]` — цепочка роли по шагам
+  (`char+0x40` → `+0x20` → `+0x20` → `+0x10` → `+0x18`) и обход полученного
+  `PlayerRoleDescription`.
+- `[aim]` — что лежит в `BattleModel+0x198` (класс объекта) и углы обзора
+  `BattleModel+0x40`.
+- `[views]`, `[players]`, `[loot]`, `[nicks]`, `[containers]` — как раньше.
+
+Отправлять: `nzl_probe.txt` (или `-Zip` через `.\NZL.bat report`, он кладёт дамп
+в архив).
+
 # NZL Studio — обзор проекта и handoff
 
 **Снимок контекста:** 2026-11-27. Этот README — сжатая рабочая запись проекта и договорённостей, не журнал переписки дословно. Основной язык общения — русский. Текущая сессия работает в ветке `arena/6d12f677-nngemes`; при продолжении не переключаться на другую ветку.
+
+## Карта папки: где что лежит
+
+| Путь | Что это |
+|---|---|
+| `NZL.bat` | единственная команда, которую надо помнить: `build`, `load`, `overlay`, `probe`, `report`, `clean` |
+| `docs\LIVE-RUN.md` | порядок запуска по шагам, что должно быть в выводе, что делать при багчеке |
+| `HANDOFF.md` | состояние работы: что сделано, что открыто, почему |
+| `nzl\` | исходники: `src\` (оверлей, проба), `include\`, `client\` (транспорт), `driver\` (драйвер), `tests\` (хостовые тесты) |
+| `tools\` | PowerShell-скрипты за `NZL.bat`: сборка, загрузка драйвера, отчёты, чистка |
+| `tests\` | старые Python-тесты локального API (legacy) |
+| `config.ini` | сохранённые настройки меню |
+| `_trash-<дата>\` | сюда `NZL.bat clean -Apply` складывает мусор; удаляется целиком вручную |
+
+Всё остальное в корне — артефакты прогонов (отчёты, пробы, старые сборки), их
+убирает `.\NZL.bat clean -Apply`.
 
 ## Коротко
 
@@ -36,11 +155,15 @@
 - [`cpp/`](cpp/) — небольшое независимое C++20 math/ESP ядро и host-тесты.
 - [`nzl/src/overlay_windows.cpp`](nzl/src/overlay_windows.cpp) — persistent UI, worker подключения, player/loot/car snapshots, проекция, ESP/aim.
 - [`nzl/src/chain.cpp`](nzl/src/chain.cpp), [`nzl/src/esp_pipeline.cpp`](nzl/src/esp_pipeline.cpp), [`nzl/include/nzl/`](nzl/include/nzl/) — цепочки игры, reader abstraction, проекция и общая ESP-логика.
-- [`nzl/client/`](nzl/client/), [`nzl/driver/`](nzl/driver/) — shared-memory клиент (`NaInit`, `NaBatchRead`, `NaScan`), kernel driver и `build_driver.bat` (MSVC + WDK).
+- [`nzl/client/`](nzl/client/), [`nzl/driver/`](nzl/driver/) — shared-memory клиент (`NaInit`, `NaBatchRead`, `NaScan`, `NaGetModule`), kernel driver и `build_driver.bat` (MSVC + WDK).
+- [`nzl/include/nzl/na_wire.h`](nzl/include/nzl/na_wire.h) — единственное определение wire-протокола (`NA_SHM`, команды, лимиты) + compile-time assert раскладки. Включается и драйвером, и клиентом.
+- [`nzl/include/nzl/na_validate.h`](nzl/include/nzl/na_validate.h), [`na_scan.h`](nzl/include/nzl/na_scan.h), [`na_pebwalk.h`](nzl/include/nzl/na_pebwalk.h) — переносимые проверки адресов, state machine kernel-скана и walk по PEB; компилируются и в ядро, и в host-тест.
+- [`nzl/tests/test_protocol.cpp`](nzl/tests/test_protocol.cpp) — 300k+ host-проверок протокола; [`nzl/driver/check_driver.sh`](nzl/driver/check_driver.sh) и [`nzl/client/check_client.sh`](nzl/client/check_client.sh) — syntax-гейты для двух половин протокола без Windows.
 - [`tools/NZL-BuildAll.ps1`](tools/NZL-BuildAll.ps1) — Windows build driver и NZL executables.
 - [`tools/NZL-LoadDriver.ps1`](tools/NZL-LoadDriver.ps1) — первичная загрузка или безопасное переиспользование транспорта.
 - [`tools/NZL-Package.ps1`](tools/NZL-Package.ps1) — генератор одного `NZL-Studio.bat` со встроенными `driver.sys`, `kdmapper.exe`, `nzl_overlay.exe`.
 - [`NZL-START.bat`](NZL-START.bat) — multi-file Windows launcher; `NZL-Studio.bat` создаётся package builder.
+- [`tools/NZL-Report.ps1`](tools/NZL-Report.ps1) — один txt со всем состоянием сборки (git, toolchain, `driver_build.log`, `LastTest.log`, `nzl_probe.txt`, BugCheck, хеши). `-Build` дополнительно прогоняет `NZL-BuildAll.ps1` с полным захватом вывода, `-CopyToDropbox` кладёт отчёт в Dropbox.
 - [`tools/NZL-Collect.ps1`](tools/NZL-Collect.ps1), [`tools/NZL-Dump.ps1`](tools/NZL-Dump.ps1), [`docs/EXTRACT.md`](docs/EXTRACT.md) — сбор fingerprint/dump для проверки build-specific данных; [`docs/ANALYSIS.md`](docs/ANALYSIS.md) — результаты анализа и тестов.
 
 ## Build и запуск на Windows
@@ -74,7 +197,7 @@ Driver вручную отображается kdmapper и остаётся за
 - Если меняется только `nzl_overlay.exe`, достаточно пересобрать overlay и запустить его заново.
 - Безопасной service-manager выгрузки/горячей замены ручного kdmapper map нет (`DriverUnload` не подключён). Для замены/снятия `driver.sys` или восстановления зависшего/неполного транспорта перезагрузка всё ещё может потребоваться.
 - Ранее были BSOD при разработке driver; не загружать второй экземпляр поверх первого и не экспериментировать с ручным unmap.
-- `NZL-SetKernelDump.ps1` запрашивает reboot только если параметры kernel dump ещё не установлены или изменились; повторный запуск с теми же настройками не должен требовать reboot.
+- `NZL-SetKernelDump.ps1` ничего не меняет и не просит reboot, если дампы уже kernel-класса: 1 (complete), 2 (kernel) или 7 (automatic). Windows по умолчанию ставит 7 — раньше из-за этого загрузка драйвера останавливалась на ровном месте (`exit 9`), теперь блокирует только `CrashDumpEnabled=0`.
 
 ## Игра и известные build-matched данные
 
@@ -86,7 +209,7 @@ Driver вручную отображается kdmapper и остаётся за
 - Dictionary reader берёт entries/count/stride/hash/value и x64 array capacity из профиля; `Count <= capacity`, верхний предел, hash/value pointers и ожидаемый класс персонажа проверяются до snapshot. Capacity читается целиком как x64 `size_t`.
 - Координаты активного owner-профиля — transform `+0x10/+0x14/+0x18`; отдельный dump `lm3684759` от 2026-11-22 использует `+0x10/+0x18/+0x20` и не является fallback. Неизвестные loot XYZ и все live-unverified HP/armor/role/loot/cars chains остаются закрыты.
 
-Перед использованием Windows-код сверяет размер и SHA-256 установленного `GameAssembly.dll` с записанным owner fingerprint, проверяет PE `SizeOfImage`/TypeInfo RVA и имена классов. При несовпадении профильные offsets блокируются без попытки подставить offsets другого билда. Это точное fingerprint-гейтирование, а не автоматическое обновление профиля; источник каждого значения и build-label должны оставаться видимыми в `game_profile.h`.
+Перед использованием Windows-код меряет размер **и** SHA-256 установленного `GameAssembly.dll` и сравнивает с owner fingerprint, затем проверяет PE `SizeOfImage`/TypeInfo RVA и имена классов. Несовпадение отпечатка — это статус, а не отказ: с round 25 файл хэшируется в любом случае, чтобы измеренный профиль кэшировался под правильным ключом, а решают имена TypeInfo-классов (см. `HANDOFF.md`, Round 25). Offsets другого билда не подставляются: каждый объект проверяется по runtime klass, а источник каждого значения и build-label остаются видимыми в `game_profile.h`.
 
 ## Что реализовано в исходнике и что подтверждено
 
@@ -99,6 +222,8 @@ Driver вручную отображается kdmapper и остаётся за
 | Aim | Hold key, FOV, smoothing, выбираемая Head/Chest/Pelvis точка, `SendInput` | Точки приближены высотами; настоящий bone targeting/visibility и live-работа не подтверждены |
 | Loot ESP | Снимок loot-позиций, дистанция и экранный маркер | Generic marker; название/тип предмета и offsets не подтверждены в актуальном матче |
 | Cars / radar | Снимок автомобилей, radar и настройки диапазона | Live-данные/геометрия требуют проверки |
+| Друзья / команда | Список ников в `nzl_settings.ini` (`friend=...`), `F7` пометить игрока у прицела, `Shift+F7` снять, `F8` очистить; страница Team в меню. Друг зелёный (`TEAM` в подписи) и **никогда** не цель аима | Автоопределения команды нет: в памяти нет клан/пати-поля (проверено по deep-2 дампу), ключ — ник |
+| Дома и защита | Дома: `BuildingModel` (+0x190), `PlotContainerModel` (+0x140), `PlotModel` (+0x150) — набор зависит от сцены. Защита: `SecurityPanelModel` (+0x0B8), `SecurityAlarmModel` (+0x030), `MetalDetectorModel` (+0x090). Рамка + дистанция, цвет по типу, точки на радаре | Позиция берётся из ребёнка `PositionModel` (+0x10, подтверждено на `PlotContainerModel`), запасной путь — поиск тройки float; в статусе `BUILD n (house .. panel .. alarm .. detect ..)` видно, сколько объектов реально получило позицию |
 | Visible only | Экранный/frustum фильтр | **Не** raycast и не проверка видимости через стены |
 | Instant pickup | Не включён | Явно исключён владельцем |
 
@@ -134,12 +259,255 @@ CULLED dead/far/proj/edge 0/0/23/0 | RD-FAIL 0 | CAM-FAIL 0/0/0 | FOV 90 VIEW 19
 - Kernel driver исторически вызывал BSOD во время разработки. Это не обычный service driver; сохранять kernel dump перед новыми kernel-side изменениями и никогда не делать второй kdmapper map поверх активного.
 - Не утверждать, что driver unload/reload или EAC-совместимость протестированы. Тесты и build checks не заменяют owner runtime.
 
+## Протокол драйвера: один заголовок, две стороны, host-тест
+
+Раскладка `NA_SHM` раньше была продублирована руками в `nzl/driver/sc.h` и `nzl/client/sc_client.h`. Любое расхождение (лишнее поле, другой pack, другая ширина `NTSTATUS`) сдвигает все последующие смещения, драйвер начинает читать VA клиента из чужого слота — это wild-адрес в `MmCopyVirtualMemory`, то есть ровно класс BSOD #1–#4. Теперь раскладка определена один раз в `na_wire.h`, а `NA_STATIC_ASSERT` внутри заголовка компилируется **обеими** сторонами: расхождение стало ошибкой сборки, а не синим экраном.
+
+Закреплённые смещения (`NA_SHM_OFF_*`): `region 0x34`, `items 0x54`, `data 0x454`, `sizeof 0x10454`. Первые два адреса из `0x1E`-дампов (`...0034`) и адрес из `0x50`-дампа (`...0454`) попадают точно в `region` и `data` — эти два значения закреплены тестом.
+
+Исправлено в этой итерации:
+
+- `NA_CMD_SCAN`: при заполнении `maxcand` в середине 64-КБ чанка resume-VA возвращался как начало чанка, следующий вызов находил те же кандидаты и возвращал тот же resume-VA — клиентский `while (next)` не завершался никогда. Теперь resume-VA = первый ещё не просмотренный qword, прогресс строгий, дубликатов и пропусков нет. Проверено property-тестом против brute-force эталона.
+- `NA_CMD_MODULE` был объявлен в обоих заголовках и реализован ни в одном: в `switch` воркера не было `case`, `NaGetModule()` всегда возвращал 0, выглядя рабочим API. Реализовано через PEB walk по `BaseDllName` (`na_pebwalk.h`) с чтением только через `MmCopyVirtualMemory`.
+- `g_active` выставлялся **после** `PsCreateSystemThread`: поток мог увидеть 0, выйти и оставить драйвер загруженным, с ключом в реестре и без единого ответа на команду.
+- `NaUnload` не был назначен в `DriverEntry` (мёртвый код). Назначен; при таймауте ожидания воркера view не размапливается, чтобы не освобождать память под работающим потоком.
+- `NaPeb` и `NaAlloc` получили проверки диапазона/размера.
+
+## Якоря IL2CPP: классы берутся у рантайма, а не сканом образа
+
+Профиль адресует классы через RVA (`Game` = 0x81B7710 и т.д.), и после каждого
+патча игры эти числа устаревают целиком. Раньше их восстанавливали перебором:
+проход по всему загруженному `GameAssembly` (148 МБ), каждый похожий на
+heap-указатель qword проверялся чтением имени класса по угаданному смещению.
+Отсюда и `0 class pointers reachable`, и «бюджет кандидатов кончился раньше
+правильного слота».
+
+`nzl/include/nzl/na_il2cpp.h` делает это иначе. `GameAssembly.dll` экспортирует
+API IL2CPP, и пять этих экспортов — однострочные геттеры:
+
+| экспорт | что даёт |
+|---|---|
+| `il2cpp_class_get_name(klass)` | смещение поля `klass->name` для этого билда |
+| `il2cpp_image_get_name(image)` | смещение `image->name` |
+| `il2cpp_image_get_class(image, i)` | смещение массива `image->types` |
+| `il2cpp_image_get_class_count(image)` | смещение `image->typeCount` |
+| `il2cpp_domain_get()` | глобал с указателем на `Il2CppDomain` |
+
+Дальше путь точный и без сканирования:
+
+```
+domain -> assemblies[] -> assembly->image -> image->name == "Assembly-CSharp.dll"
+       -> image->types[] -> klass->name == "Game"
+```
+
+Смещения не берутся из форумов: они декодируются из байтов самого стаба
+(`mov rax,[rcx+disp]`) и проверяются на живой памяти — валидная пара
+`(name, types)` обязана дать печатаемые имена у ≥80% первых 16 записей массива
+типов. Поэтому сдвиг `Il2CppClass::name` с +0x10 на +0x18 в новом билде
+обнаруживается, а не гадается. Обратный проход по записываемым секциям находит
+слоты `Il2CppClass* Foo_TypeInfo` и печатает строку `paste:` с готовыми RVA для
+`game_profile.h`.
+
+Если якорь не дал три обязательных класса, оверлей откатывается на старый скан
+образа; `probe` печатает `[il2cpp] exports N/5`, `[il2cpp] layout: ...` и
+`[il2cpp] paste: ...` до проверки RVA. Гейты и уровни доверия: `evidence=1` —
+декодировано из стаба, `evidence=2` — найдено перебором и подтверждено именами.
+
+## Апдейт игры: одна команда и один файл
+
+После патча игры ничего не нужно вписывать руками:
+
+```
+& "D:\NZL Rob run v2\NZL.bat" fix
+```
+
+`fix` делает `git pull --ff-only`, полную сборку (драйвер + приложения + host-тесты),
+затем `probe` (если драйвер загружен и игра запущена) и складывает строки
+`[il2cpp]`, `[field]`, `[chain]`, `[profile]`, `[klass]`, `[cache]`, `[root]`,
+`[classes]` из логов в `nzl_paste.txt`. Если `nzl_profile_cache.ini` появился,
+присылать ничего не нужно: оверлей применит его сам, а `nzl_paste.txt` нужен
+только когда профиль не сохранился - там будет причина.
+
+Что при этом измеряется, а не берётся из дампа:
+
+| строка | откуда |
+|---|---|
+| `[il2cpp] exports N/5`, `[il2cpp] layout: ...` | декодировано из стабов экспортов IL2CPP |
+| `[il2cpp] paste: Game=0x... ...` | слоты `Il2CppClass* Foo_TypeInfo` в записываемых секциях |
+| `[field] <Класс> поле=+0x.. ...` | `il2cpp_field_get_name` / `il2cpp_field_get_offset` + подобранная раскладка `klass->fields` |
+| `[chain] <Стадия> = +0x.. via field "..."` | живой объект: переход подтверждён классом цели |
+
+Цепочка собирается по идентичности классов (`nzl/include/nzl/na_il2cpp_chain.h`):
+
+```
+Game               --поле--> klass == GameModel
+GameModel          --поле--> klass == BattleModel
+BattleModel        --поле--> klass == BattleEntitiesModel / BattleCameraModel
+BattleEntitiesModel --поле--> klass == WorldEntitiesModel
+WorldEntitiesModel --поле--> Dictionary, первый value которой - BattleCharacterModel
+```
+
+Оверлей применяет найденное один раз за сессию (`retune_chain`), если профильная
+цепочка не прошла валидацию; что не подтвердилось - остаётся профильным. Ни один
+переход не принимается без проверки класса цели, поэтому «похожее поле» не может
+подменить настоящее.
+
+### Измеренное сохраняется: `nzl_profile_cache.ini`
+
+`probe` складывает всё измеренное в `nzl_profile_cache.ini` рядом с
+`nzl_probe.txt` (и рядом с `nzl_overlay.exe`, и в `%LOCALAPPDATA%\NZL` - оверлей
+ищет там же, где лог). В файле только то, что измерено на этом билде:
+
+```
+nzl_profile_cache=1
+build_size=0x8DA0000
+build_timestamp=0x6543ABCD
+build_sha256=2dc33269...b5cf
+flags=0xF
+type0=0x81B7710 ... type6=0x823FFD0
+class_name_off=0x10
+field_array_off=0x28 field_stride=0x20 field_name_off=0x0 field_offset_off=0x18
+chain0=0x28 chain1=0xD8 ... chain6=0x50
+chain_resolved=0x7F
+```
+
+Правила применения (`nzl/include/nzl/na_profile_cache.h`):
+
+- ключ билда - `build_sha256`; совпадения SHA достаточно, `build_size` +
+  `build_timestamp` (PE TimeDateStamp) достаточно вдвоём, один размер - **никогда**
+  (репак сохраняет размер);
+- несовпадение любой известной стороны - файл отбрасывается целиком, а не
+  частично: половина профиля от другого билда хуже, чем никакого;
+- каждая строка в логе оверлея начинается с `[cache]` и называет причину:
+  `[cache] HIT`, `[cache] saved ...`, `[cache] not applied: GameAssembly size
+  differs - the next measurement overwrites it`;
+- ключ в файле пишется до первого измерения, поэтому после патча файл
+  перезаписывается сам, без удаления руками.
+
+Что это дало на практике: после `NZL.bat fix` оверлей при следующем запуске
+берёт слоты классов, раскладку `FieldInfo` и переходы цепочки из файла и не
+платит за скан образа; если ключ не совпал - меряет заново и сохраняет.
+
+### `Profile class check failed: Game` - что это значит
+
+Строка означает ровно одно: слот `Il2CppClass* Game_TypeInfo` из профиля не
+приводит к классу, у которого имя `Game`. Причин две, и лечатся они по-разному:
+
+| что сломалось | признак | что делает инструмент |
+|---|---|---|
+| сдвинулся `Il2CppClass::name` (слот тот же) | по профильному `+0x10` читается мусор или чужое имя, по `+0x18` - `"Game"` | лестница, ступень 0: перебор `+0x10 +0x18 +0x08 +0x20 +0x28 +0x30 +0x38 +0x40` прямо по указателю из слота; найденное смещение применяется и сохраняется в `nzl_profile_cache.ini` |
+| сдвинулся сам слот (RVA) | ни одно из восьми смещений не даёт `"Game"` | `anchor_classes()` (экспорты IL2CPP → `image->types`), затем bounded-скан образа |
+
+Что попадает в лог (`nzl_overlay.txt`, тег `[classes]`):
+
+```
+[classes] Game: slot rva 0x81B7710 (klass=0x2245A0B0B40) name at slot = "GameModel" via +0x10, expected "Game"
+[classes] Il2CppClass::name is +0x18 in this build (profile says +0x10) - the TypeInfo slot is unchanged, classes are readable
+```
+
+или, если слот действительно уехал:
+
+```
+[classes] Game: slot rva 0x81B7710 (klass=0x0) slot not readable via +0x10, expected "Game"
+[il2cpp] anchor incomplete (3 of 7) - falling back to the image scan
+[NZL] Profile class check failed: Game (0 relocated by name; slot not readable)
+```
+
+Статус больше не печатается голым: в скобках стоит либо прочитанное имя, либо
+`slot not readable`, либо число перенесённых классов.
+
+Если не помог и скан образа, инструмент больше не верит профилю на слово о
+смещении имени: каждый найденный кандидат опрашивается сам
+(`na_il2cpp_class_name_any`, заголовок класса читается один раз, смещения
+пробуются по очереди), а в лог идёт гистограмма:
+
+```
+[classes] candidate klass=0x2245A0B0B40 slot rva=0x81B7710 name at +0x18 = "GameModel"
+[classes] relocation: 61842 candidate class pointers, 36150 pages (0 unreadable), 7 of 7 found by name (phase 1: 0, name offset +0x18)
+[classes] name offsets that produced a readable name: +0x18:612
+```
+
+### Перенос сборки на другой ПК: `.\NZL.bat transfer`
+
+`.\NZL.bat transfer` печатает паспорт папки (путь, ветка git, коммит, `rNN`),
+обновляет отпечаток `GameAssembly.dll`, собирает всё, проверяет, что exe не старше
+исходников, и складывает в `transfer\` архив исходников, архив собранных exe и
+`RESTORE.ps1` для другого ПК. Так «на компе старая сборка» перестаёт быть
+догадкой: версия, ветка и происхождение exe видны в одном месте.
+Подробно — `docs/TRANSFER.md`.
+
+### Какая сборка напечатала лог: `.\NZL.bat version`
+
+Каждая строка статуса теперь несёт идентификатор исходников: `[NZL r21] …`
+(`nzl/include/nzl/nzl_version.h`, `NZL_SOURCE_ROUND` / `NZL_SOURCE_ID`). Пролог
+`nzl_overlay.txt` — `NZL overlay … build=… source=r21`, проба печатает
+`[NZL Studio probe] source r21, …`.
+
+`.\NZL.bat version` сравнивает время сборки exe с самым свежим исходником и
+говорит прямо: `СТАРШЕ ИСХОДНИКОВ - пересобери: .\NZL.bat build`.
+
+И это уже не совет: `.\NZL.bat overlay`, `play` и `probe` **не запускаются**, если
+exe старше исходников или его нет —
+
+```
+[NZL] exe не соответствует исходникам - запуск остановлен.
+[NZL] приведи в порядок: .\NZL.bat fix   (или .\NZL.bat build)
+```
+
+`NZL.bat build` в конце сам вызывает ту же проверку и падает с `exit 3`, если
+бинарники не перезаписались (обычно их держит запущенный `nzl_overlay.exe`).
+Первая строка консоли оверлея — `[NZL r23] exe …built…`, до всех статусов.
+
+### Один апдейт не ломает всё: без экспортов IL2CPP
+
+Раскладка `FieldInfo` до раунда 22 бралась только из двух экспортируемых
+геттеров (`il2cpp_field_get_name` / `_get_offset`). Если апдейт меняет форму
+стабов, геттеры не декодируются и раньше это означало «цепочки в этой сессии не
+будет». Теперь при `[field] getters 0/2` раскладка доказывается самими объектами:
+в классах ищется массив `FieldInfo` (смещения `+0x28 +0x30 +0x20 +0x38 …`),
+страйд (`0x20 0x18 0x28 0x10 …`), поле имени (`+0x00 +0x08 +0x10 +0x18 +0x20
++0x28`) и поле смещения (`+0x18 +0x1C +0x20 +0x14`); кандидат принимается только
+если шесть полей дают шесть различных печатных имён и смещения в разумных
+пределах. В логе это `[field] layout probed on class slot 3`.
+
+### Логи уезжают сами: `.\NZL.bat drop`
+
+Каждый прогон копирует `nzl_overlay.txt` / `nzl_probe.txt` /
+`nzl_profile_cache.ini` в папку, которую машина и так синхронизирует:
+`%USERPROFILE%\Dropbox\NZL`, а если Dropbox нет - OneDrive, Яндекс.Диск или Google
+Drive; если нет ничего - остаётся `%TEMP%`. В логе это строка
+`[diag] logs mirror to … (via Dropbox)`. `.\NZL.bat drop` досылает вручную то же
+самое плюс `nzl_state.txt` (версия исходников и время сборки exe). Это появилось
+после случая 2026-12-01, когда присланные строки `[classes] run 0: rva=…` не
+существуют ни в одном коммите этого репозитория: чинился код, который у владельца
+не запускался. `probe` делает ту же
+проверку до `[field]` и печатает `[klass] Il2CppClass::name +0x18 confirmed on
+Game (slot 0x81B7710)` - эта строка и попадает в кэш.
+
+## Первое, что нужно проверить: это вообще этот проект?
+
+Первая строка любой команды:
+
+```
+[NZL] Project: D:\NZL Rob run v3\ source=r24
+```
+
+`source=unknown` означает, что в папке нет `nzl\include\nzl\nzl_version.h` — это
+не клон этого репозитория, и её exe ничего осмысленного про игру сказать не
+может. Именно так выглядела `D:\NZL Rob run v2` 2026-12-01: в её `tools\` не было
+`NZL-Fix.ps1`, `NZL-Version.ps1`, `NZL-Cache.ps1`, вербов `fix`/`version`/`cache`,
+а её оверлей печатал строки, которых нет ни в одном коммите здесь. Порядок
+переезда — `docs/RECOVER-OLD-COPY.md`.
+
 ## Проверки и текущий статус
 
 **В sandbox проверено:**
 
 - Direct host g++ C++20 builds/runs of `test_chain`, `test_pipeline`, `test_profile`, and the new `test_skeleton` all passed. These cover the bounded raw skeleton parser with synthetic FakeMemory data; they do not validate target-game values.
 - Python: `py_compile robrun.py` и `unittest discover -s tests -v`; 12 tests прошли ранее.
+- `nzl_il2cpp_tests` (host, g++ 12.2 C++20): 257 проверок, 0 падений — PE32+ заголовки, export directory, thunk'и `E9`/`FF 25`, декодер `mov [rcx+disp]`, обход `domain -> assemblies -> image -> types` на шести раскладках (включая "все поля сдвинуты", "экспорты вырезаны", "геттер декодируется в чужое поле", "образ объявляет 4 типа вместо 16"), поиск слотов RVA по записываемым секциям, бюджеты чтений и отказы на мусоре, измерение `FieldInfo` и подбор `klass->fields`, полная цепочка из семи переходов на синтетическом графе объектов и её обрыв с названной стадией.
+- `nzl_protocol_tests` (host, g++ 12.2 C++20): 300 272 проверки, 0 падений — раскладка `NA_SHM`, fuzz `na_user_range`/batch-предикатов, полнота скана против brute-force, отсутствие ливлока resume-VA, unreadable-страницы, byte-budget, PEB walk на синтетическом PEB. Прогнано также под ASan+UBSan.
+- `sh nzl/driver/check_driver.sh` — `sc_drv.c` целиком компилируется (`-Wall -Wextra -Werror`, WDK shim) exit 0; `sh nzl/client/check_client.sh` — `sc_client.cpp` exit 0.
 
 **На Windows владельца проверено:**
 

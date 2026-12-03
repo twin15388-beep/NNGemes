@@ -1,162 +1,178 @@
-<#
-NZL Studio - ONE-FILE package builder.
-Produces a single NZL-Studio.bat in the project root with driver.sys,
-kdmapper.exe and nzl_overlay.exe embedded as base64 inside the .bat.
-The recipient gets ONE file: double-click it, it self-elevates,
-extracts itself to %LOCALAPPDATA%\NZL-Studio on first use or package update
-(settings persist there), skips extraction on later runs, reuses an already
-loaded driver or maps it once via kdmapper, waits for the
-game, then starts the overlay.
-No zip, no folders, no Visual Studio / WDK on the recipient PC.
+﻿<#
+NZL Studio - ONE-FILE builder.
+
+Produces a single NZL-Studio.exe in the project root. NZL-Package appends an
+archive (driver.sys, kdmapper.exe, nzl_overlay.exe, default settings) to the
+native launcher src/nzl_launcher.cpp, so the recipient gets one executable:
+
+  - it asks for administrator rights itself,
+  - unpacks to %LOCALAPPDATA%\NZL-Studio (settings are never overwritten) and every
+    unpacked file is checked on disk, because antivirus deletes driver.sys,
+  - adds the install folder to the Defender exclusions by itself,
+  - switches kernel memory dumps on by itself,
+  - when memory integrity (HVCI) is on, offers to switch it off and restart,
+  - maps the driver with kdmapper only if it is not already loaded,
+  - opens the game through Steam on Enter, waits for it, starts the overlay.
+
+Nothing has to be configured by hand: on a fresh PC the recipient double-clicks
+this file and answers at most two questions (plus one restart if HVCI was on).
+
+The previous .bat package embedded the same files as base64 and unpacked them with
+a PowerShell one-liner; that is what kept failing on other machines (code pages,
+antivirus heuristics on a multi-megabyte .bat, cmd line limits). A native exe has
+none of those problems.
+
 Usage: powershell -ExecutionPolicy Bypass -File tools\NZL-Package.ps1
 #>
+$ErrorActionPreference = "Continue"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 function Write-Nzl([string]$m) { Write-Host "[NZL] $m" -ForegroundColor Magenta }
+
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
-$bin = @{
+$files = [ordered]@{
     "driver.sys"      = "nzl\driver\driver.sys"
     "kdmapper.exe"    = "nzl\driver\kdmapper.exe"
     "nzl_overlay.exe" = "build-nzl\Release\nzl_overlay.exe"
 }
-foreach ($k in $bin.Keys) {
-    if (-not (Test-Path $bin[$k])) {
-        Write-Nzl "FAIL: missing $($bin[$k]) - run tools\NZL-BuildAll.ps1 (and NZL-GetKdmapper.ps1) first."
+foreach ($name in $files.Keys) {
+    if (-not (Test-Path $files[$name])) {
+        Write-Nzl "FAIL: missing $($files[$name])"
+        if ($name -eq "kdmapper.exe") {
+            Write-Nzl "Get the mapper once:  .\NZL.bat getkdmapper"
+        } else {
+            Write-Nzl "Build first:  .\NZL.bat build"
+        }
         exit 2
     }
 }
 
-$hashParts = @()
-foreach ($name in @("driver.sys", "kdmapper.exe", "nzl_overlay.exe")) {
-    $filePath = Join-Path $root $bin[$name]
-    $fileHash = (Get-FileHash -Path $filePath -Algorithm SHA256).Hash
-    $hashParts += ("{0}:{1}" -f $name, $fileHash)
+# 1. The launcher. Built from src/nzl_launcher.cpp by the same CMake project as
+# the rest, so the recipient's exe is exactly the code in this repository.
+# Always rebuilt, not only when missing: packaging yesterday's launcher is how a
+# fix ends up "in the repository" but not in the file the owner runs.
+$launcherSource = Join-Path $root "nzl\src\nzl_launcher.cpp"
+$cmake = Get-Command cmake -ErrorAction SilentlyContinue
+if ($cmake -and (Test-Path "build-nzl\CMakeCache.txt")) {
+    Write-Nzl "Building the launcher (nzl_launcher)..."
+    & $cmake.Source --build build-nzl --config Release --target nzl_launcher | Out-Null
 }
-$sha = [System.Security.Cryptography.SHA256]::Create()
+$launcher = $null
+foreach ($candidate in @("build-nzl\Release\nzl_launcher.exe", "build-nzl\nzl_launcher.exe")) {
+    if (Test-Path $candidate) { $launcher = (Resolve-Path $candidate).Path; break }
+}
+if (-not $launcher) {
+    Write-Nzl "FAIL: nzl_launcher.exe is not built."
+    Write-Nzl "Run:  cmake --build build-nzl --config Release --target nzl_launcher"
+    exit 3
+}
+if ((Test-Path $launcherSource) -and
+    ((Get-Item $launcher).LastWriteTime -lt (Get-Item $launcherSource).LastWriteTime)) {
+    Write-Nzl "FAIL: nzl_launcher.exe is older than nzl_launcher.cpp - the package would not carry the current launcher."
+    Write-Nzl "Rebuild it:  cmake --build build-nzl --config Release --target nzl_launcher"
+    exit 3
+}
+Write-Nzl "Launcher: $launcher"
+
+# 2. The payload, in the layout nzl_launcher.cpp reads:
+#    u32 name_len, name, u64 data_len, data ... then u64 size, then "NZLPAK1\0".
+$settingsDefault = @"
+# NZL defaults installed by the one-file package.
+# Box height and shoulder width were measured from a screenshot of the game:
+# the model position is the feet point, the top of the head is 2.02 above it.
+head_height=2.02
+foot_offset=0
+shoulder_half=0.26
+fov_mode=1
+settings_rev=3
+"@
+$tempSettings = Join-Path $env:TEMP "nzl_settings.default.ini"
+[IO.File]::WriteAllText($tempSettings, $settingsDefault, [Text.Encoding]::UTF8)
+
+$payloadFiles = [ordered]@{
+    "driver.sys"              = $files["driver.sys"]
+    "kdmapper.exe"            = $files["kdmapper.exe"]
+    "nzl_overlay.exe"         = $files["nzl_overlay.exe"]
+    "nzl_settings.default.ini" = $tempSettings
+}
+
+# Any runtime DLL the compiler left next to the overlay has to travel with it.
+# The build links statically (MSVC /MT, gcc -static) so there should be none, but
+# a missing DLL is exactly the silent "works on my machine" failure that this
+# package exists to prevent - so if one appears, it is packed.
+$overlayDir = Split-Path $files["nzl_overlay.exe"] -Parent
+if ($overlayDir -and (Test-Path $overlayDir)) {
+    foreach ($dll in @(Get-ChildItem (Join-Path $overlayDir "*.dll") -ErrorAction SilentlyContinue)) {
+        $payloadFiles[$dll.Name] = $dll.FullName
+        Write-Nzl "  runtime DLL found next to the overlay, packing it: $($dll.Name)"
+    }
+}
+
+$memory = New-Object System.IO.MemoryStream
+$writer = New-Object System.IO.BinaryWriter($memory)
+$total = 0
+foreach ($name in $payloadFiles.Keys) {
+    $path = $payloadFiles[$name]
+    if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $root $path }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $nameBytes = [Text.Encoding]::UTF8.GetBytes($name)
+    $writer.Write([uint32]$nameBytes.Length)
+    $writer.Write($nameBytes)
+    $writer.Write([uint64]$bytes.Length)
+    $writer.Write($bytes)
+    $total += $bytes.Length
+    Write-Nzl ("  {0,-26} {1,10:N0} bytes" -f $name, $bytes.Length)
+}
+$writer.Flush()
+$payload = $memory.ToArray()
+
+# 3. launcher.exe + payload + trailer
+$out = Join-Path $root "NZL-Studio.exe"
+if (Test-Path $out) { Remove-Item $out -Force }
+$target = New-Object System.IO.FileStream($out, [IO.FileMode]::Create)
 try {
-    $manifestBytes = [Text.Encoding]::UTF8.GetBytes(($hashParts -join "`n"))
-    $manifestHash = $sha.ComputeHash($manifestBytes)
-    $packageId = ([BitConverter]::ToString($manifestHash)).Replace("-", "").ToLowerInvariant()
+    $launcherBytes = [IO.File]::ReadAllBytes($launcher)
+    $target.Write($launcherBytes, 0, $launcherBytes.Length)
+    $target.Write($payload, 0, $payload.Length)
+    $trailerWriter = New-Object System.IO.BinaryWriter($target)
+    $trailerWriter.Write([uint64]$payload.Length)
+    $trailerWriter.Write([Text.Encoding]::ASCII.GetBytes("NZLPAK1"))
+    $trailerWriter.Write([byte]0)
+    $trailerWriter.Flush()
 } finally {
-    $sha.Dispose()
+    $target.Dispose()
 }
 
-$template = @'
-@echo off
-chcp 65001 >nul
-title NZL Studio
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [NZL] Requesting administrator rights...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
-)
-set "NZLDIR=%LOCALAPPDATA%\NZL-Studio"
-if not exist "%NZLDIR%" mkdir "%NZLDIR%"
-set "NZL_PACKAGE_ID=__PACKAGE_ID__"
-set "NZL_INSTALLED_ID="
-set "NZL_NEED_EXTRACT=1"
-if exist "%NZLDIR%\package.id" for /f "usebackq delims=" %%A in ("%NZLDIR%\package.id") do set "NZL_INSTALLED_ID=%%A"
-if "%NZL_INSTALLED_ID%"=="%NZL_PACKAGE_ID%" set "NZL_NEED_EXTRACT=0"
-if not exist "%NZLDIR%\driver.sys" set "NZL_NEED_EXTRACT=1"
-if not exist "%NZLDIR%\kdmapper.exe" set "NZL_NEED_EXTRACT=1"
-if not exist "%NZLDIR%\nzl_overlay.exe" set "NZL_NEED_EXTRACT=1"
-if "%NZL_NEED_EXTRACT%"=="0" goto files_cached
-echo [NZL] Installing or updating package files...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText('%~f0'); $m=[regex]::Matches($t,'(?ms):::NZL_FILE (\S+)\s+([A-Za-z0-9+/=\s]+?):::NZL_END'); foreach($x in $m){ $b=[Convert]::FromBase64String(($x.Groups[2].Value -replace '\s','')); [IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA ('NZL-Studio\'+$x.Groups[1].Value)), $b) }"
-if errorlevel 1 goto extract_failed
-> "%NZLDIR%\package.id" echo %NZL_PACKAGE_ID%
-goto files_ready
-:extract_failed
-echo [NZL] Extract FAILED. Check the PowerShell error above.
-pause
-exit /b 1
-:files_cached
-echo [NZL] Package files are already current; skipping extraction.
-:files_ready
-if not exist "%NZLDIR%\nzl_overlay.exe" ( echo [NZL] Overlay EXE missing. & pause & exit /b 1 )
-echo [NZL] Files ready in %NZLDIR%
-reg query "HKLM\SYSTEM\NaCoreFilter" >nul 2>&1
-if errorlevel 1 goto load_driver
-reg query "HKLM\SYSTEM\NaCoreFilter" /v Key >nul 2>&1
-if errorlevel 1 goto driver_state_bad
-reg query "HKLM\SYSTEM\NaCoreFilter" /v Shm >nul 2>&1
-if errorlevel 1 goto driver_state_bad
-echo [NZL] Driver already loaded in this Windows session - reusing it.
-echo [NZL] No reboot is needed to relaunch the overlay.
-goto game
-:driver_state_bad
-echo [NZL] FAIL: driver registry state is incomplete. Refusing to map another copy.
-echo [NZL] Reboot Windows before trying to load the driver again.
-pause
-exit /b 1
-:load_driver
-tasklist /FI "IMAGENAME eq ROB RUN.exe" | find /I "ROB RUN.exe" >nul
-if %errorlevel% equ 0 (
-    echo [NZL] FAIL: ROB RUN is already running. Close the game,
-    echo [NZL] run this file again, and launch the game only when told.
-    pause
-    exit /b
-)
-powershell -NoProfile -Command "$dump=(Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -ErrorAction SilentlyContinue).CrashDumpEnabled; if ($dump -ne 2) { exit 1 }"
-if errorlevel 1 (
-    echo [NZL] Refusing to load driver: CrashDumpEnabled must be 2 (kernel dump).
-    echo [NZL] Enable the kernel dump and reboot before any future driver test.
-    pause
-    exit /b 9
-)
-echo [NZL] Loading driver...
-"%NZLDIR%\kdmapper.exe" "%NZLDIR%\driver.sys"
-timeout /t 2 /nobreak >nul
-reg query "HKLM\SYSTEM\NaCoreFilter" /v Key >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [NZL] FAIL: driver did not publish its key. Screenshot this window.
-    pause
-    exit /b
-)
-echo [NZL] Driver loaded OK.
-:game
-echo.
-echo [NZL] Choose how to start ROB RUN:
-echo [1] Launch it now through Steam (AppID 4262460)
-echo [2] I will launch it manually; keep waiting
-choice /C 12 /N /M "Select 1 or 2: "
-if errorlevel 2 goto waitgame
-echo [NZL] Opening ROB RUN through Steam...
-start "" "steam://rungameid/4262460"
-:waitgame
-echo [NZL] Waiting for ROB RUN.exe. No key press needed; Ctrl+C cancels.
-:waitgame_loop
-tasklist /FI "IMAGENAME eq ROB RUN.exe" /NH | find /I "ROB RUN.exe" >nul
-if errorlevel 1 (
-    timeout /t 2 /nobreak >nul
-    goto waitgame_loop
-)
-echo [NZL] Game process detected. Starting persistent app...
->> "%NZLDIR%\run.log" echo [%date% %time%] overlay starting
-"%NZLDIR%\nzl_overlay.exe"
-set "NZL_OVERLAY_EXIT=%ERRORLEVEL%"
-echo [NZL] Overlay returned exit code %NZL_OVERLAY_EXIT%.
->> "%NZLDIR%\run.log" echo [%date% %time%] overlay exit=%NZL_OVERLAY_EXIT%
-echo [NZL] Console will stay open so the exit status is visible.
-pause
-goto :eof
-__PAYLOAD__
-'@
-
-$payload = ""
-foreach ($name in @("driver.sys", "kdmapper.exe", "nzl_overlay.exe")) {
-    $bytes = [IO.File]::ReadAllBytes((Join-Path $root $bin[$name]))
-    $b64 = [Convert]::ToBase64String($bytes)
-    $wrapped = [regex]::Replace($b64, ".{76}", "`$0`r`n")
-    $payload += ":::NZL_FILE $name`r`n$wrapped`r`n:::NZL_END`r`n"
-    Write-Nzl "$name embedded ($($bytes.Length) bytes)"
+# 4. Verify the way the launcher reads it: trailer, size, magic.
+$check = [IO.File]::ReadAllBytes($out)
+$size = $check.Length
+$ok = $false
+if ($size -gt 32) {
+    $magic = [Text.Encoding]::ASCII.GetString($check, $size - 8, 7)
+    $declared = [BitConverter]::ToUInt64($check, $size - 16)
+    $ok = ($magic -eq "NZLPAK1") -and ($declared -eq [uint64]$payload.Length)
 }
-$out = Join-Path $root "NZL-Studio.bat"
-$rendered = $template.Replace("__PACKAGE_ID__", $packageId).Replace("__PAYLOAD__", $payload)
-[IO.File]::WriteAllText($out, $rendered, [Text.Encoding]::ASCII)
-Write-Nzl "Package ID: $packageId"
-Write-Nzl "ONE FILE ready: $out ($([math]::Round((Get-Item $out).Length/1MB,2)) MB)"
-Write-Nzl "Send ONLY this .bat. Recipient: double-click, admin prompt, choose Steam launch or manual wait; overlay starts automatically when ROB RUN opens."
+if (-not $ok) {
+    Write-Nzl "FAIL: the built file does not carry a valid payload."
+    exit 4
+}
+
+# Retired artefacts. The base64 .bat self-extractor and a zip of it are what get
+# launched by mistake when they are still lying next to the exe.
+foreach ($stale in @("NZL-Studio.bat", "NZL-Studio.zip")) {
+    $stalePath = Join-Path $root $stale
+    if (Test-Path $stalePath) {
+        Remove-Item $stalePath -Force -ErrorAction SilentlyContinue
+        Write-Nzl "Removed the retired ${stale}: NZL-Studio.exe replaces it."
+    }
+}
+
+$mb = [math]::Round((Get-Item $out).Length / 1MB, 2)
+$shaShort = ""
+try { $shaShort = (git -C $root rev-parse --short HEAD 2>$null) } catch {}
+Write-Nzl ("Payload: {0:N0} bytes in {1} files" -f $total, $payloadFiles.Count)
+Write-Nzl "ONE FILE ready: $out ($mb MB)"
+if ($shaShort) { Write-Nzl "Built from commit $shaShort." }
+Write-Nzl "Send ONLY this .exe. The recipient double-clicks it: UAC, unpack, driver, game, overlay."
 exit 0

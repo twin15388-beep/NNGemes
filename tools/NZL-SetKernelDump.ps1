@@ -14,12 +14,12 @@ if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 
 $key = "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl"
 $settings = Get-ItemProperty $key -ErrorAction SilentlyContinue
 $cur = $settings.CrashDumpEnabled
-$dumpFile = [string]$settings.DumpFile
-$miniDir = [string]$settings.MinidumpDir
-Write-Nzl "Текущий CrashDumpEnabled: $cur (1=complete, 2=kernel, 3=small, 7=auto)"
-$needsReboot = ($cur -ne 2) -or ($dumpFile -ne "C:\Windows\MEMORY.DMP") -or ($miniDir -ne "C:\Windows\Minidump")
-if (-not $needsReboot) {
-    Write-Nzl "Kernel dump уже настроен. Перезагрузка не нужна; не запускай этот setup при каждом старте."
+Write-Nzl "Текущий CrashDumpEnabled: $cur (0=none, 1=complete, 2=kernel, 3=small, 7=automatic)"
+# 1, 2 и 7 все дают kernel-память в C:\Windows\MEMORY.DMP - менять нечего.
+# 7 (automatic) ставит Windows по умолчанию, и это полноценный kernel-дамп.
+if ($cur -eq 1 -or $cur -eq 2 -or $cur -eq 7) {
+    Write-Nzl "Дамп с kernel-памятью уже включён (CrashDumpEnabled=$cur)."
+    Write-Nzl "Менять нечего и перезагрузка не нужна: можно сразу грузить драйвер."
     exit 0
 }
 Set-ItemProperty -Path $key -Name CrashDumpEnabled -Value 2 -Type DWord

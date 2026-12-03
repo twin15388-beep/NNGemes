@@ -1,4 +1,4 @@
-<#
+﻿<#
 NZL Studio - build everything (Windows, run from the project root).
 Builds the MSVC+WDK driver, all three x64 NZL applications, then runs the
 host-side C++ tests. A non-zero process exit means at least one requested
@@ -96,6 +96,41 @@ if ($cmakeCommand) {
     }
 } else {
     Write-Nzl "CTest skipped because CMake is unavailable."
+}
+
+# 4/4: the single shareable file. The owner asked for "one file to send to
+# somebody" and then could not find it, because packaging was a separate verb he
+# had to know about. Now every successful build leaves NZL-Studio.bat in the
+# project root and says so.
+if ($overallExit -eq 0) {
+    Write-Nzl "4/4 one-file package (NZL-Studio.exe)..."
+    $packageScript = Join-Path $root "tools\NZL-Package.ps1"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $packageScript
+    $packageExit = $LASTEXITCODE
+    $oneFile = Join-Path $root "NZL-Studio.exe"
+    if ($packageExit -eq 0 -and (Test-Path $oneFile)) {
+        $oneMb = [math]::Round((Get-Item $oneFile).Length / 1MB, 2)
+        Write-Nzl "ONE FILE: $oneFile ($oneMb MB) - send this single file to another PC."
+    } else {
+        Write-Nzl "one-file package NOT built (exit=$packageExit). Usual cause: kdmapper.exe or nzl_launcher.exe is missing."
+        Write-Nzl "Get it once with:  .\NZL.bat getkdmapper   then rerun  .\NZL.bat build"
+        # Packaging is a convenience, not part of the build contract.
+    }
+}
+
+# 5/5: prove the exe now matches the sources. A build that "succeeds" while the
+# old binaries stay in place is how a stale exe kept answering for a whole day:
+# the errors were real, but the thing being run was not the thing being built.
+if ($overallExit -eq 0) {
+    $versionScript = Join-Path $root "tools\NZL-Version.ps1"
+    if (Test-Path $versionScript) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $versionScript
+        if ($LASTEXITCODE -ne 0) {
+            Write-Nzl "exe in build-nzl\Release is not newer than the sources - the build did not overwrite the binaries (still running?)"
+            Write-Nzl "close nzl_overlay.exe / nzl_studio.exe and rerun .\NZL.bat build"
+            $overallExit = 3
+        }
+    }
 }
 
 if ($overallExit -eq 0) {

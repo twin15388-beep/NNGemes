@@ -48,6 +48,11 @@ struct BuildFingerprint {
 
 struct ChainOffsets {
   OffsetValue unity_entry_game{};
+  // BattleEntitiesModel._models, Dictionary<int, IEntityModel>: the battle's
+  // full entity list. WorldEntitiesModel._characters can hold only a handful of
+  // characters (3 in the owner's live match), so characters are also collected
+  // from here and merged by object address.
+  OffsetValue battle_entities_models{};
   OffsetValue game_game_model{};
   OffsetValue game_model_battle{};
   OffsetValue battle_model_entities{};
@@ -119,7 +124,7 @@ struct CameraOffsets {
   OffsetValue forward{};
   OffsetValue right{};
   OffsetValue up{};
-  OffsetValue field_of_view{};  // unknown in the current reference dump
+  OffsetValue field_of_view{};  // cot(vFov/2); see camera_fov_deg_from_cot()
 };
 
 struct OptionalFeatureOffsets {
@@ -135,6 +140,13 @@ struct OptionalFeatureOffsets {
   OffsetValue role_description{};
   OffsetValue role_index{};
   OffsetValue loot_dictionary{};
+  OffsetValue loot_node_dictionary{};
+  // Crates and boxes, and the world objects a player can hide inside (trash
+  // bin, wardrobe, toilet). Both were found in the owner's deep dump of
+  // 2026-11-28: WorldEntitiesModel+0x098 StaticLootObjectModel and +0x1B0
+  // HideObjectModel, 5 and 130 objects in that match.
+  OffsetValue static_loot_dictionary{};
+  OffsetValue hide_object_dictionary{};
   OffsetValue loot_transform{};
   OffsetValue loot_position_x{};
   OffsetValue loot_position_y{};
@@ -142,6 +154,32 @@ struct OptionalFeatureOffsets {
   OffsetValue cars_dictionary{};
   OffsetValue car_transform{};
   OffsetValue car_position{};
+  // Houses and the protection modules standing on them. All four are positions
+  // in the WorldEntitiesModel sweep of the owner's deep-2 dump, 2026-11-28:
+  // +0x190 BuildingModel (7), +0x0B8 SecurityPanelModel (4), +0x030
+  // SecurityAlarmModel (7), +0x090 MetalDetectorModel (2). The models carry no
+  // documented transform, so the same float-triple layout search that placed the
+  // loot places them; the offsets only say which dictionary to walk.
+  OffsetValue building_dictionary{};
+  OffsetValue security_panel_dictionary{};
+  OffsetValue security_alarm_dictionary{};
+  OffsetValue metal_detector_dictionary{};
+  // The other half of the world: a plot map (the owner's second 2026-11-28
+  // match) has no BuildingModel at all and shows +0x140 PlotContainerModel (8)
+  // and +0x150 PlotModel (2) instead. Same model family, different scene, so both
+  // sets are walked; an empty dictionary simply yields nothing.
+  OffsetValue plot_container_dictionary{};
+  OffsetValue plot_dictionary{};
+  // Town NPCs (guards, clerks). They are the "white civilians" on the game's own
+  // map: WorldEntitiesModel+0x120 VigilantNpcModel, 9 objects in the owner's
+  // 2026-11-28 dump. They are not BattleCharacterModel, so the player roster
+  // never contained them.
+  OffsetValue vigilant_npc_dictionary{};
+  // Death bags and the loot crates a despawned car leaves behind. Both are in the
+  // world-entities table, not in the loot dictionaries: ContainerModel 28 objects
+  // and VehicleLootModel 1 object in the owner's 2026-11-28 dump.
+  OffsetValue container_dictionary{};
+  OffsetValue vehicle_loot_dictionary{};
   // Nested features stay disabled until checked in a live match. Vehicle
   // fields have an exact-build SDK source and use runtime model-class gates;
   // this support flag does not claim that their live coordinates were tested.
@@ -197,7 +235,9 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
   // One build only. In particular, 0xD0 from build 26615022 is not a
   // fallback for this 0xD8 profile. The live attach path validates each
   // object klass at the selected offsets and reports the exact failed stage.
-  p.chain = {offset(0x28, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022"),
+  p.chain = {
+      offset(0x50, Evidence::SingleSource, "owner 2026-11-28 BattleEntitiesModel class dump: _models, Dictionary<int, IEntityModel>"),
+             offset(0x28, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022"),
              offset(0xD8, Evidence::OwnerFingerprint, "InsideExploit/rob-run-sdk@86baa8e/26866884 dump.cs; live GameModel klass gate"),
              offset(0x10, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba/RobRunExternal@0ef798f/26615022 + uxxx00@69c3cae/2026-11-23"),
              offset(0x90, Evidence::CrossChecked, "InsideExploit/rob-run-sdk@86baa8e/26866884 + justdoshiba@0ef798f/26615022 + lm3684759@21df822/dump-2026-11-22 + uxxx00@69c3cae/2026-11-23"),
@@ -267,7 +307,15 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
               offset(0x3C, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x48, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
               offset(0x54, Evidence::OwnerFingerprint, "owner live BattleCameraModel sample, build 26866884; uxxx00 headers 2026-11-23 corroborate"),
-              {}};
+              // 0x58, not 0x60. Both look like cotangents: +0x58 reads 0.971 / 0.997
+              // across three matches (90.2 .. 91.7 degrees vertical), while +0x60
+              // reads 1.95 .. 2.04 (52 degrees). The owner's live report settles it:
+              // at 52 degrees the boxes only appear near the crosshair and land on the
+              // floor, which is what a focal length that is too long does - every
+              // point is pushed away from the screen centre. 90 matches the default,
+              // the vertical extent of a correctly sized box, and the wider field the
+              // game actually renders.
+              offset(0x58, Evidence::OwnerFingerprint, "owner live BattleCameraModel samples 2026-11-28, three matches: 0.97092 / 0.99679 -> 90.2..91.7 deg vertical; +0x60 reads 1.95..2.04 and is NOT the field of view (owner report: ESP only near the crosshair, boxes on the floor)")};
 
   p.optional_features = {
       offset(0x10, Evidence::SingleSource, "owner SDK dump, build 26866884; HP/armor/role chains not live-verified"),
@@ -281,12 +329,24 @@ inline constexpr GameProfile kOwnerProfile26866884 = []() constexpr {
       offset(0x208, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
       offset(0x18, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
       offset(0x18, Evidence::SingleSource, "owner SDK dump, build 26866884; role chain not live-verified"),
-      offset(0x38, Evidence::SingleSource, "owner SDK dump, build 26866884; loot dictionary/layout not live-verified"),
+      offset(0xA0, Evidence::OwnerFingerprint, "owner live WorldEntitiesModel sweep: +0xA0 holds a 19-entry dictionary of RandomLootObjectModel; the SDK's 0x38 is an empty dictionary in this build"),
+      offset(0xB0, Evidence::OwnerFingerprint, "owner live WorldEntitiesModel sweep: +0xB0 holds a 59-entry dictionary of LootNodeModel"),
+      offset(0x98, Evidence::OwnerFingerprint, "owner deep dump 2026-11-28: WorldEntitiesModel+0x98 -> StaticLootObjectModel (crates/boxes), 5 objects in that match"),
+      offset(0x1B0, Evidence::OwnerFingerprint, "owner deep dump 2026-11-28: WorldEntitiesModel+0x1B0 -> HideObjectModel (hiding places), 130 objects in that match"),
       offset(0x20, Evidence::SingleSource, "owner SDK dump, build 26866884; loot transform not live-verified"),
       {}, {}, {},  // loot coordinate members are unknown; leave the feature gated off
       offset(0x60, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; WorldEntitiesModel._cars"),
       offset(0xC0, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; CarModel.Transform"),
-      offset(0x38, Evidence::SingleSource, "InsideExploit/rob-run-sdk@86baa8e/26866884/dump.cs; VehicleTransformModel center-of-mass position; runtime class/plausibility gates"),
+      offset(0x28, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-29 (world+0x060 CarModel x20): VehicleTransformModel floats at +0x28/+0x2C/+0x30 read -207.19 / 2.47 / -74.10, a street-level place in the same scene as the players; the SDK's 0x38 holds 0.0 in this build and yielded no cars at all"),
+      offset(0x190, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x190 -> BuildingModel (houses), 7 objects in that match"),
+      offset(0xB8, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0xB8 -> SecurityPanelModel (house protection panel), 4 objects"),
+      offset(0x30, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x30 -> SecurityAlarmModel (alarm module), 7 objects"),
+      offset(0x90, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x90 -> MetalDetectorModel, 2 objects"),
+      offset(0x140, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x140 -> PlotContainerModel, 8 objects; PlotContainerModel+0x38 is a PositionModel whose +0x10 vec3 is the plot location"),
+      offset(0x150, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28 (plot match): WorldEntitiesModel+0x150 -> PlotModel, 2 objects"),
+      offset(0x120, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x120 -> VigilantNpcModel (town NPCs), 9 objects"),
+      offset(0x020, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x020 -> ContainerModel (death bags), 28 objects"),
+      offset(0x040, Evidence::OwnerFingerprint, "owner deep-2 dump 2026-11-28: WorldEntitiesModel+0x040 -> VehicleLootModel (car loot crate), 1 object"),
       false, false, false, false, true};
 
   p.head_height_m = 1.80f;

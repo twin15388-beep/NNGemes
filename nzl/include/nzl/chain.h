@@ -41,6 +41,7 @@ struct Offsets {
   uint32_t max_dict_entries = 0;
   uint32_t char_id = 0;
   uint32_t char_transform = 0;
+  uint32_t battle_entities_models = 0;
   uint32_t char_is_dead = 0;
   uint32_t ctm_x = 0;
   uint32_t ctm_y = 0;
@@ -79,6 +80,7 @@ struct Offsets {
   uint32_t cam_fwd = 0;
   uint32_t cam_right = 0;
   uint32_t cam_up = 0;
+  uint32_t cam_fov = 0;
   uint32_t character_private_model = 0;
   uint32_t health_model = 0;
   uint32_t health_data = 0;
@@ -91,6 +93,9 @@ struct Offsets {
   uint32_t role_description = 0;
   uint32_t role_index = 0;
   uint32_t loot_dictionary = 0;
+  uint32_t loot_node_dictionary = 0;
+  uint32_t static_loot_dictionary = 0;
+  uint32_t hide_object_dictionary = 0;
   uint32_t loot_transform = 0;
   uint32_t loot_position_x = 0;
   uint32_t loot_position_y = 0;
@@ -99,9 +104,31 @@ struct Offsets {
   uint32_t cars_dictionary = 0;
   uint32_t car_transform = 0;
   uint32_t car_position = 0;
+  // Houses and their protection modules: dictionary offsets only, the position
+  // comes from the layout search (no documented transform on these models).
+  uint32_t building_dictionary = 0;
+  uint32_t security_panel_dictionary = 0;
+  uint32_t security_alarm_dictionary = 0;
+  uint32_t metal_detector_dictionary = 0;
+  // Plot map: houses are PlotContainerModel / PlotModel there instead of
+  // BuildingModel, so both families are enumerated and an empty one costs one
+  // pointer read.
+  uint32_t plot_container_dictionary = 0;
+  uint32_t plot_dictionary = 0;
+  uint32_t vigilant_npc_dictionary = 0;
+  uint32_t container_dictionary = 0;
+  uint32_t vehicle_loot_dictionary = 0;
   bool hp_live_verified = false;
   bool armor_live_verified = false;
   bool role_live_verified = false;
+  // The nested HP/armor/role chains carry SDK offsets that were never confirmed
+  // in a live match, which used to keep them switched off entirely. They are now
+  // read whenever the whole path is configured, and every value is range-checked
+  // on arrival: HP 1..100000, max HP 1..100000 and >= HP, armor 0/1, role 0..4.
+  // A wrong offset therefore yields nothing instead of a purple bar.
+  bool hp_chain = false;
+  bool armor_chain = false;
+  bool role_chain = false;
   bool loot_live_verified = false;
   bool cars_profile_supported = false;
   float head_height_m = 1.80f;
@@ -134,6 +161,7 @@ struct Offsets {
         max_dict_entries(p.dictionary.max_entries),
         char_id(profile_offset32(p.character.id)),
         char_transform(profile_offset32(p.character.transform)),
+        battle_entities_models(profile_offset32(p.chain.battle_entities_models)),
         char_is_dead(profile_offset32(p.character.is_dead)),
         ctm_x(profile_offset32(p.character.transform_x)),
         ctm_y(profile_offset32(p.character.transform_y)),
@@ -179,6 +207,7 @@ struct Offsets {
         cam_fwd(profile_offset32(p.camera.forward)),
         cam_right(profile_offset32(p.camera.right)),
         cam_up(profile_offset32(p.camera.up)),
+        cam_fov(profile_offset32(p.camera.field_of_view)),
         character_private_model(profile_offset32(p.optional_features.character_private_model)),
         health_model(profile_offset32(p.optional_features.health_model)),
         health_data(profile_offset32(p.optional_features.health_data)),
@@ -191,6 +220,9 @@ struct Offsets {
         role_description(profile_offset32(p.optional_features.role_description)),
         role_index(profile_offset32(p.optional_features.role_index)),
         loot_dictionary(profile_offset32(p.optional_features.loot_dictionary)),
+        loot_node_dictionary(profile_offset32(p.optional_features.loot_node_dictionary)),
+        static_loot_dictionary(profile_offset32(p.optional_features.static_loot_dictionary)),
+        hide_object_dictionary(profile_offset32(p.optional_features.hide_object_dictionary)),
         loot_transform(profile_offset32(p.optional_features.loot_transform)),
         loot_position_x(profile_offset32(p.optional_features.loot_position_x)),
         loot_position_y(profile_offset32(p.optional_features.loot_position_y)),
@@ -201,9 +233,27 @@ struct Offsets {
         cars_dictionary(profile_offset32(p.optional_features.cars_dictionary)),
         car_transform(profile_offset32(p.optional_features.car_transform)),
         car_position(profile_offset32(p.optional_features.car_position)),
+        building_dictionary(profile_offset32(p.optional_features.building_dictionary)),
+        security_panel_dictionary(profile_offset32(p.optional_features.security_panel_dictionary)),
+        security_alarm_dictionary(profile_offset32(p.optional_features.security_alarm_dictionary)),
+        metal_detector_dictionary(profile_offset32(p.optional_features.metal_detector_dictionary)),
+        plot_container_dictionary(profile_offset32(p.optional_features.plot_container_dictionary)),
+        plot_dictionary(profile_offset32(p.optional_features.plot_dictionary)),
+        vigilant_npc_dictionary(profile_offset32(p.optional_features.vigilant_npc_dictionary)),
+        container_dictionary(profile_offset32(p.optional_features.container_dictionary)),
+        vehicle_loot_dictionary(profile_offset32(p.optional_features.vehicle_loot_dictionary)),
         hp_live_verified(p.optional_features.hp_live_verified),
         armor_live_verified(p.optional_features.armor_live_verified),
         role_live_verified(p.optional_features.role_live_verified),
+        hp_chain(profile_offset32(p.optional_features.health_model) != 0 &&
+                 profile_offset32(p.optional_features.health_value) != 0 &&
+                 profile_offset32(p.optional_features.primitive_data) != 0),
+        armor_chain(profile_offset32(p.optional_features.armor_primitive) != 0 &&
+                    profile_offset32(p.optional_features.primitive_data) != 0 &&
+                    profile_offset32(p.optional_features.primitive_value) != 0),
+        role_chain(profile_offset32(p.optional_features.role_primitive) != 0 &&
+                   profile_offset32(p.optional_features.primitive_data) != 0 &&
+                   profile_offset32(p.optional_features.role_index) != 0),
         loot_live_verified(p.optional_features.loot_live_verified),
         cars_profile_supported(p.optional_features.cars_profile_supported),
         head_height_m(p.head_height_m),
@@ -226,4 +276,16 @@ std::optional<uint64_t> dict_value_at(const IMemory& m, const DictHeader& h,
                                       int index, const Offsets& o);
 std::optional<Vec3f> read_char_pos(const IMemory& m, uint64_t character, const Offsets& o);
 std::optional<Vec3f> read_vec3(const IMemory& m, uint64_t addr);
+// The camera model carries a Unity projection matrix. Its m00/m11 terms give
+// the exact horizontal and vertical cotangents, so the renderer stops guessing
+// FOV (90 deg) and aspect (overlay size) and projects with the game's numbers.
+struct ProjectionTerms {
+  uint32_t offset = 0;
+  float proj_x = 0, proj_y = 0; // m00, m11
+  float fov_y_deg = 0;
+};
+std::optional<ProjectionTerms> find_projection_matrix(const IMemory& m,
+                                                      uint64_t camera_model,
+                                                      uint32_t scan_end = 0x800,
+                                                      uint32_t step = 8);
 }
