@@ -522,26 +522,48 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
     return true;
   };
 
+  // Hard wall-clock budget for the name pass (the "budget 45 s" in the overlay's
+  // log line was a lie before: this loop never checked the clock). Without it an
+  // unreadable or huge region kept the driver busy for far longer than the caller
+  // promised, and END had to be used.
+  const auto names_deadline =
+      scan_t0 + std::chrono::milliseconds(limits.probe_budget_ms);
+  bool names_budget_hit = false;
   uint64_t scanned = 0;
   size_t regions_used = 0;
   for (const auto& region : search) {
+    if (names_budget_hit) break;
     if (!region.size || scanned >= limits.max_bytes) continue;
     if (metadata_base && region.base != metadata_base) continue;
+    if (std::chrono::steady_clock::now() >= names_deadline) {
+      names_budget_hit = true;
+      break;
+    }
     ++regions_used;
     uint64_t first = 0, last = region.size;
     if (metadata_string_base && region.base == metadata_base) {
       first = metadata_string_base - region.base;
       last = metadata_string_end - region.base;
     }
+    size_t consecutive_failures = 0;
     for (uint64_t offset = first; offset < last && scanned < limits.max_bytes;) {
+      if (std::chrono::steady_clock::now() >= names_deadline) {
+        names_budget_hit = true;
+        break;
+      }
       const size_t want =
           static_cast<size_t>(std::min<uint64_t>(limits.block, last - offset));
       const size_t got =
           name_detail::read_block(reader, region.base + offset, want, buffer.data());
       if (!got) {
+        // A region the driver cannot read at all must not be ground through
+        // 4 KiB at a time (12 failing driver calls per step). Give up on the
+        // region after a few bad steps instead.
+        if (++consecutive_failures >= 3) break;
         offset += 0x1000;
         continue;
       }
+      consecutive_failures = 0;
       scanned += got;
       if (!blob.empty()) {
         const uint64_t at = region.base + offset;
@@ -564,6 +586,8 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
     if (with_strings == wanted.size()) break;
     if (metadata_base) break;
   }
+  if (names_budget_hit)
+    report.notes.push_back("name scan: 45 s budget exhausted, using partial results");
 
   size_t names_with_strings = 0;
   size_t total_strings = 0;
