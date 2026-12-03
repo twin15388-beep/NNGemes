@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <dxgi.h>
+#include <d3d11.h>
 namespace nzl_internal {
 // Present hook (IDXGISwapChain::Present, index 8) via VMT.
 // Original bytes/VMT saved before patching; hook published only after every
