@@ -7264,24 +7264,38 @@ static std::vector<nzl::discover::Region> find_metadata_via_domain(
       return out;
     }
   }
-  for (size_t d = 0; d + 8 <= sizeof(domain_buf) && out.empty(); d += 8) {
+  // Bounded walk: a real Il2CppAssembly* array starts with at least two valid
+  // assembly pointers, and the image pointer of an assembly sits within the
+  // first 32 bytes of the object on every known runtime layout. Anything
+  // looser turned this into tens of thousands of driver round trips (the
+  // 45 s silence the owner saw); anything tighter finds nothing.
+  const size_t kOffsets[] = {0, 8, 16, 24};
+  size_t queries = 0;
+  constexpr size_t kMaxQueries = 256;
+  for (size_t d = 0; d + 8 <= sizeof(domain_buf) && out.empty() && queries < kMaxQueries; d += 8) {
     uint64_t arr = 0;
     std::memcpy(&arr, domain_buf + d, sizeof(arr));
     if (!nzl::plausible_ptr(arr)) continue;
     uint8_t arr_buf[0x100] = {};
     if (!mem.read(arr, arr_buf, sizeof(arr_buf))) continue;
-    for (size_t a = 0; a < sizeof(arr_buf) / 8 && out.empty(); ++a) {
+    uint64_t first = 0, second = 0;
+    std::memcpy(&first, arr_buf, sizeof(first));
+    std::memcpy(&second, arr_buf + 8, sizeof(second));
+    if (!nzl::plausible_ptr(first) || !nzl::plausible_ptr(second)) continue;  // not an assemblies array
+    for (size_t a = 0; a < sizeof(arr_buf) / 8 && out.empty() && queries < kMaxQueries; ++a) {
       uint64_t asm_va = 0;
       std::memcpy(&asm_va, arr_buf + a * 8, sizeof(asm_va));
       if (!nzl::plausible_ptr(asm_va)) continue;
       uint8_t asm_buf[0x60] = {};
       if (!mem.read(asm_va, asm_buf, sizeof(asm_buf))) continue;
-      for (size_t off = 0; off + 8 <= sizeof(asm_buf) && out.empty(); off += 8) {
+      for (const size_t off : kOffsets) {
         uint64_t img = 0;
         std::memcpy(&img, asm_buf + off, sizeof(img));
         if (!nzl::plausible_ptr(img)) continue;
         uint64_t def = 0;
         if (!mem.read(img, &def, sizeof(def)) || !nzl::plausible_ptr(def)) continue;
+        if (queries >= kMaxQueries) break;
+        ++queries;
         NaRegion r{};
         if (!NaQueryRegion(pid, def, &r)) continue;
         if (r.state != 0x1000 /* MEM_COMMIT */ || !r.base) continue;
@@ -7297,7 +7311,9 @@ static std::vector<nzl::discover::Region> find_metadata_via_domain(
       }
     }
   }
-  if (out.empty()) log_line("[fast-meta] no metadata region found via the domain walk\n");
+  if (out.empty())
+    log_line("[fast-meta] no metadata region found via the domain walk (%zu ZwQuery calls)\n",
+             queries);
   return out;
 }
 
