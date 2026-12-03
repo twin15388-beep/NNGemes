@@ -1375,7 +1375,10 @@ static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
                                             char* why, NA_U32 why_len)
 {
     NA_U8 raw[8];
-    NA_U64 types_va;
+    /* MSVC C4701: the probe loop below assigns this only on the found-path,
+     * and the not-found path returns early - but the compiler cannot prove
+     * that, so initialise it. Behaviour is unchanged. */
+    NA_U64 types_va = 0;
     NA_U32 type_count = NA_IL2CPP_MAX_TYPES, found, i, reads = 0;
 
     if (why && why_len) why[0] = '\0';
@@ -1389,13 +1392,13 @@ static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
     if (!L->class_name_off && L->class_name_evidence != NA_IL2CPP_EV_EXPORT_DECODE) {
         /* Fall back to the layouts Il2CppClass has used, ordered by how recently
          * they were seen: the walk requires an exact name match, so a wrong
-         * candidate costs reads, not correctness. */
+         * candidate costs reads, not correctness. Only the first candidate is
+         * probed: the old for-loop broke unconditionally on iteration one, so
+         * its tail was unreachable and MSVC flagged it (C4702). Same behaviour,
+         * no dead code. */
         static const NA_U32 k_name_offs[] = {0x10u, 0x18u, 0x08u, 0x20u};
-        for (i = 0; i < sizeof(k_name_offs) / sizeof(k_name_offs[0]); ++i) {
-            L->class_name_off = k_name_offs[i];
-            L->class_name_evidence = NA_IL2CPP_EV_PROBE;
-            break;
-        }
+        L->class_name_off = k_name_offs[0];
+        L->class_name_evidence = NA_IL2CPP_EV_PROBE;
         na_il2cpp_str_cat(why, why_len, "classes: class name offset not decoded, "
                                         "probing with +0x");
         if (why && why_len) {
