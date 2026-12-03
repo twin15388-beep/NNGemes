@@ -7524,6 +7524,12 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
     }
     log_line("[discover] %zu of %zu classes usable after the name scan\n", hits,
              wanted.size());
+    // The registrations path prints its field lines above; the name-scan path
+    // filled the same report structure and nobody printed its lines, so every
+    // live field dump of this discovery was invisible to the owner.
+    for (size_t i = 0; i < report.field_lines.size(); ++i)
+      log_line("[field] %s\n", report.field_lines[i].c_str());
+    log_line("[discover] fields total: %zu\n", report.fields.size());
   }
   // apply_patch edits a profile copy: the compiled-in owner profile is constexpr
   // and must stay the record of what was measured offline. The copy is where the

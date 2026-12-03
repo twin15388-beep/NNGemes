@@ -97,7 +97,17 @@ inline bool name_is(const std::string& field, const char* wanted) {
   std::string lhs = field;
   if (!lhs.empty() && lhs[0] == '_') lhs.erase(0, 1);
   for (char& ch : lhs) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  return lhs == wanted;
+  const std::string pattern = wanted;
+  // A leading '*' means "ends with": the build prefixes field names with the
+  // owner class ("BattleEntitiesModel _battleEntitiesModel"), so the exact
+  // field name is the type name with the class prefix - exact equality matched
+  // nothing on the 2026-12-03 build even though the fields were all there.
+  if (!pattern.empty() && pattern[0] == '*') {
+    const std::string suffix = pattern.substr(1);
+    return lhs.size() >= suffix.size() &&
+           lhs.compare(lhs.size() - suffix.size(), suffix.size(), suffix) == 0;
+  }
+  return lhs == pattern;
 }
 
 inline bool type_is(const std::string& type, const char* wanted) {
@@ -146,19 +156,22 @@ inline PatchResult apply_patch(nzl::game_profile::GameProfile& profile, const Re
       // declared type cannot always be read at runtime. The names below are the
       // SDK's own field names (recorded in game_profile.h's comments); they are
       // only used for slots no type rule claimed.
-      {"Game", nullptr, "gamemodel", kGameGameModel},
+      {"Game", nullptr, "*gamemodel", kGameGameModel},
       {"Game", nullptr, "game", kGameGameModel},
-      {"GameModel", nullptr, "battle", kGameModelBattle},
-      {"BattleModel", nullptr, "entities", kBattleModelEntities},
-      {"BattleModel", nullptr, "camera", kBattleModelCamera},
+      {"GameModel", nullptr, "*battlemodel", kGameModelBattle},
+      {"BattleModel", nullptr, "*battleentitiesmodel", kBattleModelEntities},
+      {"BattleModel", nullptr, "*cameramodel", kBattleModelCamera},
       {"BattleModel", nullptr, "world", kBattleEntitiesWorld},
       {"BattleEntitiesModel", nullptr, "worldentitiesmodel", kBattleEntitiesWorld},
       {"BattleEntitiesModel", nullptr, "models", kBattleEntitiesModels},
       {"WorldEntitiesModel", nullptr, "characters", kWorldEntitiesCharacters},
+      {"WorldEntitiesModel", nullptr, "*battlecharacters", kWorldEntitiesCharacters},
       {"BattleCharacterModel", nullptr, "transform", kCharacterTransform},
+      {"BattleCharacterModel", nullptr, "*transformmodel", kCharacterTransform},
       {"BattleCharacterModel", nullptr, "skeletonmodel", kSkeletonModel},
       {"BattleCharacterModel", nullptr, "id", kCharacterId},
-      {"BattleCharacterModel", nullptr, "entityid", kCharacterId},
+      {"BattleCharacterModel", nullptr, "*entityid", kCharacterId},
+      {"BattleCharacterModel", nullptr, "characterid", kCharacterId},
       {"BattleCharacterModel", nullptr, "isdead", kCharacterDead},
       {"BattleCharacterModel", nullptr, "dead", kCharacterDead},
   };
