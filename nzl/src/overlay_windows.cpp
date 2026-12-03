@@ -7254,21 +7254,58 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
     // change - only by a driver that cannot search. Hence the fallback.
     const size_t notes_before = report.notes.size();
     std::vector<nzl::discover::Region> regions;
+    // Fast path: the global-metadata blob starts with
+    //   sanity 0xFAB11BAF (bytes AF 1B B1 FA) + version 0x27 (v39)
+    // so the first qword of the blob is 0x00000027FAB11BAF. The driver's
+    // kernel-side NaScan finds it in committed MEM_PRIVATE regions in a handful
+    // of calls; enumerating every region of the process first (the old route)
+    // cost up to 60000 driver round trips and the session never got past it.
     {
+      constexpr uint64_t kMetadataMagicQword = 0x00000027FAB11BAFull;
+      uint64_t start = 0x10000;
+      uint64_t candidates[16] = {};
+      size_t magic_hits = 0;
+      while (start && magic_hits < 16 && !g_stop.load()) {
+        uint64_t next = 0;
+        const uint32_t found = NaScan(pid, kMetadataMagicQword, start, candidates,
+                                      16, &next);
+        for (uint32_t i = 0; i < found && magic_hits < 16; ++i, ++magic_hits) {
+          NaRegion region{};
+          if (NaQueryRegion(pid, candidates[i], &region) && region.base && region.size)
+            regions.push_back(nzl::discover::Region{region.base, region.size});
+          else
+            regions.push_back(nzl::discover::Region{candidates[i] & ~0xFFFull, 0x4000000ull});
+        }
+        if (!next || next <= start) break;
+        start = next;
+      }
+      log_line("[discover] metadata magic scan: %zu candidate(s), %zu region(s)\n",
+               magic_hits, regions.size());
+    }
+    // Fallback (metadata not MEM_PRIVATE or scan failed): bounded enumeration,
+    // only large readable regions, interruptible by END.
+    if (regions.empty()) {
       uint64_t address = 0x10000;
-      for (int i = 0; i < 60000 && address < 0x00007FFFFFFFFFFFull; ++i) {
+      int enumerated = 0;
+      for (int i = 0; i < 30000 && address < 0x00007FFFFFFFFFFFull && !g_stop.load(); ++i) {
         NaRegion region{};
         if (!NaQueryRegion(pid, address, &region)) break;
+        ++enumerated;
         const uint64_t next = region.base + (region.size ? region.size : 0x1000);
         if (next <= address) break;
         const uint32_t protection = region.protect & 0xFF;
         const bool readable = region.state == 0x1000 /* MEM_COMMIT */ &&
                               protection != 0x01 /* PAGE_NOACCESS */ && protection != 0x00 &&
                               !(region.protect & 0x100 /* PAGE_GUARD */);
-        if (readable && region.size)
+        if (readable && region.size >= 0x800000ull)  // >= 8 MiB: blob-sized only
           regions.push_back(nzl::discover::Region{region.base, region.size});
         address = next;
+        if (i > 0 && (i & 0x1FF) == 0)
+          log_line("[discover] enumerating regions: i=%d addr=0x%llX kept=%zu\n", i,
+                   static_cast<unsigned long long>(address), regions.size());
       }
+      log_line("[discover] region enumeration: %d queried, %zu blob-sized kept\n",
+               enumerated, regions.size());
     }
     struct NaValueFinder : nzl::discover::PointerFinder {
       uint32_t pid = 0;
