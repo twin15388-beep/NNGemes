@@ -98,15 +98,37 @@ static uint64_t find_gameassembly(DWORD pid) {
   // overlay sat on "Driver connected - waiting for GameAssembly" forever.
   // Scanning DOWN from the top of the user range hits them in seconds.
   uint64_t addr = 0x0000800000000000ULL - 0x10000;
+  int walked = 0;
   for (int i = 0; i < 16384; i++) {
     if (g_stop.load()) return 0;
     NaRegion r{};
-    if (!NaQueryRegion(pid, addr, &r)) break;
-    if (r.type == 0x1000000 && r.base && image_region_is_gameassembly(pid, r.base))
-      return r.base;
-    if (r.base == 0) break;
+    if (!NaQueryRegion(pid, addr, &r)) {
+      log_line("[find-ga] descending query failed at addr=0x%llX i=%d\n",
+               static_cast<unsigned long long>(addr), i);
+      break;
+    }
+    walked = i + 1;
+    if (r.type == 0x1000000 && r.base) {
+      uint16_t mz = 0;
+      NaRead(pid, r.base, &mz);
+      if (image_region_is_gameassembly(pid, r.base)) {
+        log_line("[find-ga] descending found GameAssembly at 0x%llX after %d regions\n",
+                 static_cast<unsigned long long>(r.base), walked);
+        return r.base;
+      }
+    }
+    if (r.base == 0) {
+      log_line("[find-ga] descending hit a zero base at i=%d addr=0x%llX\n", i,
+               static_cast<unsigned long long>(addr));
+      break;
+    }
     addr = r.base - 1;  // previous region (or the gap before it)
+    if (i > 0 && (i & 0x3FF) == 0)
+      log_line("[find-ga] descending: i=%d addr=0x%llX walked=%d\n", i,
+               static_cast<unsigned long long>(addr), walked);
   }
+  log_line("[find-ga] descending scan finished without a match (walked %d regions)\n",
+           walked);
   // Fallback: ascending scan near the exe (covers other ASLR layouts).
   uint64_t exe_base = NaGetBase(pid);
   for (int i = 0; i < 16384 && exe_base > 0x20000000ULL; i++) {
