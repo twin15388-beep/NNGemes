@@ -57,8 +57,8 @@ struct NameScanLimits {
   // owner's build that pass is the slowest thing in the session: 17 s went by inside
   // the first probes and the overlay looked hung. The budget stops the search and
   // uses whatever it has; the class table needs only one named class.
-  uint64_t probe_budget_ms = 45000;
-  size_t max_probe_names = 3;
+  uint64_t probe_budget_ms = 90000;
+  size_t max_probe_names = 7;
 };
 
 namespace name_detail {
@@ -692,7 +692,9 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
                              std::to_string(found.size()) + " pointers, " +
                              std::to_string(best.classes) + " classes, " +
                              std::to_string(static_cast<long long>(elapsed)) + " ms");
-      if (best.classes) break;
+      // Keep probing the remaining names even after one class validated: a
+      // validated name only proves the offset, it does not find the other six
+      // classes - those come from the table (or from their own probes).
       (void)before_hits;
     }
     report.notes.push_back("name scan: pointer search done by the driver's scanner");
@@ -800,7 +802,12 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
       lo = *std::min_element(sorted_strings.begin(), sorted_strings.end());
       hi = *std::max_element(sorted_strings.begin(), sorted_strings.end()) + 8192;
     }
-    for (size_t c = previous; c < report.classes.size() && report.classes.size() < wanted.size(); ++c) {
+    // One known class is enough to locate the single contiguous class table and
+    // harvest every wanted name from it; the loop over the other found classes
+    // used to re-read the same 12833 entries once per class (six 6-second passes
+    // in the live log) and found nothing new.
+    for (size_t c = previous; c < report.classes.size() && report.classes.size() < wanted.size();
+         ++c) {
       name_detail::ClassTable table;
       if (!name_detail::find_class_table(reader, finder, report.classes[c].klass,
                                          best.name_offset, lo, hi, 1u << 20, &table))
@@ -827,6 +834,7 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
                       static_cast<unsigned long long>(looked_at));
         report.notes.push_back(note);
       }
+      break;  // one table, one harvest
     }
   }
 
