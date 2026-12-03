@@ -4814,10 +4814,15 @@ static void log_line(const char* fmt, ...) {
   va_start(args, fmt);
   std::vsnprintf(buffer, sizeof(buffer), fmt, args);
   va_end(args);
-  std::fputs(buffer, stdout);
+  char line[1248];
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  std::snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u %s", st.wHour, st.wMinute,
+                st.wSecond, st.wMilliseconds, buffer);
+  std::fputs(line, stdout);
   std::fflush(stdout);
   if (g_overlay_log) {
-    std::fputs(buffer, g_overlay_log);
+    std::fputs(line, g_overlay_log);
     std::fflush(g_overlay_log);
   }
 }
