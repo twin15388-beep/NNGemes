@@ -8162,12 +8162,17 @@ static void esp_worker(Ctx* ui) {
       };
       uint32_t image_size = 0;
       if (!nzl::windows_profile::read_loaded_pe_size_of_image(ga, remote_read, image_size)) {
-        char status[192];
-        std::snprintf(status, sizeof(status),
-                      "Build profile blocked: PE header unreadable (SizeOfImage=0x%X)",
-                      image_size);
-        set_runtime(ui, pid, false, status, true);
-        Sleep(2000); continue;
+        // Tolerate like probe: PE header may be unreadable under EAC protection
+        // or after a patch. The class check below (name-based discovery) is the
+        // real gate; blocking here left the overlay stuck at SizeOfImage=0x0
+        // even though ga was found (2026-12-03 live run).
+        log_line("[profile] WARN: PE header unreadable at ga=0x%llX (SizeOfImage=0x%X) - continuing to class discovery\n",
+                 (unsigned long long)ga, image_size);
+        set_runtime(ui, pid, false, "PE header unreadable - checking classes anyway", true);
+        image_size = 0;
+      } else {
+        log_line("[profile] ga=0x%llX SizeOfImage=0x%X\n",
+                 (unsigned long long)ga, image_size);
       }
       // RVAs that no longer fit the new image are the same story as a changed
       // file: the build moved, the class relocation below finds the slots again.
