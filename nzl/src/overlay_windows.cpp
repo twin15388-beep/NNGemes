@@ -7777,6 +7777,71 @@ static size_t anchor_classes(nzl::IMemory& mem, uint64_t ga, uint32_t image_size
 
 
 
+// Printable C# identifier (backing-field brackets included), same rule the
+// discovery pass uses before it trusts a field-table entry.
+static bool field_name_printable(const char* s) {
+  if (!s || !*s) return false;
+  const char first = s[0];
+  if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
+        first == '_' || first == '<'))
+    return false;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p)
+    if (*p < 0x20 || *p > 0x7E) return false;
+  return true;
+}
+
+// The discovery pass on this build already proved the FieldInfo layout with a
+// parent-match walk on all seven chain classes: Il2CppClass::fields at +0x80,
+// FieldInfo entries 0x20 apart (name +0x00, type +0x08, parent +0x10, offset
+// +0x18). This wraps that measurement into na_il2cpp_fieldinfo so the chain
+// retune can use it instead of the wider export/array probe, which never
+// tried +0x80 and reported "field layout not found" 58 times in one session
+// on a build whose tables were readable all along. Not a guess: the same
+// acceptance rule the discovery pass applied (printable, distinct names plus a
+// parent pointer equal to the class on at least five of the first eight
+// entries) must hold here too, or the function reports failure.
+static bool probe_discovery_layout(na_il2cpp_read_fn read, void* ctx, NA_U64 klass,
+                                   na_il2cpp_fieldinfo* fi, size_t* parent_out) {
+  NA_U8 raw[8];
+  if (!read || !fi || !klass) return false;
+  if (!read(ctx, klass + 0x80, raw, sizeof(raw))) return false;
+  const NA_U64 table = na_il2cpp_u64(raw);
+  if (!na_il2cpp_heap_ptr(table)) return false;
+  char seen[8][NA_IL2CPP_MAX_NAME] = {};
+  NA_U32 printable = 0, parents = 0;
+  for (NA_U32 i = 0; i < 8; ++i) {
+    char text[NA_IL2CPP_MAX_NAME] = {0};
+    if (na_il2cpp_read_name_field(read, ctx, table + static_cast<NA_U64>(i) * 0x20, 0x00,
+                                  text, sizeof(text)) &&
+        field_name_printable(text)) {
+      na_il2cpp_str_set(seen[i], sizeof(seen[i]), text);
+      ++printable;
+    }
+    NA_U8 praw[8];
+    if (read(ctx, table + static_cast<NA_U64>(i) * 0x20 + 0x10, praw, sizeof(praw)) &&
+        na_il2cpp_u64(praw) == klass)
+      ++parents;
+  }
+  NA_U32 unique = 0;
+  for (NA_U32 i = 0; i < 8; ++i) {
+    if (!seen[i][0]) continue;
+    NA_U32 dup = 0;
+    for (NA_U32 j = 0; j < i; ++j)
+      if (seen[j][0] && na_il2cpp_streq(seen[j], seen[i])) dup = 1;
+    if (!dup) ++unique;
+  }
+  if (printable < 6 || unique < 6 || parents < 5) return false;
+  fi->class_fields_off = 0x80;
+  fi->stride = 0x20;
+  fi->name_off = 0x00;
+  fi->offset_off = 0x18;
+  fi->name_evidence = NA_IL2CPP_EV_PROBE;
+  fi->offset_evidence = NA_IL2CPP_EV_PROBE;
+  fi->stride_evidence = NA_IL2CPP_EV_PROBE;
+  if (parent_out) *parent_out = parents;
+  return true;
+}
+
 // Measures the FieldInfo layout on demand. anchor_classes() does this too, but
 // the chain can need it on a launch where the class RVAs in the profile were
 // still valid - in that case the anchor path never ran and the chain retune
@@ -7810,6 +7875,24 @@ static bool ensure_field_layout(nzl::IMemory& mem, uint64_t ga, const uint64_t k
              static_cast<unsigned>(got));
   }
   bool ok = false;
+  if (got < 2u) {
+    // The getters could not settle the layout, but the discovery pass already
+    // validated it on this build (parent match on all seven classes). Try
+    // exactly that measurement first; the wide probe below stays as the
+    // fallback for builds where the discovery tables cannot be re-read.
+    for (size_t i = 0; i < 7 && !ok && ga; ++i) {
+      if (!klass[i]) continue;
+      na_il2cpp_fieldinfo probe = fi;
+      size_t parents = 0;
+      if (probe_discovery_layout(read, &read_ctx, klass[i], &probe, &parents)) {
+        fi = probe;
+        ok = true;
+        log_line("[field] layout from the discovery-validated table on class slot %zu "
+                 "(klass->fields=+0x80, stride=0x20, parent match %zu)\n",
+                 i, parents);
+      }
+    }
+  }
   for (size_t i = 0; i < 7 && !ok && ga; ++i) {
     if (!klass[i]) continue;
     na_il2cpp_fieldinfo probe = fi;   // keeps whatever the exports managed to prove

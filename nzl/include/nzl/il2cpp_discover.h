@@ -495,10 +495,15 @@ inline void read_fields(Reader& reader, uint64_t klass, const std::string& owner
 
 // `registrations` is a list of (label, rva) for the code/metadata registration
 // structs. `wanted` are the class names to find, in output order.
+// 2026-12-04: the default went 96 -> 224. BattleModel on the 27096853 build has
+// 199 fields; the camera the chain hunts for lives at 0x358, past the 96 cap,
+// and the [patch] stage reported "no field for chain.battle_model_camera"
+// although the table was readable end to end. The walk still stops at the
+// first unreadable entry, so a smaller class is unaffected.
 inline Report discover(Reader& reader, uint64_t image_base, uint32_t image_size,
                        const std::vector<std::string>& wanted,
                        const std::vector<std::pair<std::string, uint64_t>>& registrations,
-                       int field_limit = 96) {
+                       int field_limit = 224) {
   Report report;
   if (!image_size || wanted.empty()) return report;
   const uint64_t image_end = image_base + image_size;

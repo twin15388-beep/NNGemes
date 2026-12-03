@@ -1508,7 +1508,12 @@ static inline NA_U32 na_il2cpp_find_classes(na_il2cpp_read_fn read, void* ctx,
  * produces really are printable, distinct field names with plausible offsets.
  */
 
-#define NA_IL2CPP_MAX_FIELDS 128u
+/* 2026-12-04: 128 -> 256. BattleModel on the 27096853 build has ~199 table
+ * entries (statics interleave with instance fields); the camera the retune
+ * hunts for lives at 0x358, whose entry index with statics included is close
+ * to the old cap. A too-small cap silently truncates the dump before the
+ * very field the chain needs. */
+#define NA_IL2CPP_MAX_FIELDS 256u
 
 typedef struct na_il2cpp_fieldinfo {
     NA_U32 name_off;          /* FieldInfo::name   */
@@ -1609,7 +1614,14 @@ static inline int na_il2cpp_probe_field_array(na_il2cpp_read_fn read, void* ctx,
                                               NA_U64 klass, na_il2cpp_fieldinfo* fi,
                                               char* why, NA_U32 why_len)
 {
-    static const NA_U32 k_array_offs[] = {0x28u, 0x30u, 0x20u, 0x38u, 0x40u, 0x48u,
+    /* 0x78/0x80/0x88 sit past the stock list: on the 2026-12-02 build
+     * (metadata v39) Il2CppClass::fields is at +0x80 - measured live, parent
+     * match on all seven chain classes (8/96/96/29/96/27/20), tables read back
+     * Game/<GameModel>k__BackingField=0xD8 and friends. The stock list never
+     * reached it, which is why the probe reported "no (array, stride, name)
+     * candidate" on a build whose tables were readable all along. */
+    static const NA_U32 k_array_offs[] = {0x80u, 0x78u, 0x88u,
+                                          0x28u, 0x30u, 0x20u, 0x38u, 0x40u, 0x48u,
                                           0x50u, 0x58u, 0x60u, 0x18u, 0x68u, 0x70u};
     static const NA_U32 k_strides[] = {0x20u, 0x18u, 0x28u, 0x10u, 0x30u, 0x38u, 0x40u};
     /* A patched FieldInfo can move its name pointer too; the export decoder
