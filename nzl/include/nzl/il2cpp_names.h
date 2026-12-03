@@ -469,23 +469,27 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
     metadata_base = region.base;
     metadata_end = region.base + region.size;
     // The blob starts with Il2CppGlobalMetadataHeader: sanity, version, then the
-    // string-literal and string tables as (offset, size) pairs. Only the string table
-    // holds class names, and it is a fraction of the 34 MB blob - reading it alone is
-    // the difference between 34 MB of transfers and 12 MB of them.
+    // string-literal and string tables as (offset, size) pairs.
+    //
+    // Unity 6 (metadata v39) moved the layout: header[6]/header[7] are the string
+    // offset and the string COUNT, not a (offset, byte size) pair. Reading
+    // header[7] bytes from header[6] produced a 31 989-byte window that held 0 of
+    // the wanted names on the 2026-12-03 live run ("0 names with a string"), and
+    // the whole fallback class search died on it. The class-name strings are a
+    // few kilobytes inside a 34 MB blob; scanning the whole blob costs a second
+    // and cannot be wrong.
     uint32_t header[8] = {};
-    if (reader.read(region.base, header, sizeof(header)) && header[0] == 0xFAB11BAFu &&
-        header[7] && static_cast<uint64_t>(header[6]) + header[7] <= region.size) {
-      metadata_string_base = region.base + header[6];
-      metadata_string_end = metadata_string_base + header[7];
-      char note[192];
-      std::snprintf(note, sizeof(note),
-                    "name scan: metadata v%u, string table at +0x%X, %u bytes",
-                    header[1], header[6], header[7]);
-      report.notes.push_back(note);
-    } else {
-      metadata_string_base = metadata_base;
-      metadata_string_end = metadata_end;
-    }
+    uint32_t metadata_version = 0;
+    if (reader.read(region.base, header, sizeof(header)) && header[0] == 0xFAB11BAFu)
+      metadata_version = header[1];
+    metadata_string_base = metadata_base;
+    metadata_string_end = metadata_end;
+    char note[192];
+    std::snprintf(note, sizeof(note),
+                  "name scan: metadata v%u, scanning whole blob (%llu bytes)",
+                  metadata_version,
+                  static_cast<unsigned long long>(metadata_end - metadata_base));
+    report.notes.push_back(note);
     report.notes.push_back("name scan: global-metadata found in memory");
     break;
   }
