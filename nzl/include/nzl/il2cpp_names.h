@@ -270,9 +270,26 @@ inline bool find_class_table(Reader& reader, PointerFinder* finder, uint64_t kno
       start -= chunk * 8;
       if ((end - start) / 8 > max_entries) break;
     }
-    while ((end - start) / 8 < max_entries &&
-           blob_words(reader, end, chunk, name_offset, lo, hi) >= chunk / 4) {
-      end += chunk * 8;
+    // Sparse runs of dead slots (stripped / generic types with no class pointer)
+    // used to stop the growth here, and the classes at the very end of the table
+    // (Game.dll) were simply cut off. Walk over up to two dead chunks at a time,
+    // but only if a live chunk follows; anything wider means the table really
+    // ended.
+    {
+      size_t dead = 0;
+      uint64_t at = end;
+      while (dead <= 2 && (at - start) / 8 + chunk <= max_entries) {
+        if (blob_words(reader, at, chunk, name_offset, lo, hi) >= chunk / 4) {
+          for (size_t i = 0; i <= dead; ++i) { end += chunk * 8; at += chunk * 8; }
+          dead = 0;
+          continue;
+        }
+        ++dead;
+        at += chunk * 8;
+        if (dead > 2) break;
+      }
+      // If nothing live ever followed the dead chunks, roll back to the last
+      // confirmed-alive end (end is only advanced inside the success branch).
     }
     const uint64_t entries = (end - start) / 8;
     if (entries <= 32) continue;
@@ -863,7 +880,22 @@ inline size_t discover_by_names(Reader& reader, const std::vector<Region>& regio
         const size_t count = std::min<size_t>(string_count[i], 2);
         for (size_t j = 0; j < count; ++j)
           finder->find(string_hits[i * limits.max_string_hits + j], found, 64);
-        for (const uint64_t address : found) hits.push_back(Hit{address, i});
+        for (const uint64_t address : found) {
+          hits.push_back(Hit{address, i});
+          char cand[256];
+          if (address >= best.name_offset &&
+              name_detail::module_of_class(reader, address - best.name_offset,
+                                           nullptr).empty())
+            std::snprintf(cand, sizeof(cand),
+                          "name scan: candidate %s @0x%llX rejected: module_of_class",
+                          wanted[i].c_str(), static_cast<unsigned long long>(address));
+          else
+            std::snprintf(cand, sizeof(cand),
+                          "name scan: candidate %s @0x%llX passed module_of_class (+0x%X)",
+                          wanted[i].c_str(), static_cast<unsigned long long>(address),
+                          best.name_offset);
+          report.notes.push_back(cand);
+        }
         if (progress) progress(scanned, regions_used, "pointers");
         validate();
         report.notes.push_back("name scan: targeted probe " + wanted[i] + " -> " +
