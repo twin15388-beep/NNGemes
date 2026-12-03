@@ -91,63 +91,75 @@ static bool image_region_is_gameassembly(DWORD pid, uint64_t base) {
   return _stricmp(name, "GameAssembly.dll") == 0;
 }
 static uint64_t find_gameassembly(DWORD pid) {
-  // This build maps its modules at the very top of the user range:
-  // ROB RUN.exe at 0x7FF68DC20000, GameAssembly.dll at 0x7FFE49100000
-  // (probe 2026-12-03). Scanning upward from 0x10000 has to walk every region
-  // below them and never finished within the old 16384-region budget, so the
-  // overlay sat on "Driver connected - waiting for GameAssembly" forever.
-  // Scanning DOWN from the top of the user range hits them in seconds.
-  uint64_t addr = 0x0000800000000000ULL - 0x10000;
-  int walked = 0;
-  for (int i = 0; i < 16384; i++) {
-    if (g_stop.load()) return 0;
-    NaRegion r{};
-    if (!NaQueryRegion(pid, addr, &r)) {
-      log_line("[find-ga] descending query failed at addr=0x%llX i=%d\n",
-               static_cast<unsigned long long>(addr), i);
-      break;
-    }
-    walked = i + 1;
-    if (r.type == 0x1000000 && r.base) {
-      uint16_t mz = 0;
-      NaRead(pid, r.base, &mz);
-      if (image_region_is_gameassembly(pid, r.base)) {
-        log_line("[find-ga] descending found GameAssembly at 0x%llX after %d regions\n",
-                 static_cast<unsigned long long>(r.base), walked);
+  // The Sharedmem driver's NaQueryRegion (ZwQueryVirtualMemory under the hood)
+  // works at the exe and below it, but fails at the very top of the user range
+  // (live log 2026-12-03: query failed at 0x7FFFFFFF0000 i=0). So the scan is
+  // anchored to the exe: first upwards (GameAssembly.dll was mapped at
+  // 0x7FFE49100000 while the exe was at 0x7FF68DC20000 on this build), then
+  // downwards to the low end of the user range.
+  const uint64_t exe_base = NaGetBase(pid);
+  if (exe_base < 0x20000000ULL) {
+    log_line("[find-ga] exe base unavailable (0x%llX)\n",
+             static_cast<unsigned long long>(exe_base));
+    return 0;
+  }
+  // Pass 1: ascending from the exe to the top of the user range.
+  {
+    uint64_t cursor = exe_base;
+    for (int i = 0; i < 16384; ++i) {
+      if (g_stop.load()) return 0;
+      NaRegion r{};
+      if (!NaQueryRegion(pid, cursor, &r)) {
+        log_line("[find-ga] ascending query failed at 0x%llX i=%d\n",
+                 static_cast<unsigned long long>(cursor), i);
+        break;
+      }
+      if (r.type == 0x1000000 && r.base &&
+          image_region_is_gameassembly(pid, r.base)) {
+        log_line("[find-ga] ascending found GameAssembly at 0x%llX after %d regions\n",
+                 static_cast<unsigned long long>(r.base), i + 1);
         return r.base;
       }
-    }
-    if (r.base == 0) {
-      log_line("[find-ga] descending hit a zero base at i=%d addr=0x%llX\n", i,
-               static_cast<unsigned long long>(addr));
-      break;
-    }
-    addr = r.base - 1;  // previous region (or the gap before it)
-    if (i > 0 && (i & 0x3FF) == 0)
-      log_line("[find-ga] descending: i=%d addr=0x%llX walked=%d\n", i,
-               static_cast<unsigned long long>(addr), walked);
-  }
-  log_line("[find-ga] descending scan finished without a match (walked %d regions)\n",
-           walked);
-  // Fallback: ascending scan near the exe (covers other ASLR layouts).
-  uint64_t exe_base = NaGetBase(pid);
-  for (int i = 0; i < 16384 && exe_base > 0x20000000ULL; i++) {
-    if (g_stop.load()) return 0;
-    uint64_t scan_end = exe_base + 0x20000000ULL;
-    NaRegion r{};
-    uint64_t cursor = exe_base - 0x20000000ULL;
-    // one ascending pass, then stop (cheap: ±512MB around the exe)
-    for (;;) {
-      if (g_stop.load()) return 0;
-      if (!NaQueryRegion(pid, cursor, &r)) break;
-      uint64_t next = r.base + (r.size ? r.size : 0x1000);
-      if (next <= cursor) break;
+      const uint64_t next = r.base + (r.size ? r.size : 0x1000);
+      if (next <= cursor) {
+        log_line("[find-ga] ascending stalled at 0x%llX i=%d\n",
+                 static_cast<unsigned long long>(cursor), i);
+        break;
+      }
       cursor = next;
-      if (r.type == 0x1000000 && r.base && image_region_is_gameassembly(pid, r.base))
-        return r.base;
-      if (cursor >= scan_end) break;
+      if (i > 0 && (i & 0x3FF) == 0)
+        log_line("[find-ga] ascending: i=%d addr=0x%llX\n", i,
+                 static_cast<unsigned long long>(cursor));
     }
-    break;
+    log_line("[find-ga] ascending pass finished without a match\n");
+  }
+  // Pass 2: descending from the exe to the bottom of the user range.
+  {
+    uint64_t cursor = exe_base;
+    for (int i = 0; i < 16384; ++i) {
+      if (g_stop.load()) return 0;
+      NaRegion r{};
+      if (!NaQueryRegion(pid, cursor, &r)) {
+        log_line("[find-ga] descending query failed at 0x%llX i=%d\n",
+                 static_cast<unsigned long long>(cursor), i);
+        break;
+      }
+      if (r.type == 0x1000000 && r.base &&
+          image_region_is_gameassembly(pid, r.base)) {
+        log_line("[find-ga] descending found GameAssembly at 0x%llX after %d regions\n",
+                 static_cast<unsigned long long>(r.base), i + 1);
+        return r.base;
+      }
+      if (r.base == 0) {
+        log_line("[find-ga] descending reached the bottom at i=%d\n", i);
+        break;
+      }
+      cursor = r.base - 1;
+      if (i > 0 && (i & 0x3FF) == 0)
+        log_line("[find-ga] descending: i=%d addr=0x%llX\n", i,
+                 static_cast<unsigned long long>(cursor));
+    }
+    log_line("[find-ga] descending pass finished without a match\n");
   }
   return 0;
 }
