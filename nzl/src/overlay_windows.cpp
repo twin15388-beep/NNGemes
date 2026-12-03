@@ -8175,6 +8175,7 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
     const uint32_t found = NaScan(pid, klass[0], start, candidates, 256, &next);
     for (uint32_t i = 0; i < found && !g_stop.load(); ++i) {
       auto candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
+      const char* first_stage = candidate.stage.c_str();
       // After a patch the classes resolve but the profile's field offsets do
       // not, so every candidate fails here and the scan runs forever - which the
       // owner saw as "it does not read the game, ESP does not work". Before
@@ -8186,9 +8187,19 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
         if (retune_chain(mem, ga, candidates[i], klass, off)) {
           chain_retuned = true;
           candidate = nzl::resolve_chain_from_game(mem, candidates[i], off);
+          log_line("[scan] retune applied; candidate 0x%llX chain now ok=%d stage=%s\n",
+                   static_cast<unsigned long long>(candidates[i]), candidate.ok ? 1 : 0,
+                   candidate.stage.c_str());
+        } else {
+          log_line("[scan] retune failed for candidate 0x%llX (chain stage=%s)\n",
+                   static_cast<unsigned long long>(candidates[i]), first_stage);
         }
       }
-      if (!candidate.ok) continue;
+      if (!candidate.ok) {
+        log_line("[scan] candidate 0x%llX rejected: chain stage=%s\n",
+                 static_cast<unsigned long long>(candidates[i]), candidate.stage.c_str());
+        continue;
+      }
       // The dictionary decides, not the class pointers. The scan already found
       // this object by the game class, so a resolved chain whose roster dictionary
       // lists players is the match - the six-pointer class test rejected the two
@@ -8196,7 +8207,17 @@ static uint64_t find_live_game(nzl::DriverMemory& mem, DWORD pid, uint64_t ga,
       // thirty-nine regions finding nothing, which the owner saw as the ESP
       // flickering on and off while "Waiting for validated battle object".
       const auto roster = nzl::read_dict(mem, candidate.dict, off);
-      if (!roster || roster->count <= 0) continue;
+      if (!roster) {
+        log_line("[scan] candidate 0x%llX rejected: dictionary at 0x%llX unreadable\n",
+                 static_cast<unsigned long long>(candidates[i]),
+                 static_cast<unsigned long long>(candidate.dict));
+        continue;
+      }
+      if (roster->count <= 0) {
+        log_line("[scan] candidate 0x%llX rejected: roster count=%d (not in an active match?)\n",
+                 static_cast<unsigned long long>(candidates[i]), roster->count);
+        continue;
+      }
       if (!chain_classes_match(mem, candidate, klass))
         log_line("[scan] candidate 0x%llX has %d players but disagrees on a class - "
                  "using it anyway\n",
