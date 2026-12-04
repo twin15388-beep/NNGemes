@@ -577,6 +577,10 @@ struct Ctx {
   float aim_react_ms = 120.0f;
   float aim_jitter_px = 0.0f;
   float aim_lead_ms = 60.0f;  // ping/velocity prediction window
+  // Round 27: the head-joint lift is a live setting, not a hard guess. The rig's
+  // head bone sits near the top of the skull; +0.02 m centres the reticle on the
+  // head. The owner calibrates it in the menu (AIM -> Head lift) without a rebuild.
+  float aim_head_lift_m = 0.02f;
   bool aim_visible_only = true; // only lock people actually inside the frame
   bool show_dead = false, show_boxes = true, show_skeleton = true,
        show_text = true, show_hp = true, show_armor = true,
@@ -3608,9 +3612,14 @@ static uint64_t loot_item_description(Ctx& c, uint64_t object) {
     return value && nzl::plausible_ptr(*value) ? *value : 0;
   };
   const auto is_item = [&](uint64_t address) {
-    return address != 0 &&
+    if (!address) return false;
+    // InventoryItemDescription (loot nodes / hands) and LootObjectItemDescription
+    // (ground random loot) both carry the item id at +0x10. The class name is
+    // cached per klass, so the second test is a cache hit, not another read.
+    return object_klass_name_is(*c.mem, address, c.off.il2cpp_class_name,
+                                "InventoryItemDescription", &c.class_name_cache) ||
            object_klass_name_is(*c.mem, address, c.off.il2cpp_class_name,
-                                "InventoryItemDescription");
+                                "LootObjectItemDescription", &c.class_name_cache);
   };
   // Round 27: the model's Description slot moved to +0x20 on build 148396544
   // (owner probe [loot]: RandomLootObjectModel+0x20 -> RandomLootObjectDescription).
@@ -3622,6 +3631,18 @@ static uint64_t loot_item_description(Ctx& c, uint64_t object) {
   if (object <= UINT64_MAX - desc_offset) {
     const uint64_t candidate = ptr(object + desc_offset);
     if (is_item(candidate)) return candidate;
+  }
+  // Round 27: ground random loot names itself through its reference chain -
+  // RandomLootObjectModel+0x18 -> ReferenceData`1 -> +0x18 ->
+  // LootObjectItemDescription, whose +0x10 id is the real item ("perfume_3").
+  // Verified in the owner probe [walk]; this turns a generic "LOOT" diamond into
+  // a named ground item instead of leaving the owner guessing what it is.
+  if (object <= UINT64_MAX - 0x18) {
+    const uint64_t ref = ptr(object + 0x18);
+    if (ref && ref <= UINT64_MAX - 0x18) {
+      const uint64_t candidate = ptr(ref + 0x18);
+      if (is_item(candidate)) return candidate;
+    }
   }
   for (uint32_t field : {0x68u, 0x128u, 0xA8u}) {
     if (object > UINT64_MAX - field) continue;
@@ -4942,6 +4963,7 @@ static void save_settings(Ctx& c) {
                c.fov, c.max_dist, c.radar_range, c.aim_fov, c.aim_smooth, c.head_height_m);
   std::fprintf(f, "foot_offset=%.2f\nshoulder_half=%.3f\nloot_range=%.0f\n",
                c.foot_offset_m, static_cast<double>(c.shoulder_half_m), c.loot_range_m);
+  std::fprintf(f, "aim_head_lift=%.3f\n", static_cast<double>(c.aim_head_lift_m));
   std::fprintf(f, "auto_fov=%d\nfov_mode=%d\nproj_scale_x=%.3f\nproj_scale_y=%.3f\ncam_lead_frames=%d\ncam_predict=%d\ncam_lead_bias_ms=%.1f\neye_offset_m=%.3f\nsettings_rev=%d\nrole_colors=%d\nbox_corners=%d\naim_random=%d\naim_skip_vehicle=%d\naim_vehicles=%d\naim_react_ms=%.0f\naim_jitter_px=%.1f\naim_lead_ms=%.0f\naim_visible_only=%d\nshow_dead=%d\nboxes=%d\nskeleton=%d\nlabels=%d\nhp=%d\narmor=%d\nroles=%d\nloot=%d\ncars=%d\nradar=%d\ntracers=%d\naim=%d\nbasis_quat=%d\nvisible_only=%d\naim_bone=%d\naim_key=%d\nmenu_key=%d\n",
                c.auto_fov, c.fov_mode, static_cast<double>(c.proj_scale_x),
                static_cast<double>(c.proj_scale_y), c.cam_lead_frames,
@@ -5030,6 +5052,7 @@ static void load_settings(Ctx& c) {
     else if (k == "aim_react_ms") c.aim_react_ms = std::clamp((float)val, 0.0f, 1000.0f);
     else if (k == "aim_jitter_px") c.aim_jitter_px = std::clamp((float)val, 0.0f, 20.0f);
     else if (k == "aim_lead_ms") c.aim_lead_ms = std::clamp((float)val, 0.0f, 300.0f);
+    else if (k == "aim_head_lift") c.aim_head_lift_m = std::clamp((float)val, -0.10f, 0.20f);
     else if (k == "aim_visible_only") c.aim_visible_only = val != 0;
     else if (k == "basis_quat") c.basis_quat = val != 0; else if (k == "visible_only") c.visible_only = val != 0;
     else if (k == "aim_bone") c.aim_bone = std::clamp((int)val, 0, 9); else if (k == "aim_key") c.aim_key = std::clamp((int)val, 0, 3);
@@ -5249,7 +5272,7 @@ static int nav_index_of(int tab) {
 
 enum class OptionId {
   AimEnabled, AimKey, AimBone, AimFov, AimSmooth, AimRandom, AimReact, AimJitter, AimSkipVehicle, AimLead, AimVisibleOnly,
-  AimVehicles,
+  AimVehicles, AimHeadLift,
   AutoFov, Fov, MaxDistance, ShowDead, Boxes, CornerBox, Skeleton, Labels, Hp, Armor, Roles, Tracers, VisibleOnly, RoleColors, HeadHeight, FootOffset, LootRange,
   Loot, Cars, Radar, RadarRange, BasisQuat, MenuKey,
   Buildings, Protection, FriendColors, FriendMark, FriendClear, HideSelf,
@@ -5284,6 +5307,8 @@ static const MenuOption kAimOptions[] = {
    "drift size, re-rolled every 90 ms", "AIM"},
   {OptionId::AimLead, "Ping lead", OptionKind::Slider, 0, 300, 10, " ms",
    "aim where the body will be: velocity x this window", "AIM"},
+  {OptionId::AimHeadLift, "Head lift", OptionKind::Slider, -0.10f, 0.20f, 0.01f, " m",
+   "raise the head aim point off the bone; lower if it hits the skull tip", "AIM"},
   {OptionId::AimVisibleOnly, "Only visible targets", OptionKind::Toggle, 0, 0, 0, "",
    "never lock a body that is outside the frame", "AIM"},
   {OptionId::AimVehicles, "Aim at cars", OptionKind::Toggle, 0, 0, 0, "",
@@ -5424,6 +5449,7 @@ static void copy_config(Ctx& dst, const Ctx& src) {
   dst.loot_range_m = src.loot_range_m;
   dst.aim_react_ms = src.aim_react_ms; dst.aim_jitter_px = src.aim_jitter_px;
   dst.aim_lead_ms = src.aim_lead_ms;
+  dst.aim_head_lift_m = src.aim_head_lift_m;
   dst.aim_visible_only = src.aim_visible_only;
   dst.fov = src.fov; dst.max_dist = src.max_dist; dst.aim_fov = src.aim_fov; dst.aim_smooth = src.aim_smooth; dst.radar_range = src.radar_range;
   dst.aim_bone = src.aim_bone; dst.aim_key = src.aim_key; dst.menu_key = src.menu_key;
@@ -5512,6 +5538,7 @@ static float option_number(const Ctx& c, OptionId id) {
     case OptionId::AimReact: return c.aim_react_ms;
     case OptionId::AimJitter: return c.aim_jitter_px;
     case OptionId::AimLead: return c.aim_lead_ms;
+    case OptionId::AimHeadLift: return c.aim_head_lift_m;
     default: return 0;
   }
 }
@@ -5536,6 +5563,7 @@ static void set_option_number(Ctx& c, OptionId id, float value) {
     case OptionId::AimReact: c.aim_react_ms = value; break;
     case OptionId::AimJitter: c.aim_jitter_px = value; break;
     case OptionId::AimLead: c.aim_lead_ms = value; break;
+    case OptionId::AimHeadLift: c.aim_head_lift_m = value; break;
     default: break;
   }
 }
@@ -7455,7 +7483,13 @@ static size_t discover_classes(nzl::IMemory& mem, uint32_t pid, uint64_t ga,
   static const char* const kSecondaryClasses[] = {
       "BattleCharacterData", "BattleCharacterCommonData", "BattleCharacterPublicData",
       "BattleCharacterPrivateData", "CarModel", "VehicleTransformModel",
-      "RandomLootObjectModel", "ClientCharacterSlotsModel", "BattleCharacterSlotData"};
+      "RandomLootObjectModel", "ClientCharacterSlotsModel", "BattleCharacterSlotData",
+      // Round 27: capture the velocity model's field table too. The aim lead currently
+      // uses frame-differenced position because the owner's probe was a standing
+      // player (all-zero velocity floats), so the stored vector offset is unverified.
+      // Logging CharacterVelocityModel's fields lets the next probe pin it by name
+      // and type, after which the lead can read the game's own velocity directly.
+      "CharacterVelocityModel"};
   for (const char* name : kSecondaryClasses) wanted.emplace_back(name);
   const std::vector<std::pair<std::string, uint64_t>> registrations = {
       {"metareg", nzl::discover::kMetaRegRva},
@@ -9801,10 +9835,11 @@ static void esp_worker(Ctx* ui) {
               // Round 27: the owner's live report says the old +0.06 m lift put the
               // reticle on the skull tip / hair ("aim jumps up"). The head joint in
               // this rig already sits near the top of the skull, not at the neck
-              // pivot the old comment assumed, so the lift is reduced to +0.02 m -
-              // enough to centre on the head, not crown it. Tunable; verified only
-              // by compilation here, the owner confirms the hit point in a match.
-              if (part == kPartHead) world.y += 0.02f;
+              // pivot the old comment assumed. The lift is now a live menu setting
+              // (AIM -> Head lift, default +0.02 m) so the owner calibrates the hit
+              // point in a match without a rebuild instead of trusting a guess.
+              if (part == kPartHead)
+                world.y += std::clamp(work.aim_head_lift_m, -0.10f, 0.20f);
               e.part_world[part] = world;
               float sx = 0, sy = 0, depth = 0;
               if (!nzl::world_to_screen_loose(view, world, sx, sy, depth)) continue;
