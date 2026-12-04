@@ -1401,11 +1401,24 @@ static std::vector<uint64_t> batch_read_fields(uint32_t pid, const std::vector<B
     uint32_t n = (uint32_t)std::min<size_t>(64, fields.size() - base);
     std::vector<NaItem> items; items.reserve(n);
     std::vector<uint8_t> buf((size_t)n * 8, 0);
+    // Round 27 root cause: the driver validates EVERY item before copying and
+    // na_batch_item_ok rejects a zero-size item outright. The old code sent a
+    // {address=0, size=0} placeholder for any null pointer (e.g. a remote
+    // player's PrivateData, which the server never replicates), so ONE null made
+    // the driver reject the WHOLE batch and every field came back zero - that is
+    // the [perf] core=0 / role=-2 / veh=0 the owner saw while the probe, reading
+    // each field directly, resolved the same players. Skip invalid fields instead
+    // of sending them; their output slot stays zero and the rest of the batch
+    // survives. The buffer offset (i*8) is kept so the layout is unchanged.
     for (uint32_t i = 0; i < n; ++i) {
       const auto& f = fields[base + i];
-      items.push_back(NaItem{f.address, i * 8, f.address ? f.size : 0});
+      if (!f.address || !f.size) continue;
+      items.push_back(NaItem{f.address, i * 8, f.size});
     }
-    if (!NaBatchRead(pid, items.data(), n, buf.data(), n * 8)) continue;
+    if (items.empty()) continue;
+    if (!NaBatchRead(pid, items.data(), static_cast<uint32_t>(items.size()),
+                     buf.data(), n * 8))
+      continue;
     for (uint32_t i = 0; i < n; ++i) std::memcpy(&values[base + i], buf.data() + i * 8, 8);
   }
   return values;
